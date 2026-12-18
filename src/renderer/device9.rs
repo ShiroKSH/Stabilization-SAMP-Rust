@@ -57,6 +57,7 @@ pub struct WindowOptions {
 }
 
 struct Batch {
+    target: IDirect3DSurface9,
     pool: Arc<Executor>,
     texture_work: crate::executor::Report,
     mouse: Option<super::camera::Sample>,
@@ -223,7 +224,7 @@ impl Adapter {
         }
         let size = renderer.size();
         let samples = renderer.samples();
-        if !state::full_target(native, size, samples)? {
+        if state::full_target(native, size, samples)?.is_none() {
             return Err(invalid("unexpected initial back buffer"));
         }
         let assets = renderer.assets();
@@ -586,12 +587,16 @@ impl Device {
             state.scene = live;
         }
     }
-    fn full_clear(&self, state: &State, area: Option<D3DRECT>) -> bool {
+    fn full_clear(&self, state: &State, area: Option<D3DRECT>) -> Option<IDirect3DSurface9> {
         let [w, h] = state.size;
-        area.is_none_or(|r| [r.x1, r.y1, r.x2, r.y2] == [0, 0, w as i32, h as i32])
-            && state::full_target(&self.native, state.size, state.samples).unwrap_or(false)
-            && state::clip(&self.native, state.size)
-                .is_ok_and(|area| area.is_none_or(|r| r == [0, 0, w, h]))
+        if area.is_some_and(|r| [r.x1, r.y1, r.x2, r.y2] != [0, 0, w as i32, h as i32])
+            || state::clip(&self.native, state.size)
+                .ok()?
+                .is_some_and(|r| r != [0, 0, w, h])
+        {
+            return None;
+        }
+        state::full_target(&self.native, state.size, state.samples).ok()?
     }
 
     fn subpass(
@@ -604,7 +609,7 @@ impl Device {
     ) -> Option<windows::core::HRESULT> {
         let mut state = self.borrow().ok()?;
         let count = state.batch.as_ref()?.packets.len();
-        if count == 0 || !self.full_clear(&state, area) {
+        if count == 0 || self.full_clear(&state, area).is_none() {
             return None;
         }
         let has_stencil = flags & D3DCLEAR_STENCIL as u32 != 0;
@@ -654,10 +659,12 @@ impl Device {
                 .retry_at
                 .is_some_and(|deadline| Instant::now() < deadline)
             || state.worker.as_ref().is_none_or(RenderWorker::is_finished)
-            || !self.full_clear(&state, area)
         {
             return;
         }
+        let Some(target) = self.full_clear(&state, area) else {
+            return;
+        };
         let [b, g, r, a] = color.to_le_bytes();
         // Only a valid clear can start a retry. Repeated Present calls
         // without geometry must not push the deadline into the future.
@@ -672,6 +679,7 @@ impl Device {
             state.filter = Some((Instant::now(), state.assets.recommended_anisotropy()));
         }
         let mut batch = previous.unwrap_or_else(|| Batch {
+            target,
             pool: state.pool.clone(),
             texture_work: Default::default(),
             mouse: None,
@@ -766,7 +774,7 @@ impl Device {
         let size = [p.BackBufferWidth, p.BackBufferHeight];
         let samples = state::samples(p.MultiSampleType, p.MultiSampleQuality)?;
         if p.hDeviceWindow != self.output_window
-            || !state::full_target(&self.native, size, samples)?
+            || state::full_target(&self.native, size, samples)?.is_none()
         {
             return Err(invalid("changed output window or unsupported back buffer"));
         }

@@ -447,6 +447,52 @@ fn hardware_ordinary_shader_depth() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_viewport_restored_by_state_block() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let paint = |d: &IDirect3DDevice9| {
+        common::begin_native(d);
+        // Apply the partial viewport between two draws without a device setter.
+        unsafe {
+            d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+            let full = D3DVIEWPORT9 {
+                Width: 128,
+                Height: 64,
+                MaxZ: 1.,
+                ..Default::default()
+            };
+            d.SetViewport(&D3DVIEWPORT9 {
+                X: 64,
+                Width: 64,
+                ..full
+            })
+            .unwrap();
+            let half = d.CreateStateBlock(D3DSBT_ALL).unwrap();
+            d.SetViewport(&full).unwrap();
+            rect(d, 0, 128, 0.5, 0xff5588aa, false);
+            half.Apply().unwrap();
+            rect(d, 0, 128, 0.5, 0xffaabbcc, false);
+            d.SetViewport(&full).unwrap();
+            d.EndScene().unwrap();
+        }
+    };
+    paint(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(expected[32 * 128 + 1], [0x55, 0x88, 0xaa, 255]);
+    assert_eq!(expected[32 * 128 + 98], [0xaa, 0xbb, 0xcc, 255]);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    paint(api.device());
+    let t = api.totals();
+    assert_eq!(
+        (t.accepted_draws, t.replayed_draws, t.rejected_draws),
+        (1, 1, 1)
+    );
+    assert!(read_back_buffer(api.device()).unwrap() == expected);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_short_and_long_lines() {
     let host = hidden_window();
     let native = common::device9_mode(host.0, [128, 64], D3DMULTISAMPLE_4_SAMPLES).unwrap();

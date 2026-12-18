@@ -172,23 +172,33 @@ pub(super) fn samples(mode: D3DMULTISAMPLE_TYPE, quality: u32) -> Result<u32> {
         _ => Err(invalid("unsupported D3D9 multisample pattern")),
     }
 }
-pub(super) fn full_target(d: &IDirect3DDevice9, extent: [u32; 2], count: u32) -> Result<bool> {
+fn full_viewport(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<bool> {
     let mut view = D3DVIEWPORT9::default();
+    // SAFETY: the owner thread reads the current viewport, including state block changes.
+    unsafe { d.GetViewport(&mut view)? };
+    Ok([view.X, view.Y] == [0, 0]
+        && [view.Width, view.Height] == extent
+        && view.MinZ == 0.
+        && view.MaxZ == 1.)
+}
+
+pub(super) fn full_target(
+    d: &IDirect3DDevice9,
+    extent: [u32; 2],
+    count: u32,
+) -> Result<Option<IDirect3DSurface9>> {
     let mut desc = D3DSURFACE_DESC::default();
     // SAFETY: compare COM identities rather than inferring a back buffer by size.
     unsafe {
-        d.GetViewport(&mut view)?;
         let current = d.GetRenderTarget(0)?;
         current.GetDesc(&mut desc)?;
         let buffer = d.GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO)?;
-        Ok(current.cast::<IUnknown>()? == buffer.cast::<IUnknown>()?
+        Ok((current.cast::<IUnknown>()? == buffer.cast::<IUnknown>()?
             && [desc.Width, desc.Height] == extent
             && samples(desc.MultiSampleType, desc.MultiSampleQuality)? == count
             && matches!(desc.Format, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)
-            && [view.X, view.Y] == [0, 0]
-            && [view.Width, view.Height] == extent
-            && view.MinZ == 0.
-            && view.MaxZ == 1.)
+            && full_viewport(d, extent)?)
+        .then_some(current))
     }
 }
 
@@ -589,7 +599,12 @@ impl Material {
             }
             Ok(value)
         };
-        if !full_target(d, extent, count)?
+        // A batch retains its verified back buffer until Present or a barrier.
+        // Check for a target switch every draw without querying the swap chain again.
+        let current = unsafe { d.GetRenderTarget(0)? };
+        let lit = !custom_vertex && !screen && get(D3DRS_LIGHTING)? != 0;
+        if current.as_raw() != batch.target.as_raw()
+            || !full_viewport(d, extent)?
             || (count > 1
                 && (get(D3DRS_MULTISAMPLEANTIALIAS)? == 0
                     || get(D3DRS_MULTISAMPLEMASK)? != u32::MAX))
@@ -599,10 +614,7 @@ impl Material {
             || get(D3DRS_SRGBWRITEENABLE)? != 0
             || get(D3DRS_CLIPPLANEENABLE)? != 0
             || get(D3DRS_CLIPPING)? == 0
-            || (!custom_vertex
-                && !screen
-                && get(D3DRS_LIGHTING)? != 0
-                && input.channels.normal.is_none())
+            || (lit && input.channels.normal.is_none())
         {
             return Err(invalid("native rendering state"));
         }
@@ -672,7 +684,6 @@ impl Material {
             let view = transform(d, D3DTS_VIEW)?;
             let projection = transform(d, D3DTS_PROJECTION)?;
             camera = [view, projection];
-            let lit = get(D3DRS_LIGHTING)? != 0;
             if skin.is_none() {
                 model = Some(transform(d, D3DTRANSFORMSTATETYPE(256))?);
             }
