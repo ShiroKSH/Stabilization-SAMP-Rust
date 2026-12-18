@@ -1,4 +1,4 @@
-//! Observe writes to local, managed 2D textures through our own D3D9
+//! Observe writes to local, lockable 2D textures through our own D3D9
 //! interface. Native resources keep the full byte comparison path.
 #![allow(non_snake_case)]
 use super::super::Device;
@@ -36,16 +36,22 @@ impl Registry {
 }
 
 #[implement(IDirect3DTexture9, Agile = false)]
-pub(super) struct Managed {
+pub(super) struct Tracked {
     owner: IDirect3DDevice9,
     native: IDirect3DTexture9,
+    dynamic: bool,
+    locks: Cell<u32>,
     registered: Cell<bool>,
     escaped: Cell<bool>,
     // Maximum supported extent 4096, including level zero and the 1x1 tail.
     seen: [Cell<Weak<Level>>; 13],
 }
 
-impl Managed {
+impl Tracked {
+    pub(super) fn locked(&self) -> bool {
+        self.locks.get() != 0
+    }
+
     fn registry(&self) -> &Registry {
         // SAFETY: only create() constructs this type. The retained owner
         // reference keeps the front end and its registry alive.
@@ -88,7 +94,7 @@ impl Managed {
     }
 }
 
-impl Drop for Managed {
+impl Drop for Tracked {
     fn drop(&mut self) {
         if self.registered.get()
             && let Ok(mut entries) = self.registry().0.try_borrow_mut()
@@ -98,9 +104,9 @@ impl Drop for Managed {
     }
 }
 
-super::super::resource_methods!(Managed_Impl, owner);
+super::super::resource_methods!(Tracked_Impl, owner);
 
-impl IDirect3DBaseTexture9_Impl for Managed_Impl {
+impl IDirect3DBaseTexture9_Impl for Tracked_Impl {
     fn SetLOD(&self, value: u32) -> u32 {
         unsafe { self.native.SetLOD(value) }
     }
@@ -122,7 +128,7 @@ impl IDirect3DBaseTexture9_Impl for Managed_Impl {
     }
 }
 
-impl IDirect3DTexture9_Impl for Managed_Impl {
+impl IDirect3DTexture9_Impl for Tracked_Impl {
     fn GetLevelDesc(&self, index: u32, out: *mut D3DSURFACE_DESC) -> Result<()> {
         unsafe { self.native.GetLevelDesc(index, out) }
     }
@@ -146,13 +152,20 @@ impl IDirect3DTexture9_Impl for Managed_Impl {
         // The application receives the original driver's mapping. No pointer
         // to it is kept here. Dirty-region flags do not prove immutability.
         unsafe { self.native.LockRect(index, out, area, flags)? };
-        self.invalidate(index);
+        self.locks.set(self.locks.get().saturating_add(1));
+        if flags & D3DLOCK_DISCARD as u32 != 0 {
+            self.invalidate_all();
+        } else {
+            self.invalidate(index);
+        }
         Ok(())
     }
 
     fn UnlockRect(&self, index: u32) -> Result<()> {
         self.invalidate(index);
-        unsafe { self.native.UnlockRect(index) }
+        unsafe { self.native.UnlockRect(index)? };
+        self.locks.set(self.locks.get().saturating_sub(1));
+        Ok(())
     }
 
     fn AddDirtyRect(&self, area: *const RECT) -> Result<()> {
@@ -161,7 +174,7 @@ impl IDirect3DTexture9_Impl for Managed_Impl {
     }
 }
 
-pub unsafe fn create(owner: *mut c_void, out: *mut *mut c_void) {
+pub unsafe fn create(owner: *mut c_void, out: *mut *mut c_void, dynamic: bool) {
     // SAFETY: both references are initially borrowed. Leave the original
     // output intact unless registration succeeds.
     unsafe {
@@ -175,15 +188,17 @@ pub unsafe fn create(owner: *mut c_void, out: *mut *mut c_void) {
             return;
         };
         let key = native.as_raw().addr();
-        let texture: IDirect3DTexture9 = Managed {
+        let texture: IDirect3DTexture9 = Tracked {
             owner: owner.clone(),
             native: native.clone(),
+            dynamic,
+            locks: Cell::new(0),
             registered: Cell::new(false),
             escaped: Cell::new(false),
             seen: Default::default(),
         }
         .into();
-        let Ok(value) = texture.cast_object_ref::<Managed>() else {
+        let Ok(value) = texture.cast_object_ref::<Tracked>() else {
             return;
         };
         let Ok(handle) = texture.downgrade() else {
@@ -202,16 +217,16 @@ pub unsafe fn create(owner: *mut c_void, out: *mut *mut c_void) {
     }
 }
 
-pub unsafe fn native(raw: *mut c_void, writing: bool) -> *mut c_void {
+pub unsafe fn native(raw: *mut c_void, writing: bool) -> (*mut c_void, bool) {
     // SAFETY: a D3D9 base texture here is a live application reference or null.
     let Some(texture) = (unsafe { IDirect3DBaseTexture9::from_raw_borrowed(&raw) }) else {
-        return raw;
+        return (raw, false);
     };
-    let Ok(value) = texture.cast_object_ref::<Managed>() else {
-        return raw;
+    let Ok(value) = texture.cast_object_ref::<Tracked>() else {
+        return (raw, false);
     };
     if writing {
         value.invalidate_all();
     }
-    value.native.as_raw()
+    (value.native.as_raw(), value.dynamic)
 }

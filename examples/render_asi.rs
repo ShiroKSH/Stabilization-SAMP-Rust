@@ -197,6 +197,7 @@ enum Scene {
     AlphaMasks,
     Matrices,
     LargeTexture,
+    DynamicMap,
     Depth,
     Dense,
     Perspective,
@@ -286,6 +287,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             common::texture_matrices(&native, false);
             common::read_back_buffer(&native).unwrap()
         }
+        Scene::DynamicMap => {
+            common::dynamic_map::draw(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::LargeTexture => {
             common::last_texel(&native, false);
             let pixels = common::read_back_buffer(&native).unwrap();
@@ -369,6 +374,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::AlphaMasks
                 | Scene::Matrices
                 | Scene::LargeTexture
+                | Scene::DynamicMap
         ) {
             let (name, uploads, draws) = if let Scene::Effect(profile) = scene {
                 common::effects::Effect::new(&d, profile).draw(&d, true);
@@ -428,6 +434,9 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::AlphaMasks) {
                 common::alpha_masks(&d, true);
                 ("alpha_masks", 2, 32)
+            } else if matches!(scene, Scene::DynamicMap) {
+                common::dynamic_map::draw(&d);
+                ("dynamic_map", 5, 8)
             } else if matches!(scene, Scene::LargeTexture) {
                 common::last_texel(&d, true);
                 ("large_texture", 3, 32)
@@ -592,6 +601,7 @@ fn main() -> std::io::Result<()> {
                 Scene::AlphaMasks,
                 Scene::Matrices,
                 Scene::LargeTexture,
+                Scene::DynamicMap,
                 Scene::Depth,
                 Scene::Dense,
                 Scene::Perspective,

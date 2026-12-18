@@ -145,3 +145,54 @@ fn managed_surface_aliases_remain_visible() {
         assert!(pixels == expected, "replay={replay}");
     }
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn dynamic_texture_edits_and_copy() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::dynamic_map::draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(
+        [16, 48, 80, 112].map(|x| expected[128 * 32 + x]),
+        [
+            [187, 79, 17, 255],
+            [34, 187, 136, 255],
+            [36, 140, 179, 255],
+            [119, 17, 238, 255]
+        ]
+    );
+    for replay in [false, true] {
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        common::dynamic_map::draw(api.device());
+        let t = api.totals();
+        assert_eq!(
+            (t.accepted_draws, t.rejected_draws, t.replayed_draws),
+            (8, 0, 0),
+            "{:?}",
+            api.last_error()
+        );
+        let pixels = if replay {
+            read_back_buffer(api.device()).unwrap()
+        } else {
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap();
+            }
+            finish_offscreen(&api).pixels().unwrap()
+        };
+        let totals = api.totals();
+        println!(
+            "dynamic map replay={replay} {totals:?} work={:?}",
+            api.last_texture_work()
+        );
+        if replay {
+            assert_eq!(totals.replayed_draws, 8);
+        } else {
+            assert_eq!((totals.frames, totals.uploads), (1, 5));
+        }
+        assert!(pixels == expected, "replay={replay}");
+    }
+}

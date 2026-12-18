@@ -152,13 +152,14 @@ pub(super) fn capture(
             source.GetLevelCount()
         }
     };
-    if desc.Pool != D3DPOOL_MANAGED
+    let dynamic = desc.Pool == D3DPOOL_DEFAULT && desc.Usage == D3DUSAGE_DYNAMIC as u32;
+    if (desc.Pool != D3DPOOL_MANAGED && !dynamic)
         || !(1..=4096).contains(&desc.Width)
         || !(1..=4096).contains(&desc.Height)
         || count == 0
         || count > 1 + desc.Width.max(desc.Height).ilog2()
     {
-        return Err(invalid("texture is not a readable managed resource"));
+        return Err(invalid("unsupported texture storage or size"));
     }
     let key = source.as_raw().addr();
     let size = [desc.Width, desc.Height];
@@ -168,7 +169,10 @@ pub(super) fn capture(
     let owner = registry.find(key);
     let tracked = owner
         .as_ref()
-        .and_then(|image| image.cast_object_ref::<tracked::Managed>().ok());
+        .and_then(|image| image.cast_object_ref::<tracked::Tracked>().ok());
+    if tracked.is_some_and(|texture| texture.locked()) {
+        return Err(invalid("texture is still mapped"));
+    }
     let current = batch.textures.get(&key);
     let hint = if current.is_none() {
         batch

@@ -228,14 +228,14 @@ unsafe extern "system" fn CreateTexture(
         let d = &device.native;
         let hr =
             (d.vtable().CreateTexture)(d.as_raw(), w, h, levels, usage, fmt, pool, out, shared);
+        let dynamic = pool == D3DPOOL_DEFAULT && usage == D3DUSAGE_DYNAMIC as u32;
         if hr.is_ok()
-            && usage == 0
-            && pool == D3DPOOL_MANAGED
+            && (dynamic || (usage == 0 && pool == D3DPOOL_MANAGED))
             && shared.is_null()
             && w <= 4096
             && h <= 4096
         {
-            textures::create(this, out);
+            textures::create(this, out, dynamic);
         }
         hr
     }
@@ -267,7 +267,7 @@ unsafe extern "system" fn SetTexture(
         let device = &*this.cast::<Device>();
         device.replay_changed.store(true, Relaxed);
         let d = &device.native;
-        (d.vtable().SetTexture)(d.as_raw(), stage, textures::native(texture, false))
+        (d.vtable().SetTexture)(d.as_raw(), stage, textures::native(texture, false).0)
     }
 }
 
@@ -278,15 +278,14 @@ unsafe extern "system" fn UpdateTexture(
 ) -> HRESULT {
     unsafe {
         let device = &*this.cast::<Device>();
-        if let Err(e) = device.fallback("UpdateTexture") {
+        // A dynamic destination is never a render target. Earlier draws keep
+        // immutable texture versions, so a system-memory upload can run now.
+        let (dest, dynamic) = textures::native(dest, true);
+        if !dynamic && let Err(e) = device.fallback("UpdateTexture") {
             return e.code();
         }
         let d = &device.native;
-        (d.vtable().UpdateTexture)(
-            d.as_raw(),
-            textures::native(source, false),
-            textures::native(dest, true),
-        )
+        (d.vtable().UpdateTexture)(d.as_raw(), textures::native(source, false).0, dest)
     }
 }
 
