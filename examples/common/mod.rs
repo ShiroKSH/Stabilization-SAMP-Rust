@@ -7,6 +7,7 @@ pub mod lines;
 pub mod masks;
 pub mod palette;
 pub mod shader_depth;
+pub mod sprites;
 pub mod stencil;
 pub mod viewports;
 
@@ -312,7 +313,18 @@ pub fn begin_native(device: &IDirect3DDevice9) {
 }
 
 pub fn tiles(device: &IDirect3DDevice9, change: bool) {
+    tile_grid(device, change, 0, false);
+}
+
+pub fn tile_grid(device: &IDirect3DDevice9, change: bool, phase: u32, world: bool) {
     begin_native(device);
+    if world {
+        unsafe {
+            device
+                .SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+                .unwrap()
+        }
+    }
     for row in 0..16u32 {
         for col in 0..32u32 {
             let rgba = if change && col == 3 && row == 9 {
@@ -320,6 +332,7 @@ pub fn tiles(device: &IDirect3DDevice9, change: bool) {
             } else {
                 0xff0000cf | ((col * 8) << 16) | ((row * 16) << 8)
             };
+            let rgba = rgba ^ (phase & 255);
             let quad = [[0, 0], [4, 0], [4, 4], [0, 4]].map(|[dx, dy]| {
                 let x = (col * 4 + dx) as f32 - 0.5;
                 let y = (row * 4 + dy) as f32 - 0.5;
@@ -335,9 +348,25 @@ pub fn tiles(device: &IDirect3DDevice9, change: bool) {
             });
             // SAFETY: the four complete 28-byte vertices are live through DrawPrimitiveUP.
             unsafe {
-                device
-                    .DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, quad.as_ptr().cast(), 28)
-                    .unwrap();
+                if world {
+                    let model = quad.map(|[x, y, z, _, color, u, v]| {
+                        [
+                            (f32::from_bits(x) / 64. - 1.).to_bits(),
+                            (1. - f32::from_bits(y) / 32.).to_bits(),
+                            z,
+                            color,
+                            u,
+                            v,
+                        ]
+                    });
+                    device
+                        .DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, model.as_ptr().cast(), 24)
+                        .unwrap();
+                } else {
+                    device
+                        .DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, quad.as_ptr().cast(), 28)
+                        .unwrap();
+                }
             }
         }
     }

@@ -22,7 +22,7 @@ mod worker;
 use crate::executor::{Executor, Report};
 pub use assets::{Assets, Mesh, Texture};
 pub use pipeline::FixedBlend;
-use pipeline::Pipeline;
+use pipeline::{Pipeline, VertexMode};
 pub use scene::{
     AlphaComparison, Anisotropy, Blend, Cull, Draw, Fog, FogCurve, FogDepth, Frame, IDENTITY,
     Matrix, MipFilter, RasterState, Sampling, TextureLayer, TextureStage, TextureTransform, Vertex,
@@ -289,7 +289,7 @@ impl Renderer {
             };
             let mut last_detail = None;
             let mut last_program = None;
-            let mut last_animated = false;
+            let mut last_mode = VertexMode::Model;
             let mut viewport = None;
             let mut line_view = None;
             let horizon =
@@ -325,15 +325,21 @@ impl Renderer {
                     .program
                     .as_ref()
                     .map(|b| std::sync::Arc::as_ptr(&b.program));
-                let animated = item.pose.is_some();
-                if last_detail != sampling || last_program != program || last_animated != animated {
+                let mode = if item.mesh.quad().is_some() {
+                    VertexMode::ScreenQuad
+                } else if item.pose.is_some() {
+                    VertexMode::Animated
+                } else {
+                    VertexMode::Model
+                };
+                if last_detail != sampling || last_program != program || last_mode != mode {
                     let pair = item
                         .program
                         .as_ref()
                         .map(|b| b.program.ready())
                         .transpose()?;
-                    self.pipeline.detail(ctx, sampling, pair, animated);
-                    last_animated = animated;
+                    self.pipeline.detail(ctx, sampling, pair, mode);
+                    last_mode = mode;
                     last_detail = sampling;
                     last_program = program;
                 }
@@ -410,7 +416,7 @@ impl Renderer {
                     last_raster = None;
                     last_detail = None;
                     last_program = None;
-                    last_animated = false;
+                    last_mode = VertexMode::Model;
                 }
             }
         }

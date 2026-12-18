@@ -168,6 +168,21 @@ Pixel project(Input v) {
     return p;
 }
 
+// The six static vertex positions select corners in the per-frame table.
+// Project the original RHW, colour and both UV pairs with the normal stages.
+Pixel screenQuad(Input v) {
+    uint row = v.material.x + 3 * uint(v.position.x);
+    float4 pointData = parameters[row];
+    float4 coords = parameters[row + 1];
+    v.position = pointData.xyz;
+    v.rhw = pointData.w;
+    v.uv = coords.xy;
+    v.extraUV = coords.zw;
+    v.color = parameters[row + 2];
+    v.material.x = 0;
+    return project(v);
+}
+
 // The unlit path can use the lighting offset for its own matrix table.
 // The decoder clears the unused lanes and captures each referenced joint.
 Pixel animate(Input v) {

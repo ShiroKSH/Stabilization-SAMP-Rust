@@ -1,7 +1,7 @@
 mod indices;
 mod retained;
 use super::super::d3d9::{Channels, Indices, Skinning, Stream};
-use super::super::{Assets, Draw, Mesh, Texture};
+use super::super::{Assets, Draw, Matrix, Mesh, Texture};
 use super::state::{Bone, Material, palette};
 use super::textures::Surface;
 use super::{Device, Executor, invalid};
@@ -495,21 +495,41 @@ impl RawDraw {
     }
 }
 impl Geometry {
+    pub fn can_quad(&self) -> bool {
+        self.n == 2
+            && self.fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZRHW
+            && matches!(
+                D3DPRIMITIVETYPE(self.kind),
+                D3DPT_TRIANGLELIST | D3DPT_TRIANGLEFAN | D3DPT_TRIANGLESTRIP
+            )
+            && self.channels.specular.is_none()
+            && self.channels.normal.is_none()
+            && self.source.data.len() <= self.stride as usize * 6
+    }
+
+    fn stream<'a>(&'a self, extent: [u32; 2], palette: &'a [Matrix]) -> Stream<'a> {
+        Stream {
+            fvf: self.fvf,
+            stride: self.stride as usize,
+            vertices: &self.source.data,
+            primitive: D3DPRIMITIVETYPE(self.kind),
+            extent,
+            palette,
+            indices: self.indices.view(),
+        }
+    }
+
+    pub fn quad(&self, extent: [u32; 2], template: &Mesh) -> Result<Mesh> {
+        self.stream(extent, &[]).quad(self.channels, template)
+    }
+
     pub fn upload(&self, assets: &Assets, extent: [u32; 2], pool: &Executor) -> Result<Mesh> {
         let palette: Vec<_> = self
             .palette
             .iter()
             .map(|matrix| matrix.map(|row| row.map(f32::from_bits)))
             .collect();
-        let stream = Stream {
-            fvf: self.fvf,
-            stride: self.stride as usize,
-            vertices: &self.source.data,
-            primitive: D3DPRIMITIVETYPE(self.kind),
-            extent,
-            palette: &palette,
-            indices: self.indices.view(),
-        };
+        let stream = self.stream(extent, &palette);
         let skinning = if !palette.is_empty() {
             Skinning::Cpu
         } else if !self.source.joints.is_empty() {

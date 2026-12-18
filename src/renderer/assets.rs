@@ -9,7 +9,10 @@ use windows::Win32::Graphics::Dxgi::{Common::*, IDXGIDevice};
 use windows::core::{Interface, Result};
 
 #[derive(Clone)]
-pub struct Mesh(pub(super) Arc<Geometry>);
+pub struct Mesh(
+    pub(super) Arc<Geometry>,
+    pub(super) Option<Arc<super::d3d9::Quad>>,
+);
 pub(super) struct Geometry {
     pub vertices: ID3D11Buffer,
     pub light_vertices: Option<ID3D11Buffer>,
@@ -22,6 +25,13 @@ pub(super) struct Geometry {
     owner: Arc<()>,
 }
 impl Mesh {
+    pub(super) fn quad(&self) -> Option<&super::d3d9::Quad> {
+        self.1.as_deref()
+    }
+
+    pub(super) fn bounds(&self) -> &Bounds {
+        self.quad().map_or(&self.0.bounds, |quad| &quad.bounds)
+    }
     pub(super) fn lines(&self) -> bool {
         matches!(
             self.0.topology,
@@ -201,21 +211,24 @@ impl Assets {
             return Err(invalid("invalid primitive or index"));
         }
         let bounds = Bounds::from_vertices(vertices).ok_or_else(|| invalid("invalid vertex"))?;
-        Ok(Mesh(Arc::new(Geometry {
-            has_uv1,
-            vertices: self.upload(vertices, D3D11_BIND_VERTEX_BUFFER)?,
-            light_vertices: light_vertices
-                .map(|n| self.upload(n, D3D11_BIND_VERTEX_BUFFER))
-                .transpose()?,
-            blend_vertices: blend_vertices
-                .map(|n| self.upload(n, D3D11_BIND_VERTEX_BUFFER))
-                .transpose()?,
-            indices: self.upload(indices, D3D11_BIND_INDEX_BUFFER)?,
-            count: indices.len() as u32,
-            topology,
-            bounds,
-            owner: self.owner.clone(),
-        })))
+        Ok(Mesh(
+            Arc::new(Geometry {
+                has_uv1,
+                vertices: self.upload(vertices, D3D11_BIND_VERTEX_BUFFER)?,
+                light_vertices: light_vertices
+                    .map(|n| self.upload(n, D3D11_BIND_VERTEX_BUFFER))
+                    .transpose()?,
+                blend_vertices: blend_vertices
+                    .map(|n| self.upload(n, D3D11_BIND_VERTEX_BUFFER))
+                    .transpose()?,
+                indices: self.upload(indices, D3D11_BIND_INDEX_BUFFER)?,
+                count: indices.len() as u32,
+                topology,
+                bounds,
+                owner: self.owner.clone(),
+            }),
+            None,
+        ))
     }
     pub fn texture(&self, width: u32, height: u32, rgba: &[[u8; 4]]) -> Result<Texture> {
         if !(1..=8192).contains(&width)

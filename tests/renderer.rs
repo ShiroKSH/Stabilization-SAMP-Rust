@@ -164,6 +164,8 @@ mod buffer_tests;
 mod common;
 #[path = "renderer/output.rs"]
 mod output_tests;
+#[path = "renderer/sprites.rs"]
+mod sprite_tests;
 #[path = "renderer/textures.rs"]
 mod texture_tests;
 use common::{
@@ -1316,14 +1318,14 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
     use std::ptr::null;
     let host = hidden_window();
     let device = common::device9(host.0).unwrap();
-    common::tiles(&device, true);
+    common::tile_grid(&device, true, 0, true);
     let expected = read_back_buffer(&device).unwrap();
     assert_eq!(expected[36 * 128 + 12], [36, 57, 96, 255]);
     let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
     let adapter = device9::Adapter::new(&device, gpu, Executor::new(7).unwrap().into()).unwrap();
     let d = adapter.device();
     for (change, count) in [(false, 512), (false, 512), (true, 513)] {
-        common::tiles(d, change);
+        common::tile_grid(d, change, 0, true);
         unsafe {
             d.Present(null(), null(), HWND::default(), null()).unwrap();
         }

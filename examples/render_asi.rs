@@ -189,6 +189,7 @@ enum Scene {
     Gradient,
     Reset,
     Tiles,
+    Sprites,
     Skin,
     Dynamic,
     Lights,
@@ -239,6 +240,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Sprites => {
+            common::sprites::draw(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Viewports => {
             common::viewports::draw(
                 &native,
@@ -390,6 +395,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::DynamicMap
                 | Scene::CompactMasks
                 | Scene::Viewports
+                | Scene::Sprites
         ) {
             let (name, uploads, draws) = if let Scene::Effect(profile) = scene {
                 common::effects::Effect::new(&d, profile).draw(&d, true);
@@ -449,6 +455,9 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::AlphaMasks) {
                 common::alpha_masks(&d, true);
                 ("alpha_masks", 2, 32)
+            } else if matches!(scene, Scene::Sprites) {
+                common::sprites::draw(&d);
+                ("sprites", 3, 131)
             } else if matches!(scene, Scene::Viewports) {
                 common::viewports::draw(
                     &d,
@@ -520,12 +529,12 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 (28, 1, 28 * 192)
             );
         } else if matches!(scene, Scene::Tiles) {
-            for (change, count) in [(false, 512), (false, 512), (true, 513)] {
+            for change in [false, false, true] {
                 common::tiles(&d, change);
                 d.Present(null(), null(), Default::default(), null())
                     .unwrap();
                 ok((device_api.poll)(&mut record));
-                assert_eq!(record.uploads, count);
+                assert_eq!(record.uploads, 1);
             }
             assert_eq!(record.accepted_draws, 1536);
             assert_eq!(record.frames, 3);
@@ -617,6 +626,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Gradient,
                 Scene::Reset,
                 Scene::Tiles,
+                Scene::Sprites,
                 Scene::Skin,
                 Scene::Dynamic,
                 Scene::Lights,

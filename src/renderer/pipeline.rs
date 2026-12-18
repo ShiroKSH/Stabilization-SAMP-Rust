@@ -240,6 +240,14 @@ fn make_raster(
     unsafe { output(|out| device.CreateRasterizerState(&desc, Some(out))) }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum VertexMode {
+    #[default]
+    Model,
+    Animated,
+    ScreenQuad,
+}
+
 pub(super) struct Pipeline {
     layout: ID3D11InputLayout,
     line_state: ID3D11RasterizerState,
@@ -248,6 +256,7 @@ pub(super) struct Pipeline {
     line_pixels: [ID3D11PixelShader; 2],
     vs: ID3D11VertexShader,
     animated: ID3D11VertexShader,
+    screen: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     layered: ID3D11PixelShader,
     raster: [ID3D11RasterizerState; 3],
@@ -276,6 +285,7 @@ impl Pipeline {
             ..Default::default()
         };
         let animated = compile(source, s!("animate"), s!("vs_5_0"))?;
+        let screen = compile(source, s!("screenQuad"), s!("vs_5_0"))?;
         let source = if assets.description().is_ok_and(|d| d.VendorId == 0x10de) {
             std::borrow::Cow::Owned(format!("#define NVIDIA_UNORM 1\n{source}"))
         } else {
@@ -360,6 +370,7 @@ impl Pipeline {
                 animated: output(|out| {
                     device.CreateVertexShader(bytes(&animated), None, Some(out))
                 })?,
+                screen: output(|out| device.CreateVertexShader(bytes(&screen), None, Some(out)))?,
                 ps: output(|out| device.CreatePixelShader(bytes(&p), None, Some(out)))?,
                 layered: output(|out| device.CreatePixelShader(bytes(&layered), None, Some(out)))?,
                 raster: [
@@ -470,7 +481,7 @@ impl Pipeline {
         ctx: &ID3D11DeviceContext,
         sample: Option<Sampling>,
         program: Option<&super::shaders::Pair>,
-        animated: bool,
+        mode: VertexMode,
     ) {
         // SAFETY: programmable pairs have compatible signatures. All vertex
         // paths use the same decoded mesh and per-instance layout.
@@ -478,7 +489,11 @@ impl Pipeline {
             ctx.VSSetShader(
                 program
                     .and_then(|p| p.vertex.as_ref())
-                    .unwrap_or(if animated { &self.animated } else { &self.vs }),
+                    .unwrap_or(match mode {
+                        VertexMode::Model => &self.vs,
+                        VertexMode::Animated => &self.animated,
+                        VertexMode::ScreenQuad => &self.screen,
+                    }),
                 None,
             );
             ctx.PSSetShader(

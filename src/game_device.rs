@@ -59,6 +59,8 @@ struct Sample {
     lookups: WorkTotals,
     textures: WorkTotals,
     indices: WorkTotals,
+    quads: WorkTotals,
+    reused_quads: u64,
     assembly: WorkTotals,
     consecutive_native: u32,
     retries: u64,
@@ -99,6 +101,8 @@ impl Metrics {
                 snapshot.lookups.add(work.lookup);
                 snapshot.textures.add(work.textures);
                 snapshot.indices.add(work.indices);
+                snapshot.quads.add(work.quads);
+                snapshot.reused_quads += work.reused_quads as u64;
                 snapshot.assembly.add(work.assembly);
                 snapshot.consecutive_native = 0;
             }
@@ -145,7 +149,7 @@ pub(crate) fn status() -> String {
             };
             let t = s.totals;
             format!(
-                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} indices_total={} helper_indices_total={} index_mask={:08X} index_peak={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} retries_total={} last_native={}",
+                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} indices_total={} helper_indices_total={} index_mask={:08X} index_peak={} quads_total={} helper_quads_total={} quad_mask={:08X} quad_peak={} reused_quads_total={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} retries_total={} last_native={}",
                 s.resets,
                 s.reset_errors,
                 t.frames,
@@ -168,6 +172,11 @@ pub(crate) fn status() -> String {
                 s.indices.helpers,
                 s.indices.mask,
                 s.indices.peak,
+                s.quads.items,
+                s.quads.helpers,
+                s.quads.mask,
+                s.quads.peak,
+                s.reused_quads,
                 s.assembly.items,
                 s.assembly.helpers,
                 s.assembly.mask,
@@ -440,6 +449,12 @@ fn stops_paying_for_unsupported_scenes() {
             offloaded: 331776,
             ..lookup
         },
+        quads: Report {
+            items: 512,
+            offloaded: 416,
+            ..lookup
+        },
+        reused_quads: 41,
         assembly: lookup,
     };
     for _ in 0..119 {
@@ -468,6 +483,8 @@ fn stops_paying_for_unsupported_scenes() {
     assert_eq!(counts.last_native, Some("StretchRect"));
     assert_eq!(counts.consecutive_native, 0);
     assert_eq!((counts.assembly.items, counts.assembly.helpers), (192, 168));
+    assert_eq!((counts.quads.items, counts.quads.helpers), (512, 416));
+    assert_eq!(counts.reused_quads, 41);
     assert_eq!(
         (counts.indices.items, counts.indices.helpers),
         (393216, 331776)
@@ -581,7 +598,8 @@ fn hardware_owner_thread_transfer() {
             "d3d9=tracking resets_total=0 reset_errors_total=0 translated_total=1 native_total=0 "
         ));
         assert!(status().contains(" lookups_total=512 "));
-        assert_eq!((totals.frames, totals.uploads), (1, 512));
+        assert!(status().contains(" quads_total=512 "));
+        assert_eq!((totals.frames, totals.uploads), (1, 1));
         let deadline = Instant::now() + Duration::from_secs(8);
         while !bridge::session_status().contains("frames_total=1 ") {
             assert!(Instant::now() < deadline);

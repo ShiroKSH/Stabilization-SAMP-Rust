@@ -104,6 +104,8 @@ pub(crate) struct FrameWork {
     pub lookup: Report,
     pub textures: Report,
     pub indices: Report,
+    pub quads: Report,
+    pub reused_quads: usize,
     pub assembly: Report,
 }
 
@@ -383,6 +385,14 @@ impl Adapter {
     /// Indices decoded for the last submitted frame. Reused data is excluded.
     pub fn last_index_work(&self) -> Report {
         self.inner().state.borrow().cache.work.indices
+    }
+    /// Newly decoded screen primitives in the last submitted D3D9 frame.
+    pub fn last_quad_work(&self) -> Report {
+        self.inner().state.borrow().cache.work.quads
+    }
+    /// Distinct screen primitives reused from the preceding submitted frame.
+    pub fn last_reused_quads(&self) -> usize {
+        self.inner().state.borrow().cache.work.reused_quads
     }
     pub fn last_error(&self) -> Option<Error> {
         self.inner().state.borrow().reason.clone()

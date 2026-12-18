@@ -295,6 +295,7 @@ impl Draw {
     }
     fn invalid_for(&self, assets: &Assets, [width, height]: [u32; 2]) -> bool {
         if !assets.owns(&self.mesh, self.texture.as_ref())
+            || self.mesh.quad().is_some() && (self.lighting.is_some() || self.custom_vertex())
             || self
                 .program
                 .as_ref()
@@ -312,7 +313,7 @@ impl Draw {
             return true;
         }
         // A vertex shader can generate TEXCOORD1 even when the mesh lacks it.
-        if !self.mesh.0.has_uv1
+        if !self.mesh.quad().map_or(self.mesh.0.has_uv1, |q| q.uv1)
             && (self.uv1 || self.detail.as_ref().is_some_and(|layer| layer.uv1))
             && !self.custom_vertex()
         {
@@ -330,6 +331,7 @@ impl Draw {
     }
     pub(super) fn parameter_rows(&self) -> usize {
         self.lighting.as_ref().map_or(0, |light| light.rows.len())
+            + self.mesh.quad().map_or(0, |q| q.rows.len())
             + self.pose.as_ref().map_or(0, |rows| rows.len())
             + self.program.as_ref().map_or(0, |b| b.values.len())
             + 3 * (usize::from(self.uv_transform.is_some())
@@ -502,7 +504,7 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
             compose(&world, &job.frame.view_projection)
         };
         let keep = clip.iter().flatten().all(|v| v.is_finite())
-            && (draw.custom_vertex() || draw.pose.is_some() || draw.mesh.0.bounds.visible(&clip));
+            && (draw.custom_vertex() || draw.pose.is_some() || draw.mesh.bounds().visible(&clip));
         let value = keep.then_some(Instance {
             clip,
             tint: draw.tint,
@@ -596,7 +598,10 @@ impl Commands {
                     item.stage = offsets;
                 }
             }
-            if let Some(rows) = &draw.pose {
+            if let Some(quad) = draw.mesh.quad() {
+                item.light_base = self.parameters.len() as u32;
+                self.parameters.extend_from_slice(&quad.rows);
+            } else if let Some(rows) = &draw.pose {
                 item.light_base = self.parameters.len() as u32;
                 self.parameters.extend_from_slice(rows);
             } else if let Some(light) = &draw.lighting {

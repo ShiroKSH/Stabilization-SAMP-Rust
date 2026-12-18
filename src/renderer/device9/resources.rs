@@ -15,6 +15,7 @@ type Slot<T> = OnceLock<Result<T>>;
 type Resources<K, V> = HashMap<K, Slot<V>>;
 #[derive(Default)]
 pub(super) struct Cache {
+    template: Option<Mesh>,
     meshes: Resources<MeshKey, Mesh>,
     textures: Resources<Arc<Surface>, Texture>,
     pub previous_textures: HashMap<usize, std::sync::Weak<Surface>>,
@@ -115,6 +116,21 @@ unsafe fn assemble(raw: *const c_void, range: Range<usize>) {
     }
 }
 
+struct Quads<'a> {
+    template: &'a Mesh,
+    extent: [u32; 2],
+    tasks: Vec<(&'a Geometry, &'a Slot<Mesh>)>,
+}
+
+unsafe fn prepare_quads(ptr: *const c_void, range: Range<usize>) {
+    // SAFETY: the owner holds all immutable streams until dispatch returns.
+    // Each unique geometry has its own output slot. No device calls here.
+    let work = unsafe { &*ptr.cast::<Quads<'_>>() };
+    for (geometry, slot) in &work.tasks[range] {
+        let _ = slot.set(geometry.quad(work.extent, work.template));
+    }
+}
+
 enum Task<'a> {
     Mesh(&'a Geometry, &'a Slot<Mesh>),
     Texture(&'a Surface, &'a Slot<Texture>),
@@ -160,9 +176,11 @@ impl Cache {
         let mut entries = Vec::new();
         let mut bytes = 0;
         let mut poses = 0;
+        let mut eligible = 0;
         for group in groups() {
             let packet = &group[0];
             bytes += packet.geometry_bytes();
+            eligible += usize::from(packet.geometry.can_quad());
             if !packet.pose.is_empty() {
                 poses += group.len();
             }
@@ -194,6 +212,7 @@ impl Cache {
             )
         };
         let mut next = Self {
+            template: self.template.clone(),
             work: super::FrameWork {
                 lookup: report,
                 textures: batch.texture_work,
@@ -207,10 +226,23 @@ impl Cache {
                 .collect(),
             ..Default::default()
         };
+        // Avoid allocating a template for an isolated pair of triangles.
+        // Once active, promote cached screen meshes to the same template.
+        if next.template.is_none() && eligible >= 32 {
+            next.template = Some(super::super::d3d9::Quad::template(assets)?);
+            totals.uploads += 1;
+        }
         for (group, entry) in groups().zip(&mut entries) {
             let mesh = next.meshes.entry(entry.key.clone()).or_default();
-            if let Some(retained) = entry.retained.take() {
-                let _ = mesh.set(Ok(retained));
+            if let Some(retained) = entry.retained.take()
+                && (retained.quad().is_some()
+                    || next.template.is_none()
+                    || !entry.key.geometry.can_quad())
+            {
+                let cached_quad = retained.quad().is_some();
+                if mesh.set(Ok(retained)).is_ok() && cached_quad {
+                    next.work.reused_quads += 1;
+                }
             }
             for texture in group.iter().flat_map(|p| p.material.textures()).flatten() {
                 next.textures
@@ -229,10 +261,34 @@ impl Cache {
                 tasks.push(Task::Program(&binding.program));
             }
         }
+        let mut quads = Vec::new();
         for (key, slot) in &next.meshes {
-            if slot.get().is_none() {
+            if slot.get().is_some() {
+                continue;
+            }
+            if next.template.is_some() && key.geometry.can_quad() {
+                quads.push((key.geometry.as_ref(), slot));
+            } else {
                 tasks.push(Task::Mesh(&key.geometry, slot))
             }
+        }
+        if let Some(template) = &next.template {
+            let work = Quads {
+                template,
+                extent,
+                tasks: quads,
+            };
+            assert_sync(&work);
+            // SAFETY: disjoint ranges of unique missing sprites, joined here.
+            next.work.quads = unsafe {
+                pool.dispatch_tiled(
+                    work.tasks.len(),
+                    32,
+                    4,
+                    prepare_quads,
+                    std::ptr::from_ref(&work).cast(),
+                )
+            };
         }
         for (key, slot) in &next.textures {
             if slot.get().is_none() {

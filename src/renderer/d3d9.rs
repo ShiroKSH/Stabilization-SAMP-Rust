@@ -1,9 +1,11 @@
 //! Conversion of geometry submitted by a Direct3D 9
 //! producer. Ownership of the original stream ends at the synchronous upload.
 mod luminance;
+mod sprites;
 use super::lighting::LightVertex;
 use super::{Assets, Matrix, Mesh, Texture, Vertex, invalid};
 use crate::executor::{Executor, Report};
+pub(super) use sprites::Quad;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -386,13 +388,7 @@ impl Stream<'_> {
         self.upload_fields(assets, pool, None, Skinning::Cpu)
     }
 
-    pub(super) fn upload_fields(
-        &self,
-        assets: &Assets,
-        pool: &Executor,
-        channels: Option<Channels>,
-        skinning: Skinning,
-    ) -> Result<(Mesh, Report)> {
+    fn layout(&self, channels: Option<Channels>, skinning: Skinning) -> Result<Layout> {
         let mut layout = Layout::parse(self, skinning)?;
         let weighted = matches!(
             layout.position,
@@ -416,6 +412,21 @@ impl Stream<'_> {
             }
             layout.fields = fields;
         }
+        Ok(layout)
+    }
+
+    pub(super) fn upload_fields(
+        &self,
+        assets: &Assets,
+        pool: &Executor,
+        channels: Option<Channels>,
+        skinning: Skinning,
+    ) -> Result<(Mesh, Report)> {
+        let layout = self.layout(channels, skinning)?;
+        let weighted = matches!(
+            layout.position,
+            Position::Skin { .. } | Position::Shader { .. }
+        );
         let n = self.vertices.len() / self.stride;
         if !(1..=4_194_304).contains(&n) {
             return Err(invalid("invalid vertex count"));
