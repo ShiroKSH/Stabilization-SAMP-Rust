@@ -1,6 +1,6 @@
 use super::super::d3d9::{Indices, Stream};
 use super::super::{Assets, Draw, Mesh, Texture};
-use super::state::Material;
+use super::state::{Bone, Material};
 use super::{Executor, invalid};
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -32,6 +32,7 @@ pub(super) struct Packet {
 
 #[derive(Hash, Eq, PartialEq)]
 pub(super) struct Geometry {
+    palette: Vec<Bone>,
     kind: i32,
     fvf: u32,
     n: u32,
@@ -233,6 +234,7 @@ impl RawDraw {
         let state = unsafe { device.CreateStateBlock(D3DSBT_ALL)? };
         Ok(Packet {
             geometry: Arc::new(Geometry {
+                palette: material.palette(device, &data)?,
                 kind: kind.0,
                 fvf: material.fvf,
                 n,
@@ -247,13 +249,18 @@ impl RawDraw {
 }
 impl Geometry {
     pub fn upload(&self, assets: &Assets, extent: [u32; 2], pool: &Executor) -> Result<Mesh> {
+        let palette: Vec<_> = self
+            .palette
+            .iter()
+            .map(|matrix| matrix.map(|row| row.map(f32::from_bits)))
+            .collect();
         let stream = Stream {
             fvf: self.fvf,
             stride: self.stride as usize,
             vertices: &self.data,
             primitive: D3DPRIMITIVETYPE(self.kind),
             extent,
-            palette: &[],
+            palette: &palette,
             indices: if self.indices.is_empty() {
                 Indices::Sequential
             } else {
@@ -266,6 +273,7 @@ impl Geometry {
 impl Packet {
     pub fn bytes(&self) -> usize {
         self.geometry.data.len()
+            + self.geometry.palette.len() * size_of::<Bone>()
             + self.geometry.indices.len() * size_of::<u32>()
             + self.material.texture.as_ref().map_or(0, |t| t.data.len())
     }

@@ -7,12 +7,79 @@ use windows::core::{IUnknown, Interface, Result};
 use windows_numerics::Matrix4x4;
 
 pub(super) struct Material {
+    skin: Option<Skin>,
     pub fvf: u32,
     pub stride: u32,
     pub world: Matrix,
     pub blend: Blend,
     pub cutoff: u8,
     pub texture: Option<Arc<Surface>>,
+}
+#[derive(Clone, Copy)]
+struct Skin {
+    weights: usize,
+    indexed: bool,
+}
+
+pub(super) type Bone = [[u32; 4]; 4];
+
+impl Skin {
+    fn read(d: &IDirect3DDevice9, slots: u32, indexed: bool) -> Result<Option<Self>> {
+        let (mut blend, mut indices) = (0, 0);
+        // SAFETY: the owner thread reads the current fixed-function state.
+        unsafe {
+            d.GetRenderState(D3DRS_VERTEXBLEND, &mut blend)?;
+            d.GetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, &mut indices)?;
+        }
+        if slots == 0 && !indexed && blend == 0 && indices == 0 {
+            return Ok(None);
+        }
+        let Some(weights) = slots.checked_sub(u32::from(indexed)) else {
+            return Err(invalid("invalid vertex blend layout"));
+        };
+        if (indices != 0) != indexed
+            || weights > 3
+            || (weights == 0 && !indexed)
+            || blend
+                != if weights == 0 {
+                    D3DVBF_0WEIGHTS.0 as u32
+                } else {
+                    weights
+                }
+        {
+            return Err(invalid("unsupported vertex blend state"));
+        }
+        Ok(Some(Self {
+            weights: weights as usize,
+            indexed,
+        }))
+    }
+
+    fn palette(self, d: &IDirect3DDevice9, bytes: &[u8], stride: usize) -> Result<Vec<Bone>> {
+        let mut used = [false; 256];
+        if self.indexed {
+            let start = 12 + self.weights * 4;
+            for record in bytes.chunks_exact(stride) {
+                for &index in &record[start..=start + self.weights] {
+                    used[index as usize] = true;
+                }
+            }
+        } else {
+            used[..=self.weights].fill(true);
+        }
+        let mut palette = Vec::new();
+        for (index, _) in used.iter().enumerate().filter(|(_, read)| **read) {
+            let value = transform(d, D3DTRANSFORMSTATETYPE(256 + index as i32))?;
+            if value.map(|row| row[3]) != [0., 0., 0., 1.]
+                || !value.iter().flatten().all(|v| v.is_finite())
+            {
+                return Err(invalid("invalid bone transform"));
+            }
+            palette.resize(index + 1, [[0; 4]; 4]);
+            palette[index] = value.map(|row| row.map(f32::to_bits));
+        }
+        Ok(palette)
+    }
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -248,6 +315,13 @@ fn stage_texture(
 }
 
 impl Material {
+    pub fn palette(&self, d: &IDirect3DDevice9, data: &[u8]) -> Result<Vec<Bone>> {
+        match self.skin {
+            Some(skin) => skin.palette(d, data, self.stride as usize),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn read(
         d: &IDirect3DDevice9,
         extent: [u32; 2],
@@ -259,16 +333,31 @@ impl Material {
         unsafe {
             d.GetFVF(&mut fvf)?;
         }
-        let screen = fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZRHW;
+        let position = fvf & D3DFVF_POSITION_MASK;
+        let screen = position == D3DFVF_XYZRHW;
+        let slots = match position {
+            D3DFVF_XYZ | D3DFVF_XYZRHW => 0,
+            D3DFVF_XYZB1 | D3DFVF_XYZB2 | D3DFVF_XYZB3 | D3DFVF_XYZB4 => {
+                (position - D3DFVF_XYZB1) / 2 + 1
+            }
+            _ => return Err(invalid("unsupported position layout")),
+        };
+        let skin = Skin::read(d, slots, fvf & D3DFVF_LASTBETA_UBYTE4 != 0)?;
         let coords = fvf & D3DFVF_TEX1 != 0;
-        if (!screen && fvf & D3DFVF_POSITION_MASK != D3DFVF_XYZ)
-            || fvf & !(D3DFVF_POSITION_MASK | D3DFVF_DIFFUSE | D3DFVF_TEX1 | D3DFVF_NORMAL) != 0
+        if fvf
+            & !(D3DFVF_POSITION_MASK
+                | D3DFVF_DIFFUSE
+                | D3DFVF_TEX1
+                | D3DFVF_NORMAL
+                | D3DFVF_LASTBETA_UBYTE4)
+            != 0
             || fvf & D3DFVF_DIFFUSE == 0
             || (screen && fvf & D3DFVF_NORMAL != 0)
         {
             return Err(invalid("unsupported vertex declaration"));
         }
         let stride = 16
+            + 4 * slots
             + 4 * u32::from(screen)
             + 12 * u32::from(fvf & D3DFVF_NORMAL != 0)
             + 8 * u32::from(coords);
@@ -296,7 +385,7 @@ impl Material {
             || get(D3DRS_SPECULARENABLE)? != 0
             || get(D3DRS_CLIPPLANEENABLE)? != 0
             || get(D3DRS_CLIPPING)? == 0
-            || (!screen && (get(D3DRS_LIGHTING)? != 0 || get(D3DRS_VERTEXBLEND)? != 0))
+            || (!screen && get(D3DRS_LIGHTING)? != 0)
         {
             return Err(invalid("native rendering state"));
         }
@@ -341,7 +430,12 @@ impl Material {
             IDENTITY
         } else {
             let view = compose(&transform(d, D3DTS_VIEW)?, &transform(d, D3DTS_PROJECTION)?);
-            let mut matrix = compose(&transform(d, D3DTRANSFORMSTATETYPE(256))?, &view);
+            // Bone transforms already map positions into world space.
+            let mut matrix = if skin.is_some() {
+                view
+            } else {
+                compose(&transform(d, D3DTRANSFORMSTATETYPE(256))?, &view)
+            };
             for row in &mut matrix {
                 row[0] += row[3] / extent[0] as f32;
                 row[1] -= row[3] / extent[1] as f32;
@@ -349,6 +443,7 @@ impl Material {
             matrix
         };
         Ok(Self {
+            skin,
             fvf,
             stride,
             world,

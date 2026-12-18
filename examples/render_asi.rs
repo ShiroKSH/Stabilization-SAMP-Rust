@@ -185,18 +185,41 @@ fn exercise_output(api: &Api, output: &Output9) {
     }
 }
 
-fn exercise_device(api: &Api, device_api: &DeviceApi, tiles: bool) {
+enum Scene {
+    Gradient,
+    Tiles,
+    Skin,
+}
+fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
     use windows::Win32::Graphics::Direct3D9::IDirect3DDevice9;
     use windows::core::Interface;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
     let host = common::hidden_window();
     let mut points = common::screen_vertices();
-    let native = common::device9(host.0).unwrap();
-    let expected = if tiles {
-        common::tiles(&native, true);
-        common::read_back_buffer(&native).unwrap()
+    let native = if matches!(scene, Scene::Skin) {
+        use windows::Win32::Graphics::Direct3D9::{
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, D3DMULTISAMPLE_NONE,
+        };
+        common::device9_processing(
+            host.0,
+            [128, 64],
+            D3DMULTISAMPLE_NONE,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
+        )
+        .unwrap()
     } else {
-        common::reference_image(host.0, &points).unwrap()
+        common::device9(host.0).unwrap()
+    };
+    let expected = match scene {
+        Scene::Skin => {
+            common::skin_groups(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
+        Scene::Tiles => {
+            common::tiles(&native, true);
+            common::read_back_buffer(&native).unwrap()
+        }
+        Scene::Gradient => common::reference_image(host.0, &points).unwrap(),
     };
     let mut record = Totals::default();
     let mut output = vec![[0u8; 4]; expected.len()];
@@ -218,7 +241,17 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, tiles: bool) {
         std::thread::scope(|s| {
             s.spawn(|| assert!((device_api.stop)() < 0)).join().unwrap();
         });
-        if tiles {
+        if matches!(scene, Scene::Skin) {
+            common::skin_groups(&d);
+            d.Present(null(), null(), Default::default(), null())
+                .unwrap();
+            ok((device_api.poll)(&mut record));
+            println!("D3D9 skin vertices=294912 {record:?}");
+            assert_eq!(
+                (record.frames, record.uploads, record.accepted_draws),
+                (1, 192, 192)
+            );
+        } else if matches!(scene, Scene::Tiles) {
             for (change, count) in [(false, 512), (false, 512), (true, 513)] {
                 common::tiles(&d, change);
                 d.Present(null(), null(), Default::default(), null())
@@ -312,8 +345,9 @@ fn main() -> std::io::Result<()> {
             let entry: DeviceEntry = std::mem::transmute(raw);
             let device_api = &*entry();
             assert_eq!(device_api.bytes as usize, size_of::<DeviceApi>());
-            exercise_device(api, device_api, false);
-            exercise_device(api, device_api, true);
+            for scene in [Scene::Gradient, Scene::Tiles, Scene::Skin] {
+                exercise_device(api, device_api, scene);
+            }
         }
         if FreeLibrary(dll) == 0 {
             return Err(std::io::Error::last_os_error());

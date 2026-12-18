@@ -131,6 +131,19 @@ pub fn device9_mode(
     size: [u32; 2],
     mode: D3DMULTISAMPLE_TYPE,
 ) -> windows::core::Result<IDirect3DDevice9> {
+    device9_processing(
+        window,
+        size,
+        mode,
+        D3DCREATE_HARDWARE_VERTEXPROCESSING as u32,
+    )
+}
+pub fn device9_processing(
+    window: HWND,
+    size: [u32; 2],
+    mode: D3DMULTISAMPLE_TYPE,
+    processing: u32,
+) -> windows::core::Result<IDirect3DDevice9> {
     // SAFETY: the caller holds its own hidden test window on this thread.
     unsafe {
         let d3d = Direct3DCreate9(D3D_SDK_VERSION).expect("D3D9 runtime");
@@ -151,7 +164,7 @@ pub fn device9_mode(
             0,
             D3DDEVTYPE_HAL,
             window,
-            D3DCREATE_HARDWARE_VERTEXPROCESSING as u32,
+            processing,
             &mut settings,
             &mut device,
         )?;
@@ -273,6 +286,69 @@ pub fn tiles(device: &IDirect3DDevice9, change: bool) {
         }
     }
     unsafe {
+        device.EndScene().unwrap();
+    }
+}
+
+pub fn skin_groups(device: &IDirect3DDevice9) {
+    use windows_numerics::Matrix4x4;
+    let mut triangles = Vec::with_capacity(16 * 16 * 6);
+    for row in 0..16 {
+        for col in 0..16 {
+            for [dx, dy] in [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]] {
+                let u = (col + dx) as f32 / 16.;
+                let v = (row + dy) as f32 / 16.;
+                triangles.push([
+                    ((u - 0.5) * 6. / 64.).to_bits(),
+                    ((v - 0.5) * 4. / 32.).to_bits(),
+                    0.25f32.to_bits(),
+                    v.to_bits(),
+                    u32::from_le_bytes([3, 7, 0, 0]),
+                    0xff007fb2u32,
+                ]);
+            }
+        }
+    }
+    // SAFETY: all models use the same complete stream and separate poses.
+    // The controller can reuse both matrix slots as soon as the draw returns.
+    unsafe {
+        begin_native(device);
+        device
+            .SetFVF(D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE)
+            .unwrap();
+        device
+            .SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_1WEIGHTS.0 as u32)
+            .unwrap();
+        device
+            .SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, 1)
+            .unwrap();
+        for row in 0..12 {
+            for col in 0..16 {
+                let x = (col as f32 * 8. + 3.5) / 64. - 1.;
+                let y = 1. - (row as f32 * 5. + 3.5) / 32.;
+                for (id, shift) in [(3, -1.), (7, 1.)] {
+                    let bone = Matrix4x4 {
+                        M11: 1.,
+                        M22: 1.,
+                        M33: 1.,
+                        M44: 1.,
+                        M41: x + shift / 64.,
+                        M42: y,
+                        ..Default::default()
+                    };
+                    device
+                        .SetTransform(D3DTRANSFORMSTATETYPE(256 + id), &bone)
+                        .unwrap();
+                }
+                device
+                    .DrawPrimitiveUP(D3DPT_TRIANGLELIST, 512, triangles.as_ptr().cast(), 24)
+                    .unwrap();
+            }
+        }
+        device
+            .SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, 0)
+            .unwrap();
+        device.SetRenderState(D3DRS_VERTEXBLEND, 0).unwrap();
         device.EndScene().unwrap();
     }
 }

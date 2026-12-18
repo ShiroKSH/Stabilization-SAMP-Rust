@@ -889,6 +889,206 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
 }
 
 #[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_replay_keeps_previous_pose() {
+    use windows_numerics::Matrix4x4;
+    let host = hidden_window();
+    let native = common::device9_processing(
+        host.0,
+        [128, 64],
+        D3DMULTISAMPLE_NONE,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
+    )
+    .unwrap();
+    joint_scene(&native, true, 0.5);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let adapter = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+    let d = adapter.device();
+    joint_scene(d, true, 0.5);
+    let changed = Matrix4x4 {
+        M11: 1.,
+        M22: 1.,
+        M33: 1.,
+        M44: 1.,
+        M41: -1.,
+        ..Default::default()
+    };
+    let joint = D3DTRANSFORMSTATETYPE(256 + 7);
+    unsafe {
+        d.SetTransform(joint, &changed).unwrap();
+    }
+    let actual = read_back_buffer(d).unwrap();
+    assert_eq!(adapter.totals().replayed_draws, 1);
+    let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!("pose replay compared={} diff={diff}", actual.len());
+    assert_eq!(diff, 0);
+    let mut current = Matrix4x4::default();
+    unsafe {
+        d.GetTransform(joint, &mut current).unwrap();
+    }
+    assert_eq!(current, changed);
+    adapter.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_parallel_skin_groups() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9_processing(
+        host.0,
+        [128, 64],
+        D3DMULTISAMPLE_NONE,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
+    )
+    .unwrap();
+    common::skin_groups(&native);
+    let reference = read_back_buffer(&native).unwrap();
+    assert_eq!(
+        reference.iter().filter(|p| p[1] == 127).count(),
+        192 * 6 * 4
+    );
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let adapter = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let d = adapter.device();
+    common::skin_groups(d);
+    unsafe {
+        d.Present(null(), null(), HWND::default(), null()).unwrap();
+    }
+    let t = adapter.totals();
+    println!("skin_groups vertices=294912 {t:?}");
+    assert_eq!((t.frames, t.accepted_draws, t.uploads), (1, 192, 192));
+    let actual = finish_offscreen(&adapter).pixels().unwrap();
+    let diff = actual
+        .iter()
+        .zip(&reference)
+        .filter(|(p, q)| p != q)
+        .count();
+    println!("skin_groups compared={} diff={diff}", actual.len());
+    assert_eq!(diff, 0);
+}
+
+fn joint_scene(device: &IDirect3DDevice9, indexed: bool, offset: f32) {
+    use windows_numerics::Matrix4x4;
+    let (a, b) = if indexed { (3u8, 7u8) } else { (0u8, 1u8) };
+    let fvf = D3DFVF_DIFFUSE
+        | if indexed {
+            D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4
+        } else {
+            D3DFVF_XYZB1
+        };
+    let mut data = Vec::new();
+    for [x, y, weight] in [
+        [-0.5f32, 0.5, 0.75],
+        [0.5, 0.5, 0.25],
+        [0.5, -0.5, 0.25],
+        [-0.5, -0.5, 0.75],
+    ] {
+        data.extend([x, y, 0.25, weight].into_iter().flat_map(f32::to_le_bytes));
+        if indexed {
+            data.extend_from_slice(&[a, b, 0, 0]);
+        }
+        data.extend_from_slice(&0xffa36411u32.to_le_bytes());
+    }
+    // SAFETY: both layouts describe a complete four-vertex triangle fan with
+    // two affine world matrices, one explicit weight and one inferred weight.
+    unsafe {
+        begin_native(device);
+        device.SetFVF(fvf).unwrap();
+        device
+            .SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_1WEIGHTS.0 as u32)
+            .unwrap();
+        device
+            .SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, u32::from(indexed))
+            .unwrap();
+        for (index, x) in [(a, -0.25), (b, offset)] {
+            let transform = Matrix4x4 {
+                M11: 1.,
+                M22: 1.,
+                M33: 1.,
+                M44: 1.,
+                M41: x,
+                ..Default::default()
+            };
+            device
+                .SetTransform(D3DTRANSFORMSTATETYPE(256 + i32::from(index)), &transform)
+                .unwrap();
+        }
+        device
+            .DrawPrimitiveUP(
+                D3DPT_TRIANGLEFAN,
+                2,
+                data.as_ptr().cast(),
+                if indexed { 24 } else { 20 },
+            )
+            .unwrap();
+        device.EndScene().unwrap();
+        device
+            .SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, 0)
+            .unwrap();
+        device.SetRenderState(D3DRS_VERTEXBLEND, 0).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a desktop and physical D3D9 and D3D11 devices"]
+fn hardware_ordinary_blended_matrices() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9_processing(
+        host.0,
+        [128, 64],
+        D3DMULTISAMPLE_NONE,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
+    )
+    .unwrap();
+    for indexed in [false, true] {
+        joint_scene(&native, indexed, 0.5);
+        let reference = read_back_buffer(&native).unwrap();
+        let coverage = reference.iter().filter(|p| p[0] == 163).count();
+        assert_eq!(coverage, 2816);
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let adapter =
+            device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        let d = adapter.device();
+        for (offset, uploads) in [(0.25, 1), (0.25, 1), (0.5, 2)] {
+            joint_scene(d, indexed, offset);
+            unsafe {
+                d.Present(null(), null(), HWND::default(), null()).unwrap();
+            }
+            assert_eq!(
+                adapter.totals().uploads,
+                uploads,
+                "{:?}",
+                adapter.last_error()
+            );
+        }
+        adapter.close().unwrap();
+        let start = std::time::Instant::now();
+        let mut output = loop {
+            if let Some((gpu, progress)) = adapter.finish().unwrap() {
+                assert_eq!(progress.completed, 3);
+                break gpu;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(8));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        let pixels = output.pixels().unwrap();
+        let differences = pixels
+            .iter()
+            .zip(&reference)
+            .filter(|(p, q)| p != q)
+            .count();
+        println!(
+            "skin indexed={indexed} coverage={coverage} compared={} differences={differences}",
+            pixels.len()
+        );
+        assert_eq!(differences, 0);
+    }
+}
+
+#[test]
 fn warp_multisample_resolves_before_readback_and_resize() {
     assert!(Renderer::with_samples(Driver::Warp, 64, 32, 3).is_err());
     let mut gpu = Renderer::with_samples(Driver::Warp, 64, 32, 4).unwrap();
