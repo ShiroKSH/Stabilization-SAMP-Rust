@@ -191,7 +191,7 @@ impl Cache {
         totals.upload_mask |= report.cpu_mask as u32;
         totals.upload_peak = totals.upload_peak.max(report.peak);
         let mut frame = Frame {
-            clear: batch.clear,
+            clear: batch.clear.ok_or_else(|| invalid("missing colour clear"))?,
             draws: Vec::with_capacity(batch.packets.len()),
             ..Default::default()
         };

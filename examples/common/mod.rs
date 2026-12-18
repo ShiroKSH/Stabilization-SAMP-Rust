@@ -718,15 +718,14 @@ pub fn depth_scene(d: &IDirect3DDevice9) {
         d.SetRenderState(D3DRS_ZENABLE, 1).unwrap();
         d.SetRenderState(D3DRS_ZWRITEENABLE, 1).unwrap();
         d.SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE).unwrap();
-        d.Clear(
-            0,
-            std::ptr::null(),
-            (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) as u32,
-            0xff000000,
-            1.,
-            0,
-        )
-        .unwrap();
+        let full = D3DRECT {
+            x1: 0,
+            y1: 0,
+            x2: 128,
+            y2: 64,
+        };
+        d.Clear(1, &full, D3DCLEAR_ZBUFFER as u32, 0xfffafafa, 1., 0)
+            .unwrap();
         d.SetTransform(D3DTRANSFORMSTATETYPE(256), &world(0., 0., 0.5))
             .unwrap();
         d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, wall.as_ptr().cast(), 16)

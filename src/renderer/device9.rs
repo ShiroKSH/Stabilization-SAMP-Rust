@@ -22,7 +22,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::core::{Error, Interface, Result};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -56,7 +56,7 @@ struct Batch {
     pool: Arc<Executor>,
     texture_work: crate::executor::Report,
     mouse: Option<super::camera::Sample>,
-    clear: [f32; 4],
+    clear: Option<[f32; 4]>,
     filtering: Anisotropy,
     depth: bool,
     packets: Vec<Packet>,
@@ -90,6 +90,7 @@ struct Device {
     table: &'static IDirect3DDevice9_Vtbl,
     refs: AtomicU32,
     owner: u32,
+    output_window: HWND,
     state: RefCell<State>,
     native: IDirect3DDevice9,
     buffers: buffers::Registry,
@@ -165,7 +166,7 @@ impl Adapter {
             p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
             true,
         )?;
-        let adapter = Self::new(native, gpu, pool)?;
+        let adapter = Self::wrap(native, gpu, pool, p.hDeviceWindow)?;
         if options.adaptive_filtering {
             adapter.adaptive_filtering(true)?;
         }
@@ -173,6 +174,15 @@ impl Adapter {
     }
 
     pub fn new(native: &IDirect3DDevice9, renderer: Renderer, pool: Arc<Executor>) -> Result<Self> {
+        Self::wrap(native, renderer, pool, HWND::default())
+    }
+
+    fn wrap(
+        native: &IDirect3DDevice9,
+        renderer: Renderer,
+        pool: Arc<Executor>,
+        output_window: HWND,
+    ) -> Result<Self> {
         let mut creation = D3DDEVICE_CREATION_PARAMETERS::default();
         // SAFETY: query a caller-owned live device on its owner thread.
         unsafe {
@@ -216,6 +226,7 @@ impl Adapter {
             table: &interface::METHODS,
             refs: AtomicU32::new(1),
             owner: unsafe { GetCurrentThreadId() },
+            output_window,
             state: RefCell::new(state),
             native: native.clone(),
             buffers: Default::default(),
@@ -439,9 +450,19 @@ impl Device {
             state.scene = live;
         }
     }
-    fn clear(&self, color: u32, flags: u32) {
+    fn before_clear(&self) -> Result<Option<Batch>> {
+        let mut state = self.borrow()?;
+        if state.batch.as_ref().is_some_and(|b| !b.packets.is_empty()) {
+            state.flush(&self.native)?;
+        }
+        Ok(state.batch.take())
+    }
+    fn clear(&self, color: u32, flags: u32, area: Option<D3DRECT>, previous: Option<Batch>) {
         let Ok(mut state) = self.borrow() else { return };
         if state.closing
+            || area.is_some_and(|r| {
+                [r.x1, r.y1, r.x2, r.y2] != [0, 0, state.size[0] as i32, state.size[1] as i32]
+            })
             || state.worker.as_ref().is_none_or(RenderWorker::is_finished)
             || !state::full_target(&self.native, state.size, state.samples).unwrap_or(false)
             || !state::clip(&self.native, state.size)
@@ -456,18 +477,27 @@ impl Device {
         {
             state.filter = Some((Instant::now(), state.assets.recommended_anisotropy()));
         }
-        state.batch = Some(Batch {
+        let mut batch = previous.unwrap_or_else(|| Batch {
             pool: state.pool.clone(),
             texture_work: Default::default(),
-            mouse: state.mouse.as_ref().and_then(super::camera::Mouse::sample),
-            filtering: state.filter.map_or(Anisotropy::Off, |(_, a)| a),
-            clear: [r, g, b, a].map(|x| f32::from(x) / 255.),
-            depth: flags & D3DCLEAR_ZBUFFER as u32 != 0,
+            mouse: None,
+            filtering: Anisotropy::Off,
+            clear: None,
+            depth: false,
             packets: Vec::new(),
             textures: HashMap::new(),
             previous_textures: std::mem::take(&mut state.cache.previous_textures),
             bytes: 0,
         });
+        // A depth-only clear cannot start an independent colour frame. Merge
+        // full clears only until the first draw or a native target barrier.
+        batch.depth |= flags & D3DCLEAR_ZBUFFER as u32 != 0;
+        if flags & D3DCLEAR_TARGET as u32 != 0 {
+            batch.clear = Some([r, g, b, a].map(|x| f32::from(x) / 255.));
+            batch.mouse = state.mouse.as_ref().and_then(super::camera::Mouse::sample);
+            batch.filtering = state.filter.map_or(Anisotropy::Off, |(_, a)| a);
+        }
+        state.batch = Some(batch);
     }
     fn reset(&self) -> Result<()> {
         let mut state = self.borrow()?;
@@ -485,7 +515,11 @@ impl Device {
         let Some(batch) = &mut state.batch else {
             return Ok(false);
         };
-        if !state.scene || batch.packets.len() >= 4096 || batch.bytes >= CAPTURE_BYTES {
+        if batch.clear.is_none()
+            || !state.scene
+            || batch.packets.len() >= 4096
+            || batch.bytes >= CAPTURE_BYTES
+        {
             state.flush(&self.native)?;
             return Ok(false);
         }

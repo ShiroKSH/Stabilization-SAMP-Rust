@@ -280,17 +280,20 @@ unsafe extern "system" fn Clear(
 ) -> HRESULT {
     let device = unsafe { &*this.cast::<Device>() };
     let native = &device.native;
-    let eligible = n == 0
-        && rects.is_null()
-        && (flags & D3DCLEAR_TARGET as u32) != 0
+    let eligible = ((n == 0 && rects.is_null()) || (n == 1 && !rects.is_null()))
+        && (flags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) as u32) != 0
         && (flags & D3DCLEAR_ZBUFFER as u32 == 0 || depth == 1.);
-    if let Err(e) = device.fallback() {
-        return e.code();
-    }
+    let previous = match device.before_clear() {
+        Ok(batch) => batch,
+        Err(e) => return e.code(),
+    };
     let hr =
         unsafe { (native.vtable().Clear)(native.as_raw(), n, rects, flags, color, depth, stencil) };
     if hr.is_ok() && eligible {
-        device.clear(color, flags);
+        // SAFETY: for one rectangle the caller supplies a readable D3DRECT
+        // through the return of Clear, already accepted by the native device.
+        let area = (n == 1).then(|| unsafe { rects.read_unaligned() });
+        device.clear(color, flags, area, previous);
     }
     hr
 }
@@ -302,7 +305,10 @@ unsafe extern "system" fn Present(
     region: *const RGNDATA,
 ) -> HRESULT {
     let device = unsafe { &*this.cast::<Device>() };
-    let full = source.is_null() && dest.is_null() && window.is_invalid() && region.is_null();
+    let full = source.is_null()
+        && dest.is_null()
+        && region.is_null()
+        && (window.0.is_null() || window == device.output_window);
     match device.present(full) {
         Err(e) => e.code(),
         Ok(true) => S_OK,

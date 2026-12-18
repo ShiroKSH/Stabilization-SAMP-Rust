@@ -866,18 +866,18 @@ fn hardware_ordinary_alternating_window() {
     let native = common::device9(host.0).unwrap();
     let adapter = device9::Adapter::windowed(&native, Executor::new(7).unwrap().into()).unwrap();
     let d = adapter.device();
-    let show = || unsafe { d.Present(null(), null(), HWND::default(), null()).unwrap() };
-    for _ in 0..3 {
+    let show = |window| unsafe { d.Present(null(), null(), window, null()).unwrap() };
+    for window in [host.0, HWND::default(), host.0] {
         begin_native(d);
         unsafe {
             d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
                 .unwrap();
             d.EndScene().unwrap();
         }
-        show();
+        show(window);
         let pixels = mix_native(d);
         assert_eq!(pixels[32 * 128 + 90], [90, 50, 129, 255]);
-        show();
+        show(window);
         let progress = adapter.progress().unwrap();
         assert_eq!(progress.submitted, progress.rendered);
         unsafe { d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap() };
@@ -887,6 +887,19 @@ fn hardware_ordinary_alternating_window() {
     assert_eq!(
         (stats.frames, stats.native_frames, stats.replayed_draws),
         (3, 3, 3)
+    );
+    let alternate = hidden_window();
+    begin_native(d);
+    unsafe {
+        d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+            .unwrap();
+        d.EndScene().unwrap();
+    }
+    show(alternate.0);
+    let routed = adapter.totals();
+    assert_eq!(
+        (routed.frames, routed.native_frames, routed.replayed_draws),
+        (3, 4, 4)
     );
     adapter.close().unwrap();
     let start = Instant::now();
@@ -901,6 +914,90 @@ fn hardware_ordinary_alternating_window() {
             PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE);
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_split_clears_require_complete_colour() {
+    use std::ptr::{null, null_mut};
+    let host = hidden_window();
+    let points = screen_vertices();
+    let pool = std::sync::Arc::new(Executor::new(2).unwrap());
+    for (width, between) in [(128, false), (0, false), (96, false), (128, true)] {
+        let native = common::device9(host.0).unwrap();
+        let draw = |d: &IDirect3DDevice9| unsafe {
+            let mut depth = None;
+            d.CreateDepthStencilSurface(
+                128,
+                64,
+                D3DFMT_D24S8,
+                D3DMULTISAMPLE_NONE,
+                0,
+                true,
+                &mut depth,
+                null_mut(),
+            )
+            .unwrap();
+            begin_native(d);
+            // The target change separates the setup clear from the new scene.
+            d.SetDepthStencilSurface(depth.as_ref().unwrap()).unwrap();
+            d.Clear(0, null(), D3DCLEAR_ZBUFFER as u32, 0xffffffff, 1., 0)
+                .unwrap();
+            if width > 0 {
+                let area = D3DRECT {
+                    x1: 0,
+                    y1: 0,
+                    x2: width,
+                    y2: 64,
+                };
+                d.Clear(1, &area, D3DCLEAR_TARGET as u32, 0xff214378, 0., 0)
+                    .unwrap();
+            }
+            d.SetRenderState(D3DRS_ZENABLE, 1).unwrap();
+            d.SetRenderState(D3DRS_ZWRITEENABLE, 1).unwrap();
+            let fan = || {
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+                    .unwrap()
+            };
+            fan();
+            if between {
+                d.Clear(0, null(), D3DCLEAR_ZBUFFER as u32, 0, 1., 0)
+                    .unwrap();
+                fan();
+            }
+            d.EndScene().unwrap();
+        };
+        draw(&native);
+        let expected = read_back_buffer(&native).unwrap();
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, pool.clone()).unwrap();
+        let d = api.device();
+        draw(d);
+        let translated = width == 128 && !between;
+        if !translated {
+            assert_eq!(api.totals().replayed_draws, u64::from(between));
+            assert!(read_back_buffer(&native).unwrap() == expected);
+        }
+        unsafe {
+            d.Present(null(), null(), HWND::default(), null()).unwrap();
+        }
+        let t = api.totals();
+        println!(
+            "D3D9 depth first width={width} mid_clear={between} frames={} replayed={}",
+            t.frames, t.replayed_draws
+        );
+        assert_eq!(
+            (t.frames, t.native_frames),
+            (u64::from(translated), u64::from(!translated)),
+            "{:?}",
+            api.last_error()
+        );
+        if translated {
+            assert!(finish_offscreen(&api).pixels().unwrap() == expected);
+        } else {
+            api.close().unwrap();
+        }
     }
 }
 

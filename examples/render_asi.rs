@@ -325,8 +325,12 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 common::texture_stages(&d);
                 ("texture_stages", 2, 16)
             };
-            d.Present(null(), null(), Default::default(), null())
-                .unwrap();
+            let window = if matches!(scene, Scene::Depth) {
+                host.0
+            } else {
+                Default::default()
+            };
+            d.Present(null(), null(), window, null()).unwrap();
             ok((device_api.poll)(&mut record));
             println!("D3D9 {name} {record:?}");
             assert_eq!(
