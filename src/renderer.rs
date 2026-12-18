@@ -14,7 +14,8 @@ use crate::executor::{Executor, Report};
 pub use assets::{Assets, Mesh, Texture};
 use pipeline::Pipeline;
 pub use scene::{
-    Blend, Cull, Draw, Frame, IDENTITY, Matrix, MipFilter, RasterState, Sampling, Vertex, compose,
+    Anisotropy, Blend, Cull, Draw, Fog, FogCurve, FogDepth, Frame, IDENTITY, Matrix, MipFilter,
+    RasterState, Sampling, Vertex, compose,
 };
 use scene::{Commands, Instance};
 use target::{Stream, Target};
@@ -111,6 +112,8 @@ impl Renderer {
                 .all(|v| v.is_finite())
             || frame.draws.iter().any(|d| {
                 !self.assets.owns(&d.mesh, d.texture.as_ref())
+                    || (d.raster.sampling.anisotropy != Anisotropy::Off
+                        && !d.raster.sampling.supports_anisotropy())
                     || d.raster.scissor.is_some_and(|[x, y, r, b]| {
                         x > r || y > b || r > self.target.width || b > self.target.height
                     })

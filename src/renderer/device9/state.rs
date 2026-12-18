@@ -1,5 +1,6 @@
 use super::super::{
-    Blend, Cull, IDENTITY, Matrix, MipFilter, RasterState, Sampling, compose, invalid,
+    Anisotropy, Blend, Cull, Fog, FogCurve, FogDepth, IDENTITY, Matrix, MipFilter, RasterState,
+    Sampling, compose, invalid,
 };
 use super::Batch;
 use super::textures::{Surface, capture};
@@ -18,6 +19,7 @@ pub(super) struct Material {
     pub world: Matrix,
     pub blend: Blend,
     pub raster: RasterState,
+    pub fog: Fog,
     pub cutoff: u8,
     pub texture: Option<Arc<Surface>>,
 }
@@ -166,6 +168,7 @@ fn stage_texture(
     d: &IDirect3DDevice9,
     batch: &mut Batch,
     coords: bool,
+    world: bool,
 ) -> Result<(Option<Arc<Surface>>, Sampling)> {
     let stage = |p| -> Result<u32> {
         let mut v = 0;
@@ -226,12 +229,27 @@ fn stage_texture(
         D3DTADDRESS_CLAMP => Ok(true),
         _ => Err(invalid("unsupported texture addressing")),
     };
-    let point = |state| match D3DTEXTUREFILTERTYPE(sampler(state)? as i32) {
+    let min = D3DTEXTUREFILTERTYPE(sampler(D3DSAMP_MINFILTER)? as i32);
+    let mag = D3DTEXTUREFILTERTYPE(sampler(D3DSAMP_MAGFILTER)? as i32);
+    let point = |filter| match filter {
         D3DTEXF_LINEAR => Ok(false),
         D3DTEXF_POINT => Ok(true),
+        D3DTEXF_ANISOTROPIC if min == D3DTEXF_ANISOTROPIC => Ok(false),
         _ => Err(invalid("unsupported texture filtering")),
     };
-    let sampling = Sampling {
+    let mut sampling = Sampling {
+        anisotropy: if min == D3DTEXF_ANISOTROPIC {
+            match sampler(D3DSAMP_MAXANISOTROPY)? {
+                1 => Anisotropy::Off,
+                2 => Anisotropy::X2,
+                4 => Anisotropy::X4,
+                8 => Anisotropy::X8,
+                16 => Anisotropy::X16,
+                _ => return Err(invalid("native anisotropy level")),
+            }
+        } else {
+            Anisotropy::Off
+        },
         mip: match D3DTEXTUREFILTERTYPE(sampler(D3DSAMP_MIPFILTER)? as i32) {
             D3DTEXF_NONE => MipFilter::Disabled,
             D3DTEXF_POINT => MipFilter::Point,
@@ -240,9 +258,16 @@ fn stage_texture(
         },
         clamp_u: clamp(D3DSAMP_ADDRESSU)?,
         clamp_v: clamp(D3DSAMP_ADDRESSV)?,
-        point_min: point(D3DSAMP_MINFILTER)?,
-        point_mag: point(D3DSAMP_MAGFILTER)?,
+        point_min: point(min)?,
+        point_mag: point(mag)?,
     };
+    if min == D3DTEXF_ANISOTROPIC && !sampling.supports_anisotropy() {
+        return Err(invalid("native anisotropic sampler combination"));
+    }
+    if world && min == D3DTEXF_LINEAR && mag == D3DTEXF_LINEAR && sampling.mip == MipFilter::Linear
+    {
+        sampling.anisotropy = batch.filtering;
+    }
     Ok((Some(capture(&base.cast()?, sampling.mip, batch)?), sampling))
 }
 
@@ -261,6 +286,65 @@ pub(super) fn clip(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<Option<[u32
         return Err(invalid("invalid scissor extent"));
     }
     Ok(Some([l as u32, t as u32, r as u32, b as u32]))
+}
+
+fn fog(
+    d: &IDirect3DDevice9,
+    get: impl Fn(D3DRENDERSTATETYPE) -> Result<u32>,
+    projection: Matrix,
+    eye: Option<Matrix>,
+) -> Result<Fog> {
+    let mut caps = D3DCAPS9::default();
+    unsafe {
+        d.GetDeviceCaps(&mut caps)?;
+    }
+    let table = D3DFOGMODE(get(D3DRS_FOGTABLEMODE)? as i32);
+    let (mode, depth) = if table == D3DFOG_NONE {
+        let Some(view) = eye else {
+            return Err(invalid("native transformed vertex fog"));
+        };
+        if get(D3DRS_RANGEFOGENABLE)? != 0 || caps.RasterCaps & D3DPRASTERCAPS_FOGVERTEX as u32 == 0
+        {
+            return Err(invalid("native vertex fog"));
+        }
+        (
+            D3DFOGMODE(get(D3DRS_FOGVERTEXMODE)? as i32),
+            FogDepth::Vertex(view.map(|row| row[2])),
+        )
+    } else {
+        if caps.RasterCaps & D3DPRASTERCAPS_FOGTABLE as u32 == 0 {
+            return Err(invalid("native pixel fog"));
+        }
+        // The native fixed-function path uses the Z interpolant for an
+        // affine projection and for a unit Z scale, including infinite far planes.
+        let affine = projection.map(|row| row[3]) == [0., 0., 0., 1.];
+        let depth = if !affine
+            && projection[2][2] != 1.
+            && caps.RasterCaps & D3DPRASTERCAPS_WFOG as u32 != 0
+        {
+            FogDepth::PixelW
+        } else if caps.RasterCaps & D3DPRASTERCAPS_ZFOG as u32 != 0 {
+            if eye.is_some() {
+                FogDepth::ClipZ
+            } else {
+                FogDepth::PixelZ
+            }
+        } else {
+            return Err(invalid("native fog depth"));
+        };
+        (table, depth)
+    };
+    let curve = match mode {
+        D3DFOG_LINEAR => FogCurve::Linear {
+            start: f32::from_bits(get(D3DRS_FOGSTART)?),
+            end: f32::from_bits(get(D3DRS_FOGEND)?),
+        },
+        D3DFOG_EXP => FogCurve::Exponential(f32::from_bits(get(D3DRS_FOGDENSITY)?)),
+        D3DFOG_EXP2 => FogCurve::ExponentialSquared(f32::from_bits(get(D3DRS_FOGDENSITY)?)),
+        _ => return Err(invalid("native fog factor")),
+    };
+    let [b, g, r, _] = get(D3DRS_FOGCOLOR)?.to_le_bytes();
+    Fog::new([r, g, b], curve, depth)
 }
 
 impl Material {
@@ -317,7 +401,6 @@ impl Material {
             || get(D3DRS_DITHERENABLE)? != 0
             || get(D3DRS_FILLMODE)? != D3DFILL_SOLID.0 as u32
             || get(D3DRS_COLORWRITEENABLE)? != 15
-            || get(D3DRS_FOGENABLE)? != 0
             || get(D3DRS_STENCILENABLE)? != 0
             || get(D3DRS_SRGBWRITEENABLE)? != 0
             || get(D3DRS_SPECULARENABLE)? != 0
@@ -364,21 +447,34 @@ impl Material {
                 _ => return Err(invalid("unsupported alpha test")),
             }
         };
-        let world = if screen {
-            IDENTITY
+        let fogged = get(D3DRS_FOGENABLE)? != 0;
+        let (world, fog) = if screen {
+            let mist = if fogged {
+                fog(d, get, transform(d, D3DTS_PROJECTION)?, None)?
+            } else {
+                Fog::default()
+            };
+            (IDENTITY, mist)
         } else {
-            let view = compose(&transform(d, D3DTS_VIEW)?, &transform(d, D3DTS_PROJECTION)?);
+            let view = transform(d, D3DTS_VIEW)?;
+            let projection = transform(d, D3DTS_PROJECTION)?;
             // Bone transforms already map positions into world space.
-            let mut matrix = if skin.is_some() {
+            let eye = if skin.is_some() {
                 view
             } else {
                 compose(&transform(d, D3DTRANSFORMSTATETYPE(256))?, &view)
+            };
+            let mut matrix = compose(&eye, &projection);
+            let mist = if fogged {
+                fog(d, get, projection, Some(eye))?
+            } else {
+                Fog::default()
             };
             for row in &mut matrix {
                 row[0] += row[3] / extent[0] as f32;
                 row[1] -= row[3] / extent[1] as f32;
             }
-            matrix
+            (matrix, mist)
         };
         let cull = match D3DCULL(get(D3DRS_CULLMODE)? as i32) {
             D3DCULL_NONE => Cull::None,
@@ -387,7 +483,7 @@ impl Material {
             _ => return Err(invalid("unsupported cull mode")),
         };
         let scissor = clip(d, extent)?;
-        let (texture, sampling) = stage_texture(d, batch, coords)?;
+        let (texture, sampling) = stage_texture(d, batch, coords, !screen)?;
         Ok(Self {
             skin,
             channels: input.channels,
@@ -397,6 +493,7 @@ impl Material {
             blend,
             cutoff,
             texture,
+            fog,
             raster: RasterState {
                 cull,
                 scissor,

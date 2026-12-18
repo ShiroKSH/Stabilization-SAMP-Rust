@@ -1,5 +1,5 @@
 use super::scene::{Bounds, Vertex};
-use super::{Driver, invalid, output};
+use super::{Anisotropy, Driver, invalid, output};
 use std::sync::Arc;
 use windows::Win32::Foundation::{E_INVALIDARG, HMODULE};
 use windows::Win32::Graphics::Direct3D::*;
@@ -91,6 +91,26 @@ impl Assets {
             .position(|&x| x == 0)
             .unwrap_or(desc.Description.len());
         Ok(String::from_utf16_lossy(&desc.Description[..end]))
+    }
+
+    /// Keep the application's sampler when the operating system cannot
+    /// report a memory budget or the local segment is under pressure.
+    pub fn recommended_anisotropy(&self) -> Anisotropy {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+        };
+        let query = || -> Result<Anisotropy> {
+            let dx: IDXGIDevice = self.device.cast()?;
+            let mut memory = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: query node zero of the adapter that owns this device.
+            unsafe {
+                let adapter: IDXGIAdapter3 = dx.GetAdapter()?.cast()?;
+                let dedicated = adapter.GetDesc()?.DedicatedVideoMemory;
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory)?;
+                Ok(quality(memory.Budget, memory.CurrentUsage, dedicated))
+            }
+        };
+        query().unwrap_or_default()
     }
     pub fn feature_level(&self) -> &'static str {
         if self.level == D3D_FEATURE_LEVEL_11_1 {
@@ -237,4 +257,30 @@ impl Assets {
             owner: self.owner.clone(),
         })))
     }
+}
+
+fn quality(budget: u64, usage: u64, dedicated: usize) -> Anisotropy {
+    let free = budget.saturating_sub(usage);
+    if free < 256 << 20 || free < budget / 10 {
+        Anisotropy::Off
+    } else if dedicated < 512 << 20 || free < 768 << 20 {
+        Anisotropy::X2
+    } else if free < 2048u64 << 20 {
+        Anisotropy::X4
+    } else {
+        Anisotropy::X8
+    }
+}
+
+#[test]
+fn filter_respects_memory_pressure() {
+    let mb = 1u64 << 20;
+    let card = 1024usize << 20;
+    assert_eq!(quality(0, 0, card), Anisotropy::Off);
+    assert_eq!(quality(4096 * mb, 4200 * mb, card), Anisotropy::Off);
+    assert_eq!(quality(4096 * mb, 3700 * mb, card), Anisotropy::Off);
+    assert_eq!(quality(4096 * mb, 0, 0), Anisotropy::X2);
+    assert_eq!(quality(4096 * mb, 3500 * mb, card), Anisotropy::X2);
+    assert_eq!(quality(4096 * mb, 3000 * mb, card), Anisotropy::X4);
+    assert_eq!(quality(4096 * mb, 512 * mb, card), Anisotropy::X8);
 }

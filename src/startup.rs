@@ -180,7 +180,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
         return true;
     }
     if settings.windowed_d3d9 {
-        crate::game_device::arm(table);
+        crate::game_device::arm(table, settings.adaptive_filtering);
     }
     write_line(
         log,

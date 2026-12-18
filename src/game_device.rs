@@ -32,6 +32,7 @@ const WRITABLE: &[u32] = &[PAGE_READWRITE, PAGE_EXECUTE_READWRITE];
 struct Plan {
     table: usize,
     window: usize,
+    adaptive_filtering: bool,
 }
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -129,12 +130,19 @@ fn window() -> Option<(usize, u32)> {
         (thread != 0 && process == GetCurrentProcessId()).then_some((hwnd, thread))
     }
 }
-pub(crate) fn arm(table: usize) {
+pub(crate) fn arm(table: usize, adaptive_filtering: bool) {
     let Some((window, owner)) = window() else {
         set(Status::Info("no_window"));
         return;
     };
-    if PLAN.set(Plan { table, window }).is_ok() {
+    if PLAN
+        .set(Plan {
+            table,
+            window,
+            adaptive_filtering,
+        })
+        .is_ok()
+    {
         set(Status::Info("waiting_owner"));
         OWNER.store(owner, Release);
     }
@@ -180,7 +188,15 @@ unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
     // SAFETY: the supported edition owns one IDirect3DDevice9 reference in
     // this aligned SDK field. Only its window thread can update it.
     let slot = unsafe { AtomicPtr::from_ptr(DEVICE as *mut *mut c_void) };
-    let outcome = unsafe { connect(slot, plan.window, runtime.pool.clone(), same) };
+    let outcome = unsafe {
+        connect(
+            slot,
+            plan.window,
+            runtime.pool.clone(),
+            plan.adaptive_filtering,
+            same,
+        )
+    };
     set(match outcome {
         Ok(report) => Status::Running(report),
         Err(reason) => Status::Info(reason),
@@ -262,6 +278,7 @@ unsafe fn connect(
     slot: &AtomicPtr<c_void>,
     expected: usize,
     pool: Arc<Executor>,
+    adaptive_filtering: bool,
     same: impl FnOnce() -> bool,
 ) -> Result<Weak<Metrics>, &'static str> {
     let raw = slot.load(Acquire);
@@ -297,6 +314,11 @@ unsafe fn connect(
     }
     let report = Arc::downgrade(&metrics);
     let adapter = Adapter::windowed(&native, pool).map_err(|_| "unsupported_display")?;
+    if adaptive_filtering {
+        adapter
+            .adaptive_filtering(true)
+            .map_err(|_| "device_busy")?;
+    }
     let interface = adapter.for_game(metrics).map_err(|_| "device_busy")?;
     if !same() {
         return Err("host_changed");
@@ -388,20 +410,20 @@ fn hardware_owner_thread_transfer() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
-            connect(&slot, 0, pool.clone(), || true).unwrap_err(),
+            connect(&slot, 0, pool.clone(), false, || true).unwrap_err(),
             "unsupported_device"
         );
         let window = host.0.0.addr();
         assert_eq!(
-            connect(&slot, window, pool.clone(), || false).unwrap_err(),
+            connect(&slot, window, pool.clone(), false, || false).unwrap_err(),
             "host_changed"
         );
         assert_eq!(slot.load(Acquire), ptr);
-        let info = connect(&slot, window, pool.clone(), || true).unwrap();
+        let info = connect(&slot, window, pool.clone(), true, || true).unwrap();
         set(Status::Running(info.clone()));
         assert_ne!(slot.load(Acquire), ptr);
         assert_eq!(
-            connect(&slot, window, pool, || true).unwrap_err(),
+            connect(&slot, window, pool, false, || true).unwrap_err(),
             "nonstandard_device"
         );
         let d = IDirect3DDevice9::from_raw(slot.swap(null_mut(), AcqRel));

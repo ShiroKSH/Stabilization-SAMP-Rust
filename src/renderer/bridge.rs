@@ -470,6 +470,7 @@ unsafe extern "C" fn submit(input: *const Snapshot) -> i32 {
                 alpha_test: item.alpha_test,
                 blend,
                 raster: Default::default(),
+                fog: Default::default(),
             });
         }
         s.worker.submit(frame)?;

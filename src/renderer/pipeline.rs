@@ -1,4 +1,4 @@
-use super::scene::{Blend, Cull, MipFilter, RasterState};
+use super::scene::{Anisotropy, Blend, Cull, MipFilter, RasterState};
 use super::{invalid, output};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{Fxc::*, ID3DBlob};
@@ -40,7 +40,7 @@ pub(super) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3D
     }
     code.ok_or_else(|| invalid("shader compiler produced no code"))
 }
-fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 10] {
+fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 14] {
     let element = |semantic, index, format, slot, offset| D3D11_INPUT_ELEMENT_DESC {
         SemanticName: semantic,
         SemanticIndex: index,
@@ -65,6 +65,10 @@ fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 10] {
         element(s!("TRANSFORM"), 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48),
         element(s!("COLOR"), 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 64),
         element(s!("THRESHOLD"), 0, DXGI_FORMAT_R32_FLOAT, 1, 68),
+        element(s!("HAZE"), 0, DXGI_FORMAT_R8G8B8A8_UINT, 1, 72),
+        element(s!("HAZE"), 1, DXGI_FORMAT_R32_UINT, 1, 76),
+        element(s!("HAZE"), 2, DXGI_FORMAT_R32G32_FLOAT, 1, 80),
+        element(s!("HAZE"), 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 88),
     ]
 }
 
@@ -168,7 +172,7 @@ impl Pipeline {
                 D3D11_TEXTURE_ADDRESS_WRAP
             }
         };
-        let mut samplers = Vec::with_capacity(48);
+        let mut samplers = Vec::with_capacity(80);
         for key in 0..48 {
             let desc = D3D11_SAMPLER_DESC {
                 Filter: match (key >= 32, key & 3) {
@@ -187,6 +191,20 @@ impl Pipeline {
                 ..sampler
             };
             samplers.push(unsafe { output(|out| device.CreateSamplerState(&desc, Some(out)))? });
+        }
+        for quality in [2, 4, 8, 16] {
+            for key in 0..8 {
+                let desc = D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_ANISOTROPIC,
+                    MaxAnisotropy: quality,
+                    AddressU: address(key & 1 != 0),
+                    AddressV: address(key & 2 != 0),
+                    MaxLOD: if key & 4 == 0 { 0. } else { f32::MAX },
+                    ..sampler
+                };
+                samplers
+                    .push(unsafe { output(|out| device.CreateSamplerState(&desc, Some(out)))? });
+            }
         }
         // SAFETY: the compiled vertex shader defines the exact input signature.
         unsafe {
@@ -231,15 +249,22 @@ impl Pipeline {
             Cull::CounterClockwise => 2,
         };
         let s = mode.sampling;
-        let key = usize::from(s.point_min)
-            | (usize::from(s.point_mag) << 1)
-            | (usize::from(s.clamp_u) << 2)
-            | (usize::from(s.clamp_v) << 3)
-            | match s.mip {
-                MipFilter::Disabled => 0,
-                MipFilter::Point => 16,
-                MipFilter::Linear => 32,
-            };
+        let key = if s.anisotropy != Anisotropy::Off {
+            48 + 8 * (s.anisotropy as usize - 1)
+                + usize::from(s.clamp_u)
+                + 2 * usize::from(s.clamp_v)
+                + 4 * usize::from(s.mip == MipFilter::Linear)
+        } else {
+            usize::from(s.point_min)
+                | (usize::from(s.point_mag) << 1)
+                | (usize::from(s.clamp_u) << 2)
+                | (usize::from(s.clamp_v) << 3)
+                | match s.mip {
+                    MipFilter::Disabled => 0,
+                    MipFilter::Point => 16,
+                    MipFilter::Linear => 32,
+                }
+        };
         // SAFETY: draw validation bounds the rectangle. Both state arrays
         // were created on this context's device before the worker started.
         unsafe {

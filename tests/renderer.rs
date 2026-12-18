@@ -947,6 +947,363 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
 }
 
 #[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_anisotropic_samples() {
+    use std::ptr::{null, null_mut};
+    use windows::Win32::Foundation::RECT;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut image = None;
+    unsafe {
+        native
+            .CreateTexture(
+                256,
+                128,
+                0,
+                0,
+                D3DFMT_A8R8G8B8,
+                D3DPOOL_MANAGED,
+                &mut image,
+                null_mut(),
+            )
+            .unwrap();
+    }
+    let image = image.unwrap();
+    for level in 0..9 {
+        let w = 256 >> level;
+        let h = (128 >> level).max(1);
+        let mut map = D3DLOCKED_RECT::default();
+        unsafe {
+            image.LockRect(level, &mut map, null(), 0).unwrap();
+            assert!(!map.pBits.is_null() && map.Pitch >= w * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let color = 0xff000007u32
+                        | ((((x + 3 * y) * 17) as u32 & 255) << 16)
+                        | ((level * 25) << 8);
+                    map.pBits
+                        .cast::<u8>()
+                        .add((y * map.Pitch + 4 * x) as usize)
+                        .cast::<u32>()
+                        .write_unaligned(color);
+                }
+            }
+            image.UnlockRect(level).unwrap();
+        }
+    }
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let quality = gpu.assets().recommended_anisotropy();
+    println!("adaptive filtering {quality:?}");
+    let draw = |d: &IDirect3DDevice9, reference: bool| unsafe {
+        begin_native(d);
+        d.SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1).unwrap();
+        d.SetTexture(0, &image).unwrap();
+        for (op, a, b) in [
+            (D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_COLORARG2),
+            (D3DTSS_ALPHAOP, D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2),
+        ] {
+            d.SetTextureStageState(0, op, D3DTOP_MODULATE.0 as u32)
+                .unwrap();
+            d.SetTextureStageState(0, a, D3DTA_TEXTURE).unwrap();
+            d.SetTextureStageState(0, b, D3DTA_DIFFUSE).unwrap();
+        }
+        let points = [[-1f32, 1f32], [1., 1.], [1., -1.], [-1., -1.]].map(|[x, y]| {
+            [
+                x.to_bits(),
+                y.to_bits(),
+                0.25f32.to_bits(),
+                0xffffffff,
+                ((x + 1.) * 1.75).to_bits(),
+                ((1. - y) * 0.325).to_bits(),
+            ]
+        });
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        let automatic = if reference {
+            1u32 << (quality as u32)
+        } else {
+            1
+        };
+        for (i, strength) in [2, 4, 8, 16, 2, 4, 8, automatic].into_iter().enumerate() {
+            d.SetSamplerState(0, D3DSAMP_MAXANISOTROPY, strength)
+                .unwrap();
+            d.SetSamplerState(
+                0,
+                D3DSAMP_MINFILTER,
+                if strength == 1 {
+                    D3DTEXF_LINEAR
+                } else {
+                    D3DTEXF_ANISOTROPIC
+                }
+                .0 as u32,
+            )
+            .unwrap();
+            d.SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR.0 as u32)
+                .unwrap();
+            d.SetSamplerState(
+                0,
+                D3DSAMP_MIPFILTER,
+                if i < 4 { D3DTEXF_NONE } else { D3DTEXF_LINEAR }.0 as u32,
+            )
+            .unwrap();
+            let x = i as i32 * 16;
+            d.SetScissorRect(&RECT {
+                left: x,
+                top: 0,
+                right: x + 16,
+                bottom: 64,
+            })
+            .unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 24)
+                .unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    };
+    draw(&native, true);
+    let expected = read_back_buffer(&native).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+    assert_eq!(a.adaptive_filtering(true).unwrap(), quality);
+    draw(a.device(), false);
+    unsafe {
+        a.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = a.totals();
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.uploads),
+        (1, 8, 3),
+        "{:?}",
+        a.last_error()
+    );
+    let actual = finish_offscreen(&a).pixels().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    let mut errors = [0u8; 8];
+    let mut differences = 0;
+    for (i, (p, q)) in actual.iter().zip(&expected).enumerate() {
+        let stripe = (i % 128) / 16;
+        differences += usize::from(p != q);
+        for k in 0..4 {
+            errors[stripe] = errors[stripe].max(p[k].abs_diff(q[k]));
+        }
+    }
+    println!(
+        "anisotropy compared={} diff={differences} errors={errors:?}",
+        actual.len()
+    );
+    assert!(errors.iter().all(|&e| e <= 1));
+}
+
+#[test]
+fn fog_keeps_alpha_and_per_instance_hud_color() {
+    let mut gpu = Renderer::new(Driver::Warp, 64, 16).unwrap();
+    let pool = Executor::new(0).unwrap();
+    let mesh = quad(&gpu.assets());
+    let mut left = sample(&mesh, 0.75, [201, 41, 71, 128], Blend::Copy);
+    left.world[0][0] = 0.5;
+    left.world[3][0] = -0.5;
+    let mut right = left.clone();
+    right.world[3][0] = 0.5;
+    left.fog = Fog::new(
+        [2, 4, 6],
+        FogCurve::Linear {
+            start: 0.,
+            end: 0.5,
+        },
+        FogDepth::ClipZ,
+    )
+    .unwrap();
+    let frame = Frame {
+        draws: vec![left, right],
+        ..Default::default()
+    };
+    let stats = gpu.draw(&frame, &pool).unwrap();
+    assert_eq!(stats.draws, 1);
+    let pixels = gpu.pixels().unwrap();
+    for row in pixels.chunks_exact(64) {
+        assert!(row[..32].iter().all(|&p| p == [2, 4, 6, 128]));
+        assert!(row[32..].iter().all(|&p| p == [201, 41, 71, 128]));
+    }
+    for invalid in [
+        FogCurve::Exponential(f32::NAN),
+        FogCurve::ExponentialSquared(-1.),
+        FogCurve::Linear { start: 1., end: 1. },
+    ] {
+        assert!(Fog::new([0; 3], invalid, FogDepth::PixelZ).is_err());
+    }
+    assert!(
+        Fog::new(
+            [0; 3],
+            FogCurve::Exponential(0.5),
+            FogDepth::Vertex([f32::INFINITY; 4])
+        )
+        .is_err()
+    );
+}
+
+fn fog_scene(d: &IDirect3DDevice9, perspective: bool, scale: f32, offset: f32, screen: bool) {
+    use windows::Win32::Foundation::RECT;
+    use windows_numerics::Matrix4x4;
+    let projection = Matrix4x4 {
+        M11: 1.,
+        M22: 1.,
+        M33: scale,
+        M34: if perspective { 1. } else { 0. },
+        M43: offset,
+        M44: if perspective { 0. } else { 1. },
+        ..Default::default()
+    };
+    let vertices = [[-1f32, 1f32], [1., 1.], [1., -1.], [-1., -1.]].map(|[x, y]| {
+        let z = if perspective {
+            if y > 0. { 1f32 } else { 4. }
+        } else if y > 0. {
+            0.1
+        } else {
+            0.9
+        };
+        let w = if perspective { z } else { 1. };
+        if screen {
+            [
+                ((x + 1.) * 64.).to_bits(),
+                ((1. - y) * 32.).to_bits(),
+                ((z * scale + offset) / w).to_bits(),
+                w.recip().to_bits(),
+                0xffe85032,
+            ]
+        } else {
+            [
+                (x * w).to_bits(),
+                (y * w).to_bits(),
+                z.to_bits(),
+                0xffe85032,
+                0,
+            ]
+        }
+    });
+    unsafe {
+        begin_native(d);
+        d.SetTransform(D3DTS_PROJECTION, &projection).unwrap();
+        d.SetFVF((if screen { D3DFVF_XYZRHW } else { D3DFVF_XYZ }) | D3DFVF_DIFFUSE)
+            .unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        d.SetRenderState(
+            D3DRS_FOGSTART,
+            if perspective { 1f32 } else { 0.2 }.to_bits(),
+        )
+        .unwrap();
+        d.SetRenderState(D3DRS_FOGEND, if perspective { 4f32 } else { 0.8 }.to_bits())
+            .unwrap();
+        d.SetRenderState(
+            D3DRS_FOGDENSITY,
+            if perspective { 0.5f32 } else { 2. }.to_bits(),
+        )
+        .unwrap();
+        for i in 0..8 {
+            let mode = if screen && i >= 4 {
+                D3DFOG_NONE
+            } else {
+                [D3DFOG_NONE, D3DFOG_LINEAR, D3DFOG_EXP, D3DFOG_EXP2][i % 4]
+            };
+            d.SetRenderState(D3DRS_FOGENABLE, u32::from(mode != D3DFOG_NONE))
+                .unwrap();
+            d.SetRenderState(D3DRS_FOGTABLEMODE, if i < 4 { mode.0 as u32 } else { 0 })
+                .unwrap();
+            d.SetRenderState(D3DRS_FOGVERTEXMODE, if i >= 4 { mode.0 as u32 } else { 0 })
+                .unwrap();
+            d.SetRenderState(D3DRS_FOGCOLOR, if i < 4 { 0x001039e0 } else { 0x0004ad22 })
+                .unwrap();
+            let x = i as i32 * 16;
+            d.SetScissorRect(&RECT {
+                left: x,
+                top: 0,
+                right: x + 16,
+                bottom: 64,
+            })
+            .unwrap();
+            if screen {
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices.as_ptr().cast(), 20)
+                    .unwrap();
+            } else {
+                let model = vertices.map(|v| [v[0], v[1], v[2], v[3]]);
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, model.as_ptr().cast(), 16)
+                    .unwrap();
+            }
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.SetRenderState(D3DRS_FOGENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_fixed_fog() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut caps = D3DCAPS9::default();
+    unsafe {
+        native.GetDeviceCaps(&mut caps).unwrap();
+    }
+    println!(
+        "fog supports W={} Z={}",
+        caps.RasterCaps & D3DPRASTERCAPS_WFOG as u32 != 0,
+        caps.RasterCaps & D3DPRASTERCAPS_ZFOG as u32 != 0
+    );
+    for (perspective, scale, offset) in [
+        (false, 1., 0.),
+        (true, 1., -0.5),
+        (true, 1.1, -0.95),
+        (false, 0.7, 0.12),
+        (true, 1.0001, -0.1),
+        (true, 0.95, -0.25),
+    ] {
+        for screen in [false, true] {
+            fog_scene(&native, perspective, scale, offset, screen);
+            let expected = read_back_buffer(&native).unwrap();
+            let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+            let a = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+            fog_scene(a.device(), perspective, scale, offset, screen);
+            unsafe {
+                a.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap();
+            }
+            let t = a.totals();
+            assert_eq!(
+                (t.frames, t.accepted_draws, t.uploads),
+                (1, 8, 1),
+                "{:?}",
+                a.last_error()
+            );
+            let actual = finish_offscreen(&a).pixels().unwrap();
+            assert_eq!(actual.len(), expected.len());
+            let mut errors = [0u8; 8];
+            for (i, (p, q)) in actual.iter().zip(&expected).enumerate() {
+                let stripe = (i % 128) / 16;
+                for k in 0..4 {
+                    errors[stripe] = errors[stripe].max(p[k].abs_diff(q[k]));
+                }
+            }
+            let samples =
+                |v: &[[u8; 4]]| (0..8).map(|i| v[128 * 30 + 16 * i + 8]).collect::<Vec<_>>();
+            println!(
+                "fog screen={screen} scale={scale} perspective={perspective} compared={} errors={errors:?}",
+                actual.len()
+            );
+            assert_ne!(expected[128 * 30 + 40], expected[128 * 30 + 8]);
+            assert_eq!(expected[128 * 30 + 88] == expected[128 * 30 + 72], screen);
+            assert!(
+                errors.iter().all(|&e| e <= 1),
+                "reference={:?} actual={:?}",
+                samples(&expected),
+                samples(&actual)
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a desktop and physical D3D9 and D3D11 devices"]
 fn hardware_ordinary_pose_cache() {
     let host = hidden_window();

@@ -61,12 +61,29 @@ pub enum MipFilter {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Anisotropy {
+    #[default]
+    Off = 0,
+    X2 = 1,
+    X4 = 2,
+    X8 = 3,
+    X16 = 4,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sampling {
     pub mip: MipFilter,
+    pub anisotropy: Anisotropy,
     pub point_min: bool,
     pub point_mag: bool,
     pub clamp_u: bool,
     pub clamp_v: bool,
+}
+impl Sampling {
+    pub(super) fn supports_anisotropy(self) -> bool {
+        !self.point_min && !self.point_mag && self.mip != MipFilter::Point
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RasterState {
@@ -74,6 +91,69 @@ pub struct RasterState {
     /// Inclusive left/top, exclusive right/bottom in render-target pixels.
     pub scissor: Option<[u32; 4]>,
     pub sampling: Sampling,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FogCurve {
+    Linear { start: f32, end: f32 },
+    Exponential(f32),
+    ExponentialSquared(f32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FogDepth {
+    /// Interpolated Z from vertices that were already in screen space.
+    PixelZ,
+    /// Homogeneous Z before the perspective divide.
+    ClipZ,
+    PixelW,
+    /// Camera-space Z column of the local-to-view transform.
+    Vertex([f32; 4]),
+}
+
+/// Per-instance parameters. The default bypasses fog, including for HUD draws.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fog {
+    color_curve: [u8; 4],
+    depth: u32,
+    parameters: [f32; 2],
+    view_z: [f32; 4],
+}
+
+impl Fog {
+    pub fn new(
+        [r, g, b]: [u8; 3],
+        curve: FogCurve,
+        depth: FogDepth,
+    ) -> windows::core::Result<Self> {
+        let (mode, parameters) = match curve {
+            FogCurve::Linear { start, end }
+                if start.is_finite()
+                    && end.is_finite()
+                    && end > start
+                    && (end - start).is_finite() =>
+            {
+                (1, [start, end])
+            }
+            FogCurve::Exponential(d) if d.is_finite() && d >= 0. => (2, [d, 0.]),
+            FogCurve::ExponentialSquared(d) if d.is_finite() && d >= 0. => (3, [d, 0.]),
+            _ => return Err(super::invalid("invalid fog parameters")),
+        };
+        let (depth, view_z) = match depth {
+            FogDepth::PixelZ => (1, [0.; 4]),
+            FogDepth::ClipZ => (4, [0.; 4]),
+            FogDepth::PixelW => (2, [0.; 4]),
+            FogDepth::Vertex(z) if z.iter().all(|c| c.is_finite()) => (3, z),
+            _ => return Err(super::invalid("invalid fog depth")),
+        };
+        Ok(Self {
+            color_curve: [r, g, b, mode],
+            depth,
+            parameters,
+            view_z,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -85,6 +165,7 @@ pub struct Draw {
     pub alpha_test: u8,
     pub blend: Blend,
     pub raster: RasterState,
+    pub fog: Fog,
 }
 impl Draw {
     pub fn new(mesh: Mesh) -> Self {
@@ -96,6 +177,7 @@ impl Draw {
             alpha_test: 0,
             blend: Blend::Opaque,
             raster: Default::default(),
+            fog: Fog::default(),
         }
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
@@ -185,8 +267,9 @@ pub(super) struct Instance {
     pub clip: Matrix,
     pub tint: [u8; 4],
     pub cutoff: f32,
+    pub fog: Fog,
 }
-const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 72);
+const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 104);
 
 pub fn compose(left: &Matrix, right: &Matrix) -> Matrix {
     left.map(|row| {
@@ -221,6 +304,7 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
             clip,
             tint: draw.tint,
             cutoff: f32::from(draw.alpha_test) / 255.,
+            fog: draw.fog,
         });
         unsafe {
             job.slots.add(i).write(value);

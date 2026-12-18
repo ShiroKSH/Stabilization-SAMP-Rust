@@ -342,6 +342,7 @@ impl Packet {
         draw.world = self.material.world;
         draw.blend = self.material.blend;
         draw.raster = self.material.raster;
+        draw.fog = self.material.fog;
         draw.alpha_test = self.material.cutoff;
         draw.texture = texture;
         draw

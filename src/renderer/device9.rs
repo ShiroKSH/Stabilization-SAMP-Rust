@@ -9,7 +9,7 @@ mod interface;
 mod resources;
 mod state;
 mod textures;
-use super::{Assets, Driver, Frame, Progress, RenderWorker, Renderer, invalid};
+use super::{Anisotropy, Assets, Driver, Frame, Progress, RenderWorker, Renderer, invalid};
 use crate::executor::Executor;
 use input::{Packet, RawDraw};
 use state::Material;
@@ -42,6 +42,7 @@ pub struct Totals {
 const CAPTURE_BYTES: usize = 32 << 20;
 struct Batch {
     clear: [f32; 4],
+    filtering: Anisotropy,
     depth: bool,
     packets: Vec<Packet>,
     textures: HashMap<usize, Arc<textures::Surface>>,
@@ -54,6 +55,7 @@ struct State {
     layout: declaration::Cache,
     pool: Arc<Executor>,
     assets: Assets,
+    filter: Option<(Instant, Anisotropy)>,
     worker: Option<RenderWorker>,
     size: [u32; 2],
     samples: u32,
@@ -147,6 +149,7 @@ impl Adapter {
             layout: Default::default(),
             pool,
             assets,
+            filter: None,
             worker: Some(worker),
             size,
             samples,
@@ -176,6 +179,13 @@ impl Adapter {
     }
     pub fn device(&self) -> &IDirect3DDevice9 {
         &self.device
+    }
+    /// Upgrade linear mipmapped world textures on the next full frame.
+    /// Explicit D3D9 anisotropy settings and HUD draws remain unchanged.
+    pub fn adaptive_filtering(&self, enable: bool) -> Result<Anisotropy> {
+        let mut state = self.inner().borrow()?;
+        state.filter = enable.then(|| (Instant::now(), state.assets.recommended_anisotropy()));
+        Ok(state.filter.map_or(Anisotropy::Off, |(_, a)| a))
     }
     #[cfg(target_arch = "x86")]
     pub(crate) fn for_game(
@@ -345,7 +355,14 @@ impl Device {
             return;
         }
         let [b, g, r, a] = color.to_le_bytes();
+        if state
+            .filter
+            .is_some_and(|(t, _)| t.elapsed() >= Duration::from_secs(2))
+        {
+            state.filter = Some((Instant::now(), state.assets.recommended_anisotropy()));
+        }
         state.batch = Some(Batch {
+            filtering: state.filter.map_or(Anisotropy::Off, |(_, a)| a),
             clear: [r, g, b, a].map(|x| f32::from(x) / 255.),
             depth: flags & D3DCLEAR_ZBUFFER as u32 != 0,
             packets: Vec::new(),
