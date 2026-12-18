@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D9::*;
+use windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT;
 use windows::core::{IUnknown, Interface, Result};
 use windows_numerics::Matrix4x4;
 
@@ -24,6 +25,7 @@ pub(super) struct Material {
     pub model: Option<Matrix>,
     camera: [Matrix; 2],
     pub blend: Blend,
+    pub viewport: Option<D3D11_VIEWPORT>,
     pub raster: RasterState,
     pub fog: Fog,
     pub lighting: Option<super::super::Lighting>,
@@ -71,6 +73,7 @@ impl Batch {
                 continue;
             }
             if m.fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZRHW
+                || m.viewport.is_some()
                 || m.program
                     .as_ref()
                     .is_some_and(|p| p.program.custom_vertex() || p.program.writes_depth())
@@ -172,14 +175,34 @@ pub(super) fn samples(mode: D3DMULTISAMPLE_TYPE, quality: u32) -> Result<u32> {
         _ => Err(invalid("unsupported D3D9 multisample pattern")),
     }
 }
-fn full_viewport(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<bool> {
+fn viewport(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<Option<D3D11_VIEWPORT>> {
     let mut view = D3DVIEWPORT9::default();
     // SAFETY: the owner thread reads the current viewport, including state block changes.
     unsafe { d.GetViewport(&mut view)? };
-    Ok([view.X, view.Y] == [0, 0]
+    if [view.X, view.Y] == [0, 0]
         && [view.Width, view.Height] == extent
         && view.MinZ == 0.
-        && view.MaxZ == 1.)
+        && view.MaxZ == 1.
+    {
+        return Ok(None);
+    }
+    if view.Width == 0
+        || view.Height == 0
+        || view.Width > extent[0].saturating_sub(view.X)
+        || view.Height > extent[1].saturating_sub(view.Y)
+        || !(0.0..=1.0).contains(&view.MinZ)
+        || !(view.MinZ..=1.0).contains(&view.MaxZ)
+    {
+        return Err(invalid("unsupported viewport"));
+    }
+    Ok(Some(D3D11_VIEWPORT {
+        TopLeftX: view.X as f32,
+        TopLeftY: view.Y as f32,
+        Width: view.Width as f32,
+        Height: view.Height as f32,
+        MinDepth: view.MinZ,
+        MaxDepth: view.MaxZ,
+    }))
 }
 
 pub(super) fn full_target(
@@ -197,7 +220,7 @@ pub(super) fn full_target(
             && [desc.Width, desc.Height] == extent
             && samples(desc.MultiSampleType, desc.MultiSampleQuality)? == count
             && matches!(desc.Format, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)
-            && full_viewport(d, extent)?)
+            && viewport(d, extent)?.is_none())
         .then_some(current))
     }
 }
@@ -487,6 +510,9 @@ fn fog(
 
 impl Material {
     pub(super) fn clip_matrix(&self, extent: [u32; 2]) -> Matrix {
+        let [w, h] = self
+            .viewport
+            .map_or_else(|| extent.map(|v| v as f32), |v| [v.Width, v.Height]);
         if self
             .program
             .as_ref()
@@ -495,8 +521,8 @@ impl Material {
             // The program outputs clip coordinates. Supply the pixel-centre
             // adjustment after the last operation, before perspective divide.
             let mut m = IDENTITY;
-            m[3][0] = 1. / extent[0] as f32;
-            m[3][1] = -1. / extent[1] as f32;
+            m[3][0] = 1. / w;
+            m[3][1] = -1. / h;
             return m;
         }
         let [view, projection] = &self.camera;
@@ -507,8 +533,8 @@ impl Material {
         };
         let mut matrix = compose(&eye, projection);
         for row in &mut matrix {
-            row[0] += row[3] / extent[0] as f32;
-            row[1] -= row[3] / extent[1] as f32;
+            row[0] += row[3] / w;
+            row[1] -= row[3] / h;
         }
         matrix
     }
@@ -517,6 +543,7 @@ impl Material {
     // Check the state actually read for this draw before sharing a snapshot.
     pub fn same_pose_state(&self, previous: &Self) -> bool {
         self.skin == previous.skin
+            && self.viewport == previous.viewport
             && self.depth == previous.depth
             && self.output == previous.output
             && match (&self.program, &previous.program) {
@@ -609,9 +636,9 @@ impl Material {
         // A batch retains its verified back buffer until Present or a barrier.
         // Check for a target switch every draw without querying the swap chain again.
         let current = unsafe { d.GetRenderTarget(0)? };
+        let viewport = viewport(d, extent)?;
         let lit = !custom_vertex && !screen && get(D3DRS_LIGHTING)? != 0;
         if current.as_raw() != batch.target.as_raw()
-            || !full_viewport(d, extent)?
             || (count > 1
                 && (get(D3DRS_MULTISAMPLEANTIALIAS)? == 0
                     || get(D3DRS_MULTISAMPLEMASK)? != u32::MAX))
@@ -732,7 +759,20 @@ impl Material {
             D3DCULL_CCW => Cull::CounterClockwise,
             _ => return Err(invalid("unsupported cull mode")),
         };
-        let scissor = clip(d, extent)?;
+        let mut scissor = clip(d, extent)?;
+        if screen && let Some(view) = viewport {
+            // XYZRHW already contains absolute screen coordinates and depth.
+            // Only clip it to the intersection, including an empty rectangle.
+            let [l, t, r, b] = scissor.unwrap_or([0, 0, extent[0], extent[1]]);
+            let x = l.max(view.TopLeftX as u32);
+            let y = t.max(view.TopLeftY as u32);
+            scissor = Some([
+                x,
+                y,
+                r.min((view.TopLeftX + view.Width) as u32).max(x),
+                b.min((view.TopLeftY + view.Height) as u32).max(y),
+            ]);
+        }
         let bias = if z == 1 {
             super::super::merger::Bias::from_d24(
                 cull,
@@ -776,6 +816,7 @@ impl Material {
             detail,
             fog,
             lighting,
+            viewport,
             raster: RasterState {
                 cull,
                 scissor,

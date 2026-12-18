@@ -529,6 +529,9 @@ impl Material {
         draw.output = self.output.clone();
         draw.program = self.program.clone();
         draw.world = self.clip_matrix(extent);
+        if self.fvf & D3DFVF_POSITION_MASK != D3DFVF_XYZRHW {
+            draw.viewport = self.viewport;
+        }
         draw.blend = self.blend;
         draw.raster = self.raster;
         draw.fog = self.fog;

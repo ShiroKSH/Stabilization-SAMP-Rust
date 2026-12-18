@@ -290,7 +290,8 @@ impl Renderer {
             let mut last_detail = None;
             let mut last_program = None;
             let mut last_animated = false;
-            let mut line_view_ready = false;
+            let mut viewport = None;
+            let mut line_view = None;
             let horizon =
                 self.ambient
                     .as_ref()
@@ -310,6 +311,12 @@ impl Renderer {
                     last_depth = stamp;
                 }
                 let indirect = self.occlusion.draw(ctx, &self.target, index);
+                if viewport != item.viewport {
+                    viewport = item.viewport;
+                    let view = viewport.unwrap_or_else(|| self.target.viewport());
+                    // SAFETY: the capture path checked the bounds against this target.
+                    unsafe { ctx.RSSetViewports(Some(&[view])) };
+                }
                 let mesh = &item.mesh.0;
                 let image = &item.texture.as_ref().unwrap_or(&self.white).0.view;
                 let detail = item.detail.as_ref();
@@ -357,9 +364,10 @@ impl Renderer {
                     last = Some(output);
                 }
                 if expand {
-                    if !line_view_ready {
-                        self.pipeline.line_viewport(ctx, extent);
-                        line_view_ready = true;
+                    if line_view != Some(viewport) {
+                        self.pipeline
+                            .line_viewport(ctx, viewport.unwrap_or_else(|| self.target.viewport()));
+                        line_view = Some(viewport);
                     }
                     self.pipeline.lines(ctx, true, detail.is_some());
                 }

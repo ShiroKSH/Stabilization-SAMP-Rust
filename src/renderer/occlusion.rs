@@ -119,6 +119,7 @@ impl Plan {
             // fragment would have failed the depth test. An explicit pixel
             // depth can also make a hidden primitive pass that test.
             if item.output.is_some()
+                || item.viewport.is_some()
                 || item.custom_vertex()
                 || item.pose.is_some()
                 || item.mesh.lines()

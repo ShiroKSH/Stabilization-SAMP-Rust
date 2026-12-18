@@ -447,6 +447,50 @@ fn hardware_ordinary_shader_depth() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_mixed_viewports() {
+    for (samples, mode) in [
+        (1, D3DMULTISAMPLE_NONE),
+        (2, D3DMULTISAMPLE_2_SAMPLES),
+        (4, D3DMULTISAMPLE_4_SAMPLES),
+    ] {
+        let host = hidden_window();
+        let native = common::device9_mode(host.0, [128, 64], mode).unwrap();
+        common::viewports::draw(&native, mode);
+        let expected = read_back_buffer(&native).unwrap();
+        assert_eq!(expected[16 * 128 + 31], [193, 90, 19, 255]);
+        assert_eq!(expected[35 * 128 + 79], [23, 40, 65, 255]);
+        assert_eq!(expected[35 * 128 + 95], [193, 90, 19, 255]);
+        assert_eq!(expected[16 * 128 + 108], [32, 220, 119, 255]);
+        assert_eq!(expected[22 * 128 + 125], [172, 220, 255, 255]);
+        let mut gpu = Renderer::with_samples(Driver::Hardware, 128, 64, samples).unwrap();
+        gpu.set_occlusion(Occlusion::On);
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        common::viewports::draw(api.device(), mode);
+        unsafe {
+            api.device()
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let t = api.totals();
+        println!("viewports samples={samples} {t:?} {:?}", api.last_error());
+        assert_eq!(
+            (t.frames, t.accepted_draws, t.rejected_draws, t.uploads),
+            (1, 8, 0, 5)
+        );
+        let actual = finish_offscreen(&api).pixels().unwrap();
+        assert_eq!(actual.len(), 8192);
+        assert_eq!(actual.len(), expected.len());
+        let diff = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        println!(
+            "viewports samples={samples} pixels={} differences={diff}",
+            actual.len()
+        );
+        assert_eq!(diff, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_viewport_restored_by_state_block() {
     let host = hidden_window();
     let native = common::device9(host.0).unwrap();
@@ -483,12 +527,21 @@ fn hardware_ordinary_viewport_restored_by_state_block() {
     let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
     let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
     paint(api.device());
+    assert_eq!(api.pending_state_blocks(), 2);
+    assert!(read_back_buffer(api.device()).unwrap() == expected);
     let t = api.totals();
     assert_eq!(
         (t.accepted_draws, t.replayed_draws, t.rejected_draws),
-        (1, 1, 1)
+        (2, 2, 0)
     );
-    assert!(read_back_buffer(api.device()).unwrap() == expected);
+    paint(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    assert_eq!(api.totals().frames, 1);
+    assert!(finish_offscreen(&api).pixels().unwrap() == expected);
 }
 
 #[test]

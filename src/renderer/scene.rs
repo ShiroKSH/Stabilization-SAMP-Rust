@@ -244,6 +244,7 @@ impl AlphaComparison {
 
 #[derive(Clone)]
 pub struct Draw {
+    pub(super) viewport: Option<windows::Win32::Graphics::Direct3D11::D3D11_VIEWPORT>,
     pub(super) depth_pass: Option<super::merger::Clear<f32>>,
     pub(super) output: Option<super::merger::Binding>,
     pub(super) program: Option<super::shaders::Binding>,
@@ -268,6 +269,7 @@ pub struct Draw {
 impl Draw {
     pub fn new(mesh: Mesh) -> Self {
         Self {
+            viewport: None,
             output: None,
             depth_pass: None,
             program: None,
@@ -335,6 +337,7 @@ impl Draw {
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
         self.mesh.matches(&next.mesh)
+            && self.viewport == next.viewport
             && self.depth_pass == next.depth_pass
             && self.pose.is_some() == next.pose.is_some()
             && self.output == next.output

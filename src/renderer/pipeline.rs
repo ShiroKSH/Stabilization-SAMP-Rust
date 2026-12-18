@@ -388,10 +388,10 @@ impl Pipeline {
         }
     }
 
-    pub fn line_viewport(&self, ctx: &ID3D11DeviceContext, [w, h]: [u32; 2]) {
+    pub fn line_viewport(&self, ctx: &ID3D11DeviceContext, view: D3D11_VIEWPORT) {
         // SAFETY: the four constants fill exactly one owned 16-byte buffer.
         unsafe {
-            let viewport = [w as f32, h as f32, 1. / w as f32, 1. / h as f32];
+            let viewport = [view.Width, view.Height, view.TopLeftX, view.TopLeftY];
             ctx.UpdateSubresource(&self.line_view, 0, None, viewport.as_ptr().cast(), 0, 0);
         }
     }

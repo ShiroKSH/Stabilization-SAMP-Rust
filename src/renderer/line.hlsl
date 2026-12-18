@@ -17,10 +17,10 @@ void lineStrip(line Pixel edge[2], inout TriangleStream<LinePixel> stream) {
     float2 normal = float2(-delta.y,delta.x)*rsqrt(length2);
     // Pad the side edges past the rasterizer's subpixel rounding. Evaluate
     // the exact half-pixel distance at each covered sample in lineSurface.
-    float2 halfWidth = normal * (1.0 + 1.0/64.0) * viewport.zw;
+    float2 halfWidth = normal * (1.0 + 1.0/64.0) / viewport.xy;
     float4 anchor = a.w >= b.w ? a : b;
     float2 screen = float2(1,-1);
-    float2 start = (anchor.xy/anchor.w * screen + 1) * (0.5*viewport.xy);
+    float2 start = viewport.zw + (anchor.xy/anchor.w * screen + 1) * (0.5*viewport.xy);
     LinePixel p;
     p.plane = float4(normal * screen,start);
     [unroll]

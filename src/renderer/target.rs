@@ -166,17 +166,20 @@ impl Target {
         }
     }
 
-    pub fn bind(&self, ctx: &ID3D11DeviceContext, clear: &[f32; 4]) {
-        let viewport = D3D11_VIEWPORT {
+    pub fn viewport(&self) -> D3D11_VIEWPORT {
+        D3D11_VIEWPORT {
             Width: self.width as f32,
             Height: self.height as f32,
             MaxDepth: 1.,
             ..Default::default()
-        };
+        }
+    }
+
+    pub fn bind(&self, ctx: &ID3D11DeviceContext, clear: &[f32; 4]) {
         // SAFETY: both views own their resources until after submission.
         unsafe {
             ctx.OMSetRenderTargets(Some(&[Some(self.view.clone())]), &self.depth);
-            ctx.RSSetViewports(Some(&[viewport]));
+            ctx.RSSetViewports(Some(&[self.viewport()]));
             ctx.ClearRenderTargetView(&self.view, clear);
         }
         self.clear_depth(ctx, 1.);

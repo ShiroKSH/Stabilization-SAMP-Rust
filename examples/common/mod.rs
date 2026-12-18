@@ -8,6 +8,7 @@ pub mod masks;
 pub mod palette;
 pub mod shader_depth;
 pub mod stencil;
+pub mod viewports;
 
 pub struct Window(pub HWND);
 impl Drop for Window {

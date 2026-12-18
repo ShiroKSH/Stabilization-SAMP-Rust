@@ -199,6 +199,7 @@ enum Scene {
     LargeTexture,
     DynamicMap,
     CompactMasks,
+    Viewports,
     Depth,
     Dense,
     Perspective,
@@ -238,6 +239,13 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Viewports => {
+            common::viewports::draw(
+                &native,
+                windows::Win32::Graphics::Direct3D9::D3DMULTISAMPLE_NONE,
+            );
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Lines { .. } => {
             common::lines::draw(&native, true);
             common::read_back_buffer(&native).unwrap()
@@ -381,6 +389,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::LargeTexture
                 | Scene::DynamicMap
                 | Scene::CompactMasks
+                | Scene::Viewports
         ) {
             let (name, uploads, draws) = if let Scene::Effect(profile) = scene {
                 common::effects::Effect::new(&d, profile).draw(&d, true);
@@ -440,6 +449,12 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::AlphaMasks) {
                 common::alpha_masks(&d, true);
                 ("alpha_masks", 2, 32)
+            } else if matches!(scene, Scene::Viewports) {
+                common::viewports::draw(
+                    &d,
+                    windows::Win32::Graphics::Direct3D9::D3DMULTISAMPLE_NONE,
+                );
+                ("viewports", 5, 8)
             } else if matches!(scene, Scene::CompactMasks) {
                 common::masks::draw(&d);
                 ("compact_masks", 4, 3)
@@ -612,6 +627,7 @@ fn main() -> std::io::Result<()> {
                 Scene::LargeTexture,
                 Scene::DynamicMap,
                 Scene::CompactMasks,
+                Scene::Viewports,
                 Scene::Depth,
                 Scene::Dense,
                 Scene::Perspective,
