@@ -113,7 +113,7 @@ pub enum FogDepth {
 
 /// Per-instance parameters. The default bypasses fog, including for HUD draws.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Fog {
     color_curve: [u8; 4],
     depth: u32,

@@ -17,6 +17,8 @@ pub(super) struct Material {
     pub fvf: u32,
     pub stride: u32,
     pub world: Matrix,
+    pub model: Option<Matrix>,
+    camera: [Matrix; 2],
     pub blend: Blend,
     pub raster: RasterState,
     pub fog: Fog,
@@ -24,7 +26,7 @@ pub(super) struct Material {
     pub cutoff: u8,
     pub texture: Option<Arc<Surface>>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Skin {
     weights: usize,
     indexed: bool,
@@ -355,6 +357,30 @@ fn fog(
 }
 
 impl Material {
+    // A native state block can be applied without calling any device setter.
+    // Check the state actually read for this draw before sharing a snapshot.
+    pub fn same_pose_state(&self, previous: &Self) -> bool {
+        self.skin == previous.skin
+            && self.channels == previous.channels
+            && self.fvf == previous.fvf
+            && self.stride == previous.stride
+            && self.camera == previous.camera
+            && self.blend == previous.blend
+            && self.raster == previous.raster
+            && self.fog == previous.fog
+            && match (&self.lighting, &previous.lighting) {
+                (Some(a), Some(b)) => a.same_sources(b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.cutoff == previous.cutoff
+            && match (&self.texture, &previous.texture) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     pub fn joints(&self, data: &[u8]) -> Vec<u8> {
         match self.skin {
             Some(skin) => skin.indices(data, self.stride as usize),
@@ -459,6 +485,8 @@ impl Material {
         let secondary = input.channels.specular.is_some();
         let vertex_specular = secondary && get(D3DRS_SPECULARENABLE)? != 0;
         let mut lighting = None;
+        let mut model = None;
+        let mut camera = [IDENTITY; 2];
         let (world, fog) = if screen {
             let mist = if fogged {
                 fog(d, get, transform(d, D3DTS_PROJECTION)?, None, secondary)?
@@ -469,11 +497,14 @@ impl Material {
         } else {
             let view = transform(d, D3DTS_VIEW)?;
             let projection = transform(d, D3DTS_PROJECTION)?;
+            camera = [view, projection];
             // Bone transforms already map positions into world space.
             let eye = if skin.is_some() {
                 view
             } else {
-                compose(&transform(d, D3DTRANSFORMSTATETYPE(256))?, &view)
+                let local = transform(d, D3DTRANSFORMSTATETYPE(256))?;
+                model = Some(local);
+                compose(&local, &view)
             };
             let mut matrix = compose(&eye, &projection);
             if get(D3DRS_LIGHTING)? != 0 {
@@ -518,6 +549,8 @@ impl Material {
             fvf,
             stride: input.stride,
             world,
+            model,
+            camera,
             blend,
             cutoff,
             texture,

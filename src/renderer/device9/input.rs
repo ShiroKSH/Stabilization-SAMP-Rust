@@ -31,7 +31,7 @@ pub(super) enum RawDraw {
 pub(super) struct Packet {
     pub geometry: Arc<Geometry>,
     pub material: Material,
-    state: IDirect3DStateBlock9,
+    state: Option<IDirect3DStateBlock9>,
 }
 
 struct Vertices {
@@ -211,6 +211,7 @@ impl RawDraw {
         device: &Device,
         material: Material,
         previous: Option<&Packet>,
+        pose_only: bool,
     ) -> Result<Packet> {
         let stride = material.stride;
         // Adjacent draws can share vertex bytes and the list of referenced
@@ -287,9 +288,14 @@ impl RawDraw {
                 )
             }
         };
-        // SAFETY: this snapshot stays on the owning device thread. If a later
-        // unsupported command occurs, restore it before replaying this packet.
-        let state = unsafe { device.native.CreateStateBlock(D3DSBT_ALL)? };
+        // The first pose in a run captures a complete replay state. The
+        // following poses already store every matrix used by their vertices.
+        let state = if pose_only && previous.is_some_and(|p| material.same_pose_state(&p.material))
+        {
+            None
+        } else {
+            Some(unsafe { device.native.CreateStateBlock(D3DSBT_ALL)? })
+        };
         Ok(Packet {
             geometry: Arc::new(Geometry {
                 channels: material.channels,
@@ -332,6 +338,10 @@ impl Geometry {
     }
 }
 impl Packet {
+    pub fn has_state(&self) -> bool {
+        self.state.is_some()
+    }
+
     pub fn captured_bytes(&self) -> usize {
         self.geometry_bytes()
             + self
@@ -365,7 +375,24 @@ impl Packet {
         // SAFETY: the owned buffers retain every referenced record. Indices
         // have been rebased and checked against the captured vertex count.
         unsafe {
-            self.state.Apply()?;
+            if let Some(state) = &self.state {
+                state.Apply()?;
+            } else if let Some(world) = self.material.model {
+                let m =
+                    std::mem::transmute::<super::super::Matrix, windows_numerics::Matrix4x4>(world);
+                device.SetTransform(D3DTRANSFORMSTATETYPE(256), &m)?;
+            } else {
+                for &joint in &self.geometry.source.joints {
+                    let rows = *self
+                        .geometry
+                        .palette
+                        .get(usize::from(joint))
+                        .ok_or_else(|| invalid("missing replay joint"))?;
+                    // Matrix4x4 is a repr(C) sequence of sixteen row-major floats.
+                    let m = std::mem::transmute::<Bone, windows_numerics::Matrix4x4>(rows);
+                    device.SetTransform(D3DTRANSFORMSTATETYPE(256 + i32::from(joint)), &m)?;
+                }
+            }
             if let Some(texture) = self.material.texture.as_deref() {
                 use std::collections::hash_map::Entry;
                 let image = match images.entry(texture) {

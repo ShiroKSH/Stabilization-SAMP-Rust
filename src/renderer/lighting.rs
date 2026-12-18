@@ -35,6 +35,15 @@ pub struct Lighting {
     pub(super) shaded: bool,
     pub(super) vertex_specular: bool,
 }
+impl Lighting {
+    pub(super) fn same_sources(&self, other: &Self) -> bool {
+        // The first six rows are recomputed from the per-object transform.
+        // Without shading only range fog may carry a position transform.
+        self.shaded == other.shaded
+            && self.vertex_specular == other.vertex_specular
+            && (!self.shaded || self.rows[6..] == other.rows[6..])
+    }
+}
 
 // Keep the secondary vertex stream optional. The shader reads the last
 // word as an integer, preserving every possible packed colour bit pattern.

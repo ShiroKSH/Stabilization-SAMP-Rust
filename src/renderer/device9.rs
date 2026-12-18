@@ -16,7 +16,10 @@ use input::{Packet, RawDraw};
 use state::Material;
 use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
-use std::sync::{Arc, atomic::AtomicU32};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D9::*;
@@ -76,6 +79,7 @@ struct Device {
     state: RefCell<State>,
     native: IDirect3DDevice9,
     buffers: buffers::Registry,
+    replay_changed: AtomicBool,
 }
 
 /// Pass device() to the owner of the drawing commands instead of passing the
@@ -169,6 +173,7 @@ impl Adapter {
             state: RefCell::new(state),
             native: native.clone(),
             buffers: Default::default(),
+            replay_changed: AtomicBool::new(true),
         });
         // SAFETY: Device begins with a static SDK-typed vtable. Its single initial
         // COM reference is transferred into the wrapper and reclaimed by Release.
@@ -200,6 +205,17 @@ impl Adapter {
     }
     pub fn totals(&self) -> Totals {
         self.inner().state.borrow().totals
+    }
+    /// Full native state blocks retained for replay of the current frame.
+    pub fn pending_state_blocks(&self) -> usize {
+        self.inner()
+            .state
+            .borrow()
+            .batch
+            .as_ref()
+            .map_or(0, |batch| {
+                batch.packets.iter().filter(|p| p.has_state()).count()
+            })
     }
     /// Geometry comparisons for the last submitted D3D11 frame, including hits.
     pub fn last_lookup(&self) -> crate::executor::Report {
@@ -343,6 +359,7 @@ impl Device {
             .map_err(|_| Error::from_hresult(E_FAIL))
     }
     fn scene(&self, live: bool) {
+        self.replay_changed.store(true, Relaxed);
         if let Ok(mut state) = self.borrow() {
             state.scene = live;
         }
@@ -407,7 +424,14 @@ impl Device {
                     &state.lights,
                 )
             })
-            .and_then(|material| unsafe { raw.capture(self, material, batch.packets.last()) })
+            .and_then(|material| unsafe {
+                raw.capture(
+                    self,
+                    material,
+                    batch.packets.last(),
+                    !self.replay_changed.swap(false, Relaxed),
+                )
+            })
             .and_then(|packet| {
                 if packet.captured_bytes() > CAPTURE_BYTES - batch.bytes {
                     Err(invalid("draw exceeds frame budget"))

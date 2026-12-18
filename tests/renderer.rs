@@ -946,6 +946,128 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
     }
 }
 
+fn state_block_tiles(d: &IDirect3DDevice9) {
+    use windows_numerics::Matrix4x4;
+    let data = [[-1., 1.], [1., 1.], [1., -1.], [-1., -1.]]
+        .map(|[x, y]: [f32; 2]| [x, y, 0.5, 0., 0., -1.]);
+    let glow = |r, g| D3DMATERIAL9 {
+        Emissive: D3DCOLORVALUE { r, g, b: 0., a: 1. },
+        Diffuse: D3DCOLORVALUE {
+            a: 1.,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    begin_native(d);
+    // SAFETY: all four quads share the same 24-byte layout. The application
+    // switches material through a state block, with no matching SetMaterial call.
+    unsafe {
+        d.SetFVF(D3DFVF_XYZ | D3DFVF_NORMAL).unwrap();
+        d.SetRenderState(D3DRS_LIGHTING, 1).unwrap();
+        d.SetMaterial(&glow(0., 1.)).unwrap();
+        let green = d.CreateStateBlock(D3DSBT_ALL).unwrap();
+        d.SetMaterial(&glow(1., 0.)).unwrap();
+        for i in 0..4 {
+            if i == 2 {
+                green.Apply().unwrap();
+            }
+            let m = Matrix4x4 {
+                M11: 0.25,
+                M22: 1.,
+                M33: 1.,
+                M44: 1.,
+                M41: i as f32 * 0.5 - 0.75,
+                ..Default::default()
+            };
+            d.SetTransform(D3DTRANSFORMSTATETYPE(256), &m).unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, data.as_ptr().cast(), 24)
+                .unwrap();
+        }
+        d.EndScene().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_world_and_screen_replay() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    state_block_tiles(&native);
+    let rigid = read_back_buffer(&native).unwrap();
+    assert_eq!(rigid[128 * 32 + 16], [255, 0, 0, 255]);
+    assert_eq!(rigid[128 * 32 + 80], [0, 255, 0, 255]);
+    common::tiles(&native, true);
+    let screen = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(1).unwrap().into()).unwrap();
+    let d = api.device();
+    state_block_tiles(d);
+    assert_eq!(api.pending_state_blocks(), 2);
+    let check = |expected: &[[u8; 4]]| {
+        let pixels = read_back_buffer(d).unwrap();
+        assert_eq!(
+            pixels.iter().zip(expected).filter(|(p, q)| p != q).count(),
+            0
+        );
+    };
+    check(&rigid);
+    assert_eq!(api.totals().replayed_draws, 4);
+    common::tiles(d, true);
+    assert_eq!(api.pending_state_blocks(), 1);
+    check(&screen);
+    assert_eq!(api.totals().replayed_draws, 516);
+    api.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_pose_run_replay() {
+    use windows_numerics::Matrix4x4;
+    let host = hidden_window();
+    let native = common::device9_processing(
+        host.0,
+        [128, 64],
+        D3DMULTISAMPLE_NONE,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
+    )
+    .unwrap();
+    common::skin_groups(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(1).unwrap().into()).unwrap();
+    let d = api.device();
+    common::skin_groups(d);
+    assert_eq!(api.totals().accepted_draws, 192);
+    assert_eq!(api.pending_state_blocks(), 1);
+    let joint = D3DTRANSFORMSTATETYPE(256 + 7);
+    let changed = Matrix4x4 {
+        M11: 1.,
+        M22: 1.,
+        M33: 1.,
+        M44: 1.,
+        M41: 4.5,
+        ..Default::default()
+    };
+    unsafe {
+        d.SetTransform(joint, &changed).unwrap();
+    }
+    let pixels = read_back_buffer(d).unwrap();
+    assert_eq!(api.totals().replayed_draws, 192);
+    assert_eq!(api.pending_state_blocks(), 0);
+    let mut current = Matrix4x4::default();
+    unsafe {
+        d.GetTransform(joint, &mut current).unwrap();
+    }
+    assert_eq!(current, changed);
+    let diff = pixels.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!(
+        "pose run snapshots=1 replayed=192 compared={} differences={diff}",
+        pixels.len()
+    );
+    assert_eq!(diff, 0);
+    api.close().unwrap();
+}
+
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_lighting_replay() {

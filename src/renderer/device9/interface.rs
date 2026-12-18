@@ -62,7 +62,10 @@ macro_rules! device_table {
             unsafe extern "system" fn $plain(this:*mut c_void,$($a:$t),*)->$value {
                 // SAFETY: one-for-one forwarding with the native interface as this.
                 unsafe{
-                    let inner=&(*this.cast::<Device>()).native;
+                    let proxy=&*this.cast::<Device>();
+                    // A forwarded call ends a run of pose-only changes.
+                    proxy.replay_changed.store(true, Relaxed);
+                    let inner=&proxy.native;
                     (inner.vtable().$plain)(inner.as_raw(),$($a),*)
                 }
             }
@@ -105,7 +108,6 @@ plain {
     CreateRenderTarget(a: u32, b: u32, c: D3DFORMAT, d: D3DMULTISAMPLE_TYPE, e: u32, f: BOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
     CreateDepthStencilSurface(a: u32, b: u32, c: D3DFORMAT, d: D3DMULTISAMPLE_TYPE, e: u32, f: BOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
     CreateOffscreenPlainSurface(a: u32, b: u32, c: D3DFORMAT, d: D3DPOOL, e: *mut *mut c_void, f: *mut HANDLE) -> HRESULT;
-    SetTransform(a: D3DTRANSFORMSTATETYPE, b: *const Matrix4x4) -> HRESULT;
     GetTransform(a: D3DTRANSFORMSTATETYPE, b: *mut Matrix4x4) -> HRESULT;
     MultiplyTransform(a: D3DTRANSFORMSTATETYPE, b: *const Matrix4x4) -> HRESULT;
     SetViewport(a: *const D3DVIEWPORT9) -> HRESULT;
@@ -187,6 +189,7 @@ barrier {
     CreateQuery(a: D3DQUERYTYPE, b: *mut *mut c_void) -> HRESULT;
 }
 special {
+    SetTransform;
     LightEnable;
     CreateVertexBuffer;
     CreateIndexBuffer;
@@ -207,9 +210,27 @@ special {
 }
 }
 
+unsafe extern "system" fn SetTransform(
+    this: *mut c_void,
+    slot: D3DTRANSFORMSTATETYPE,
+    value: *const Matrix4x4,
+) -> HRESULT {
+    // SAFETY: forward the same matrix. Only the world palette is saved
+    // separately for each pose. View and projection require a fresh block.
+    unsafe {
+        let proxy = &*this.cast::<Device>();
+        if !(256..512).contains(&slot.0) {
+            proxy.replay_changed.store(true, Relaxed);
+        }
+        let native = &proxy.native;
+        (native.vtable().SetTransform)(native.as_raw(), slot, value)
+    }
+}
+
 unsafe extern "system" fn LightEnable(this: *mut c_void, slot: u32, enabled: BOOL) -> HRESULT {
     // A caller may use a sparse light index unrelated to MaxActiveLights.
     let proxy = unsafe { &*this.cast::<Device>() };
+    proxy.replay_changed.store(true, Relaxed);
     let native = &proxy.native;
     let mut state = match proxy.borrow() {
         Ok(s) => s,
