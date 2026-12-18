@@ -1,10 +1,11 @@
 mod indices;
+mod retained;
 use super::super::d3d9::{Channels, Indices, Skinning, Stream};
 use super::super::{Assets, Draw, Mesh, Texture};
 use super::state::{Bone, Material, palette};
 use super::textures::Surface;
 use super::{Device, Executor, invalid};
-use std::borrow::Cow;
+pub(super) use retained::Snapshots;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -237,8 +238,13 @@ fn bound_indices(
         let width = index_size(desc.Format)?;
         let (offset, size) = checked_range(start, n, width, 0, desc.Size)?;
         if desc.Usage & D3DUSAGE_WRITEONLY as u32 != 0 {
-            let data = device.buffers.snapshot(ib.as_raw(), offset, size)?;
-            return unpack_indices(&data, width, min, count, previous, pool);
+            return device
+                .buffers
+                .snapshot(ib.as_raw(), offset, size, |data, saved, range| {
+                    saved.indices(range, width, min, count, || {
+                        unpack_indices(data, width, min, count, previous, pool)
+                    })
+                });
         }
         let mut buffer = null_mut();
         ib.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
@@ -254,8 +260,8 @@ fn bound_vertices(
     device: &Device,
     start: u32,
     count: u32,
-    expected: u32,
-    retain: impl FnOnce(Cow<'_, [u8]>) -> Arc<Vertices>,
+    material: &Material,
+    retain: impl FnOnce(&[u8]) -> Arc<Vertices>,
 ) -> Result<Arc<Vertices>> {
     // SAFETY: never request data from an instanced, write-only or partial stream.
     unsafe {
@@ -264,7 +270,7 @@ fn bound_vertices(
         device
             .native
             .GetStreamSource(0, &mut vertex, &mut base, &mut stride)?;
-        if stride != expected || frequency != 1 {
+        if stride != material.stride || frequency != 1 {
             return Err(invalid("nonstandard vertex stream"));
         }
         let vb = vertex.ok_or_else(|| invalid("missing vertex buffer"))?;
@@ -272,13 +278,15 @@ fn bound_vertices(
         vb.GetDesc(&mut desc)?;
         let (offset, size) = checked_range(start, count, stride, base, desc.Size)?;
         if desc.Usage & D3DUSAGE_WRITEONLY as u32 != 0 {
-            return Ok(retain(
-                device.buffers.snapshot(vb.as_raw(), offset, size)?.into(),
-            ));
+            return device
+                .buffers
+                .snapshot(vb.as_raw(), offset, size, |data, saved, range| {
+                    Ok(saved.vertices(range, material, || retain(data)))
+                });
         }
         let mut buffer = null_mut();
         vb.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
-        let data = read_input(buffer, 0, size, |data| Ok(retain(data.into())));
+        let data = read_input(buffer, 0, size, |data| Ok(retain(data)));
         vb.Unlock()?;
         data
     }
@@ -356,19 +364,19 @@ impl RawDraw {
         let prior = previous.map(|p| p.geometry.as_ref());
         // Adjacent draws can share vertex bytes and the list of referenced
         // joints. Always take a fresh pose, even for an identical input stream.
-        let retain = |data: Cow<'_, [u8]>| {
+        let retain = |data: &[u8]| {
             if let Some(last) = prior
                 && last.stride == stride
                 && last.fvf == material.fvf
                 && last.source.joints.is_empty() != material.fixed_skin()
                 && last.channels == material.channels
-                && last.source.data == data.as_ref()
+                && last.source.data == data
             {
                 return last.source.clone();
             }
             Arc::new(Vertices {
-                joints: material.joints(&data),
-                data: data.into_owned(),
+                joints: material.joints(data),
+                data: data.to_vec(),
                 digest: OnceLock::new(),
             })
         };
@@ -401,8 +409,7 @@ impl RawDraw {
                     (0, elements, IndexList::Sequential)
                 };
                 let (offset, len) = checked_range(min, count, stride, 0, u32::MAX)?;
-                let data =
-                    unsafe { read_input(vertices, offset, len, |data| Ok(retain(data.into())))? };
+                let data = unsafe { read_input(vertices, offset, len, |data| Ok(retain(data)))? };
                 (kind, n, data, indices)
             }
             Self::Bound {
@@ -426,7 +433,7 @@ impl RawDraw {
                 (
                     kind,
                     n,
-                    bound_vertices(device, first, count, stride, retain)?,
+                    bound_vertices(device, first, count, &material, retain)?,
                     indices,
                 )
             }

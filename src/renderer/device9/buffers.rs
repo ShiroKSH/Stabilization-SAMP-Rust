@@ -1,7 +1,7 @@
 //! CPU staging for D3D9 write-only geometry. Only buffers created by this
 //! interface are eligible. No driver-owned write-only memory is read back.
 #![allow(non_snake_case)]
-use super::{Device, invalid};
+use super::{Device, input::Snapshots, invalid};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -23,7 +23,13 @@ impl Registry {
     fn get(&self, ptr: *mut c_void) -> Option<IDirect3DResource9> {
         self.entries.try_borrow().ok()?.get(&ptr.addr())?.upgrade()
     }
-    pub fn snapshot(&self, native: *mut c_void, offset: u32, bytes: u32) -> Result<Vec<u8>> {
+    pub fn snapshot<T>(
+        &self,
+        native: *mut c_void,
+        offset: u32,
+        bytes: u32,
+        read: impl FnOnce(&[u8], &mut Snapshots, Range<usize>) -> Result<T>,
+    ) -> Result<T> {
         let resource = self
             .get(native)
             .ok_or_else(|| invalid("external write-only buffer"))?;
@@ -33,11 +39,15 @@ impl Registry {
             &resource.cast_object_ref::<Indices>()?.mapping
         };
         let start = offset as usize;
-        mapping
+        let end = start
+            .checked_add(bytes as usize)
+            .ok_or_else(|| invalid("invalid buffer range"))?;
+        let mut shadow = mapping
             .data
-            .try_borrow()
-            .map_err(|_| invalid("buffer in use"))?
-            .snapshot(start..start + bytes as usize)
+            .try_borrow_mut()
+            .map_err(|_| invalid("buffer in use"))?;
+        let (source, saved) = shadow.snapshot(start..end)?;
+        read(source, saved, start..end)
     }
     pub unsafe fn wrap_result<T: Interface>(&self, out: *mut *mut c_void) {
         // SAFETY: called after a successful GetStreamSource or GetIndices.
@@ -68,6 +78,7 @@ struct Write {
 }
 struct Shadow {
     size: usize,
+    saved: Snapshots,
     memory: Vec<Block>,
     valid: Vec<Range<usize>>,
     pending: Vec<Option<Write>>,
@@ -81,6 +92,7 @@ impl Shadow {
         memory.resize(blocks, Block::default());
         Some(Self {
             size,
+            saved: Snapshots::default(),
             memory,
             valid: Vec::new(),
             pending: Vec::new(),
@@ -88,10 +100,12 @@ impl Shadow {
         })
     }
     fn invalidate(&mut self) {
+        self.saved.clear();
         self.valid.clear();
         self.direct = true;
     }
     fn publish(&mut self, mut region: Range<usize>) {
+        self.saved.written(&region);
         let first = self.valid.partition_point(|r| r.end < region.start);
         let mut last = first;
         while last < self.valid.len() && self.valid[last].start <= region.end {
@@ -106,7 +120,7 @@ impl Shadow {
             self.valid.splice(first..last, [region]);
         }
     }
-    fn snapshot(&self, region: Range<usize>) -> Result<Vec<u8>> {
+    fn snapshot(&mut self, region: Range<usize>) -> Result<(&[u8], &mut Snapshots)> {
         if self.direct
             || !self.pending.is_empty()
             || region.is_empty()
@@ -121,7 +135,10 @@ impl Shadow {
         // SAFETY: Block is exactly 16 initialized bytes without padding.
         // The entire range was published by successful Unlock calls.
         let ptr = self.memory.as_ptr().cast::<u8>();
-        Ok(unsafe { std::slice::from_raw_parts(ptr.add(region.start), region.len()) }.to_vec())
+        Ok((
+            unsafe { std::slice::from_raw_parts(ptr.add(region.start), region.len()) },
+            &mut self.saved,
+        ))
     }
     fn begin(
         &mut self,
@@ -137,6 +154,7 @@ impl Shadow {
             bytes as usize
         };
         if flags & D3DLOCK_DISCARD as u32 != 0 {
+            self.saved.clear();
             self.valid.clear();
             self.direct = !self.pending.is_empty();
         }
@@ -388,14 +406,14 @@ fn shadow_requires_completed_writes_and_forgets_discarded_regions() {
     write(&mut store, &mut native, 32, 16, D3DLOCK_NOOVERWRITE, 3);
     assert!(store.snapshot(0..48).is_err());
     write(&mut store, &mut native, 16, 16, D3DLOCK_NOOVERWRITE, 2);
-    assert_eq!(store.snapshot(0..48).unwrap(), native);
+    assert_eq!(store.snapshot(0..48).unwrap().0, native);
     assert_eq!(store.valid.len(), 1);
     write(&mut store, &mut native, 8, 7, D3DLOCK_DISCARD, 4);
-    assert_eq!(store.snapshot(8..15).unwrap(), vec![4; 7]);
+    assert_eq!(store.snapshot(8..15).unwrap().0, [4; 7]);
     assert!(store.snapshot(7..15).is_err());
     assert!(store.snapshot(8..16).is_err());
     store.invalidate();
     assert!(store.snapshot(8..15).is_err());
     write(&mut store, &mut native, 0, 48, D3DLOCK_DISCARD, 5);
-    assert_eq!(store.snapshot(0..48).unwrap(), [5; 48]);
+    assert_eq!(store.snapshot(0..48).unwrap().0, [5; 48]);
 }
