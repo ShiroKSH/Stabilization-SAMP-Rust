@@ -755,6 +755,125 @@ pub fn depth_scene(d: &IDirect3DDevice9) {
     }
 }
 
+pub fn layered_materials(d: &IDirect3DDevice9) {
+    use windows::Win32::Foundation::RECT;
+    let fan = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
+        [
+            (x - 0.5).to_bits(),
+            (y - 0.5).to_bits(),
+            0.4f32.to_bits(),
+            1f32.to_bits(),
+            0xb07c4a26,
+            (x / 128.).to_bits(),
+            (y / 64.).to_bits(),
+            (0.75 - y / 32.).to_bits(),
+            (x / 64. - 0.25).to_bits(),
+        ]
+    });
+    let tex = D3DTA_TEXTURE;
+    let prev = D3DTA_CURRENT;
+    let channels = [
+        (D3DTOP_MODULATE, tex, prev, D3DTOP_MODULATE, tex),
+        (D3DTOP_BLENDCURRENTALPHA, tex, prev, D3DTOP_SELECTARG1, prev),
+        (
+            D3DTOP_BLENDDIFFUSEALPHA,
+            tex,
+            prev,
+            D3DTOP_SELECTARG1,
+            D3DTA_DIFFUSE,
+        ),
+        (D3DTOP_ADD, D3DTA_DIFFUSE, prev, D3DTOP_SELECTARG1, tex),
+        (D3DTOP_SELECTARG1, tex, prev, D3DTOP_SELECTARG1, prev),
+        (
+            D3DTOP_MODULATE2X,
+            tex,
+            prev,
+            D3DTOP_SELECTARG1,
+            tex | D3DTA_COMPLEMENT,
+        ),
+        (D3DTOP_DISABLE, tex, prev, D3DTOP_DISABLE, tex),
+        (D3DTOP_SUBTRACT, prev, tex, D3DTOP_ADD, tex),
+    ];
+    // SAFETY: two 2x2 BGRA images with a new second layer halfway through
+    // the frame. The fan supplies two different pairs of texture coordinates.
+    unsafe {
+        let create = || {
+            let mut slot = None;
+            d.CreateTexture(
+                2,
+                2,
+                1,
+                0,
+                D3DFMT_A8R8G8B8,
+                D3DPOOL_MANAGED,
+                &mut slot,
+                std::ptr::null_mut(),
+            )
+            .unwrap();
+            slot.unwrap()
+        };
+        let paint = |texture: &IDirect3DTexture9, colors: [u32; 4]| {
+            let mut map = D3DLOCKED_RECT::default();
+            texture.LockRect(0, &mut map, std::ptr::null(), 0).unwrap();
+            assert!(!map.pBits.is_null() && map.Pitch >= 8);
+            for (i, pixel) in colors.into_iter().enumerate() {
+                map.pBits
+                    .byte_add((i / 2) * map.Pitch as usize + 4 * (i % 2))
+                    .cast::<u32>()
+                    .write_unaligned(pixel);
+            }
+            texture.UnlockRect(0).unwrap();
+        };
+        let base = create();
+        let extra = create();
+        paint(&base, [0x382957ef, 0xe475df35, 0x93dfee45, 0x4abc5911]);
+        paint(&extra, [0x76cd6a03, 0x232e819b, 0x45f33187, 0x8342019f]);
+        begin_native(d);
+        d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX2)
+            .unwrap();
+        d.SetTexture(0, &base).unwrap();
+        d.SetTexture(1, &extra).unwrap();
+        for state in [D3DTSS_COLORARG1, D3DTSS_ALPHAARG1] {
+            d.SetTextureStageState(0, state, tex).unwrap();
+        }
+        d.SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP.0 as u32)
+            .unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        for (i, (rgb, a, b, alpha, c)) in channels.into_iter().enumerate() {
+            if i == 4 {
+                paint(&extra, [0x92f2cc31, 0xb7ec35aa, 0x8531d4ae, 0x112f4915]);
+            }
+            d.SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, u32::from(i == 5))
+                .unwrap();
+            for (state, value) in [
+                (D3DTSS_COLOROP, rgb.0 as u32),
+                (D3DTSS_COLORARG1, a),
+                (D3DTSS_COLORARG2, b),
+                (D3DTSS_ALPHAOP, alpha.0 as u32),
+                (D3DTSS_ALPHAARG1, c),
+                (D3DTSS_ALPHAARG2, prev),
+                (D3DTSS_TEXCOORDINDEX, u32::from(i != 5)),
+            ] {
+                d.SetTextureStageState(1, state, value).unwrap();
+            }
+            let x = i as i32 * 16;
+            d.SetScissorRect(&RECT {
+                left: x,
+                top: 0,
+                right: x + 16,
+                bottom: 64,
+            })
+            .unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, fan.as_ptr().cast(), 36)
+                .unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+        paint(&base, [0; 4]);
+        paint(&extra, [0; 4]);
+    }
+}
+
 pub fn texture_stages(d: &IDirect3DDevice9) {
     use windows::Win32::Foundation::RECT;
     let tex = D3DTA_TEXTURE;

@@ -15,12 +15,14 @@ struct Input {
     float4 viewZ : HAZE3;
     uint3 material : MATERIAL;
     uint4 normalColor : NORMAL;
+    float2 extraUV : TEXCOORD1;
+    uint3 layer : MATERIAL1;
 };
 
 struct Pixel {
     float4 position : SV_Position;
     float4 color : COLOR0;
-    float2 uv : TEXCOORD0;
+    float4 uv : TEXCOORD0;
     nointerpolation float threshold : THRESHOLD;
     nointerpolation uint4 fogColor : HAZE0;
     nointerpolation uint depthType : HAZE1;
@@ -28,6 +30,7 @@ struct Pixel {
     float fogTerm : HAZE3;
     float3 highlight : COLOR1;
     nointerpolation uint2 stage : MATERIAL;
+    nointerpolation uint2 detail : MATERIAL1;
 };
 
 float visibility(uint mode, float2 curve, float depth) {
@@ -128,7 +131,9 @@ Pixel project(Input v) {
     p.highlight = (v.material.x & 0x40000000) ? secondary.rgb : 0;
     if (v.material.x & 0x80000000) p.color = illuminate(v, base, secondary, p.highlight);
     p.color *= v.tint;
-    p.uv = v.uv;
+    p.uv.xy = (v.layer.z & 1) ? v.extraUV : v.uv;
+    p.uv.zw = (v.layer.z & 2) ? v.extraUV : v.uv;
+    p.detail = v.layer.xy;
     p.threshold = v.threshold;
     p.fogColor = v.fogColor;
     p.depthType = v.depthType;
@@ -149,20 +154,24 @@ Pixel project(Input v) {
 
 Texture2D<float4> diffuse : register(t0);
 SamplerState linearWrap : register(s0);
+#ifdef TWO_STAGES
+Texture2D<float4> detailMap : register(t1);
+SamplerState detailSampler : register(s1);
+#endif
 
-float4 operand(uint code, float4 texel, float4 vertex, float4 factor) {
+float4 operand(uint code, float4 texel, float4 current, float4 factor, float4 vertex) {
     uint source = code & 3;
-    float4 value = source == 0 ? vertex : (source == 1 ? texel : factor);
+    float4 value = source == 0 ? current : (source == 1 ? texel : (source == 2 ? factor : vertex));
     if (code & 4) value = 1 - value;
     return (code & 8) ? value.aaaa : value;
 }
 
 // Operation numbers correspond to D3DTEXTUREOP. Both selections are
 // canonicalized to SELECTARG1 before the draw enters the render queue.
-float4 combine(uint code, float4 texel, float4 vertex, float4 factor) {
-    if (code == 0) return texel * vertex;
-    float4 a = operand(code, texel, vertex, factor);
-    float4 b = operand(code >> 4, texel, vertex, factor);
+float4 combine(uint code, float4 texel, float4 current, float4 factor, float4 vertex) {
+    if (code == 0) return texel * current;
+    float4 a = operand(code, texel, current, factor, vertex);
+    float4 b = operand(code >> 4, texel, current, factor, vertex);
     uint op = code >> 8;
     if (op == 2) return a;
     if (op == 4) return a * b;
@@ -173,20 +182,26 @@ float4 combine(uint code, float4 texel, float4 vertex, float4 factor) {
     if (op == 9) return 2 * (a + b - 0.5);
     if (op == 10) return a - b;
     if (op == 11) return a + b * (1 - a);
-    float blend = op == 13 ? texel.a : (op == 14 ? factor.a : vertex.a);
+    float blend = op == 13 ? texel.a : (op == 14 ? factor.a : (op == 16 ? current.a : vertex.a));
     return lerp(b, a, blend);
 }
 
-float4 surface(Pixel p) : SV_Target {
-    float4 texel = diffuse.Sample(linearWrap, p.uv);
-    float4 albedo = texel * p.color;
-    [branch] if (p.stage.x != 0) {
-        float4 factor = unpackColor(p.stage.y);
-        uint rgb = p.stage.x & 65535, alpha = p.stage.x >> 16;
-        albedo = combine(rgb, texel, p.color, factor);
-        if (rgb != alpha) albedo.a = combine(alpha, texel, p.color, factor).a;
-        albedo = saturate(albedo);
+float4 evaluate(uint2 stage, float4 texel, float4 current, float4 vertex) {
+    float4 result = texel * current;
+    [branch] if (stage.x != 0) {
+        float4 factor = unpackColor(stage.y);
+        uint rgb = stage.x & 65535, alpha = stage.x >> 16;
+        result = combine(rgb, texel, current, factor, vertex);
+        if (rgb != alpha) result.a = combine(alpha, texel, current, factor, vertex).a;
     }
+    return saturate(result);
+}
+
+float4 surface(Pixel p) : SV_Target {
+    float4 albedo = evaluate(p.stage, diffuse.Sample(linearWrap, p.uv.xy), p.color, p.color);
+#ifdef TWO_STAGES
+    albedo = evaluate(p.detail, detailMap.Sample(detailSampler, p.uv.zw), albedo, p.color);
+#endif
     albedo.rgb = saturate(albedo.rgb + p.highlight);
     clip(albedo.a - p.threshold);
     if (p.depthType != 0) {

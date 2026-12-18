@@ -52,8 +52,9 @@ impl Lighting {
 pub(super) struct LightVertex {
     pub normal: [f32; 3],
     pub specular: [u8; 4],
+    pub uv1: [f32; 2],
 }
-const _: () = assert!(size_of::<LightVertex>() == 16);
+const _: () = assert!(size_of::<LightVertex>() == 24);
 
 struct Buffer {
     data: ID3D11Buffer,

@@ -54,7 +54,7 @@ fn parse(elements: &[D3DVERTEXELEMENT9]) -> Result<Input> {
     let mut weights = 0;
     let mut indexed = false;
     let mut stride = 0;
-    let mut extra_uv = false;
+    let mut uv1 = None;
     for element in attributes {
         let at = usize::from(element.Offset);
         if element.Stream != 0 || element.Method != D3DDECLMETHOD_DEFAULT.0 as u8 || at != stride {
@@ -104,19 +104,22 @@ fn parse(elements: &[D3DVERTEXELEMENT9]) -> Result<Input> {
             }
             (D3DDECLUSAGE_TEXCOORD, 0, D3DDECLTYPE_FLOAT2) if uv.is_none() => {
                 uv = Some(at);
-                flags |= D3DFVF_TEX1;
                 8
             }
-            // Stage validation accepts only UV0. Preserve the full original
-            // stream for native replay, skipping the unused second pair here.
-            (D3DDECLUSAGE_TEXCOORD, 1, D3DDECLTYPE_FLOAT2) if !extra_uv => {
-                extra_uv = true;
+            (D3DDECLUSAGE_TEXCOORD, 1, D3DDECLTYPE_FLOAT2) if uv1.is_none() => {
+                uv1 = Some(at);
                 8
             }
             _ => return Err(invalid("unsupported vertex declaration element")),
         }
     }
     let position = position.ok_or_else(|| invalid("missing vertex position"))?;
+    flags |= match (uv, uv1) {
+        (Some(_), Some(_)) => D3DFVF_TEX2,
+        (Some(_), None) => D3DFVF_TEX1,
+        (None, None) => 0,
+        (None, Some(_)) => return Err(invalid("noncontiguous texture coordinates")),
+    };
     let slots = weights + usize::from(indexed);
     if slots > 0 {
         if flags & D3DFVF_POSITION_MASK != D3DFVF_XYZ {
@@ -135,6 +138,7 @@ fn parse(elements: &[D3DVERTEXELEMENT9]) -> Result<Input> {
             diffuse,
             specular,
             uv,
+            uv1,
         },
         stride: stride as u32,
     })

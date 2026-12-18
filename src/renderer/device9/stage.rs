@@ -4,6 +4,7 @@ use windows::core::Result;
 
 #[derive(Default)]
 struct Inputs {
+    later: bool,
     texture: bool,
     factor: bool,
     constant: bool,
@@ -14,7 +15,9 @@ impl Inputs {
             return Err(invalid("unsupported texture argument modifier"));
         }
         let source = match value & D3DTA_SELECTMASK {
-            D3DTA_CURRENT | D3DTA_DIFFUSE => 0,
+            D3DTA_CURRENT => 0,
+            D3DTA_DIFFUSE if self.later => 3,
+            D3DTA_DIFFUSE => 0,
             D3DTA_TEXTURE => {
                 self.texture = true;
                 1
@@ -37,7 +40,8 @@ impl Inputs {
     fn operation(&mut self, mode: D3DTEXTUREOP, left: u32, right: u32, bound: bool) -> Result<u32> {
         // An unbound stage with the default texture operand passes through
         // diffuse colour. The default white texture gives the same result.
-        if !bound
+        if !self.later
+            && !bound
             && left == D3DTA_TEXTURE
             && (mode == D3DTOP_SELECTARG1
                 || (mode == D3DTOP_MODULATE && matches!(right, D3DTA_CURRENT | D3DTA_DIFFUSE)))
@@ -78,15 +82,16 @@ pub(super) fn read(
     device: &IDirect3DDevice9,
     stage: impl Fn(D3DTEXTURESTAGESTATETYPE) -> Result<u32>,
     bound: bool,
+    later: bool,
+    color: D3DTEXTUREOP,
 ) -> Result<(TextureStage, bool)> {
-    let color = D3DTEXTUREOP(stage(D3DTSS_COLOROP)? as i32);
-    if color == D3DTOP_DISABLE {
-        return Ok((TextureStage::default(), false));
-    }
     if stage(D3DTSS_RESULTARG)? != D3DTA_CURRENT {
         return Err(invalid("native texture stage destination"));
     }
-    let mut inputs = Inputs::default();
+    let mut inputs = Inputs {
+        later,
+        ..Default::default()
+    };
     let rgb = inputs.operation(
         color,
         stage(D3DTSS_COLORARG1)?,

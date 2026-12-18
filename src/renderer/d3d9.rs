@@ -77,6 +77,7 @@ pub(super) struct Channels {
     pub diffuse: Option<usize>,
     pub specular: Option<usize>,
     pub uv: Option<usize>,
+    pub uv1: Option<usize>,
 }
 struct Layout {
     position: Position,
@@ -87,14 +88,16 @@ impl Layout {
         let flags = source.fvf;
         let pos = flags & D3DFVF_POSITION_MASK;
         let indexed = flags & D3DFVF_LASTBETA_UBYTE4 != 0;
-        if flags
-            & !(D3DFVF_POSITION_MASK
-                | D3DFVF_DIFFUSE
-                | D3DFVF_SPECULAR
-                | D3DFVF_NORMAL
-                | D3DFVF_TEX1
-                | D3DFVF_LASTBETA_UBYTE4)
-            != 0
+        let pairs = flags & D3DFVF_TEXCOUNT_MASK;
+        if pairs > D3DFVF_TEX2
+            || flags
+                & !(D3DFVF_POSITION_MASK
+                    | D3DFVF_DIFFUSE
+                    | D3DFVF_SPECULAR
+                    | D3DFVF_NORMAL
+                    | D3DFVF_TEXCOUNT_MASK
+                    | D3DFVF_LASTBETA_UBYTE4)
+                != 0
         {
             return Err(invalid("unsupported vertex attributes"));
         }
@@ -141,8 +144,12 @@ impl Layout {
         if specular.is_some() {
             offset += 4;
         }
-        let uv = (flags & D3DFVF_TEX1 != 0).then_some(offset);
+        let uv = (pairs >= D3DFVF_TEX1).then_some(offset);
         if uv.is_some() {
+            offset += 8;
+        }
+        let uv1 = (pairs == D3DFVF_TEX2).then_some(offset);
+        if uv1.is_some() {
             offset += 8;
         }
         if source.stride < offset
@@ -159,6 +166,7 @@ impl Layout {
                 diffuse,
                 specular,
                 uv,
+                uv1,
             },
         })
     }
@@ -241,7 +249,18 @@ impl Layout {
             let [b, g, r, a] = word(i);
             [r, g, b, a]
         });
-        Some((v, LightVertex { normal, specular }))
+        let uv1 = self
+            .fields
+            .uv1
+            .map_or([0.; 2], |i| [scalar(i), scalar(i + 4)]);
+        Some((
+            v,
+            LightVertex {
+                normal,
+                specular,
+                uv1,
+            },
+        ))
     }
 }
 struct Decode<'a> {
@@ -300,6 +319,7 @@ impl Stream<'_> {
                 || fields.diffuse.is_some_and(|i| i > self.stride - 4)
                 || fields.specular.is_some_and(|i| i > self.stride - 4)
                 || fields.uv.is_some_and(|i| i > self.stride - 8)
+                || fields.uv1.is_some_and(|i| i > self.stride - 8)
             {
                 return Err(invalid("invalid vertex channel offset"));
             }
@@ -315,6 +335,7 @@ impl Stream<'_> {
             .fields
             .normal
             .or(layout.fields.specular)
+            .or(layout.fields.uv1)
             .map(|_| vec![LightVertex::default(); n]);
         let normal_palette =
             if layout.fields.normal.is_some() && matches!(layout.position, Position::Skin { .. }) {
@@ -344,7 +365,13 @@ impl Stream<'_> {
             return Err(invalid("invalid matrix index or vertex weight"));
         }
         Ok((
-            assets.primitive(&vertices, &indices, topology, lights.as_deref())?,
+            assets.primitive(
+                &vertices,
+                &indices,
+                topology,
+                lights.as_deref(),
+                task.layout.fields.uv1.is_some(),
+            )?,
             report,
         ))
     }

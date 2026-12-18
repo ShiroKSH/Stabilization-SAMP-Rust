@@ -143,7 +143,7 @@ impl Cache {
             if let Some(retained) = entry.retained.take() {
                 let _ = mesh.set(Ok(retained));
             }
-            if let Some(texture) = &packet.material.texture {
+            for texture in packet.material.textures().into_iter().flatten() {
                 next.textures
                     .entry(texture.clone())
                     .or_insert_with(|| self.textures.remove(texture).unwrap_or_default());
@@ -189,13 +189,11 @@ impl Cache {
         };
         for (packet, entry) in batch.packets.iter().zip(&entries) {
             let mesh = ready(&next.meshes, &entry.key)?;
-            let texture = packet
+            let [base, detail] = packet
                 .material
-                .texture
-                .as_ref()
-                .map(|t| ready(&next.textures, t))
-                .transpose()?;
-            frame.draws.push(packet.draw(mesh, texture));
+                .textures()
+                .map(|image| image.map(|t| ready(&next.textures, t)).transpose());
+            frame.draws.push(packet.draw(mesh, base?, detail?));
         }
         *self = next;
         Ok(frame)

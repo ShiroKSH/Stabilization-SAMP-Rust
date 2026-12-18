@@ -356,7 +356,7 @@ impl Packet {
             + self.geometry.palette.len() * size_of::<Bone>()
             + self.geometry.indices.len() * size_of::<u32>()
     }
-    pub fn draw(&self, mesh: Mesh, texture: Option<Texture>) -> Draw {
+    pub fn draw(&self, mesh: Mesh, texture: Option<Texture>, detail: Option<Texture>) -> Draw {
         let mut draw = Draw::new(mesh);
         draw.world = self.material.world;
         draw.blend = self.material.blend;
@@ -365,7 +365,18 @@ impl Packet {
         draw.lighting = self.material.lighting.clone();
         draw.alpha_test = self.material.cutoff;
         draw.texture = texture;
-        draw.stage = self.material.stage;
+        draw.stage = self.material.base.stage;
+        draw.uv1 = self.material.base.uv1;
+        draw.detail = self
+            .material
+            .detail
+            .as_ref()
+            .map(|layer| super::super::TextureLayer {
+                texture: detail,
+                sampling: layer.sampling,
+                stage: layer.stage,
+                uv1: layer.uv1,
+            });
         draw
     }
     pub fn replay<'a>(
@@ -394,13 +405,16 @@ impl Packet {
                     device.SetTransform(D3DTRANSFORMSTATETYPE(256 + i32::from(joint)), &m)?;
                 }
             }
-            if let Some(texture) = self.material.texture.as_deref() {
+            for (stage, image) in self.material.textures().into_iter().enumerate() {
+                let Some(texture) = image.map(Arc::as_ref) else {
+                    continue;
+                };
                 use std::collections::hash_map::Entry;
                 let image = match images.entry(texture) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert(texture.replay(device)?),
                 };
-                device.SetTexture(0, &*image)?;
+                device.SetTexture(stage as u32, &*image)?;
             }
             let g = &self.geometry;
             if g.indices.is_empty() {

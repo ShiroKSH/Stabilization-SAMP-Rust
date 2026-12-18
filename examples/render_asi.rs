@@ -192,6 +192,7 @@ enum Scene {
     Dynamic,
     Lights,
     TextureStages,
+    Layers,
     Depth,
     Perspective,
 }
@@ -216,6 +217,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Layers => {
+            common::layered_materials(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Perspective => {
             common::horizon_scene(&native, false, false);
             common::read_back_buffer(&native).unwrap()
@@ -268,11 +273,18 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         });
         if matches!(
             scene,
-            Scene::Lights | Scene::TextureStages | Scene::Depth | Scene::Perspective
+            Scene::Lights
+                | Scene::TextureStages
+                | Scene::Depth
+                | Scene::Perspective
+                | Scene::Layers
         ) {
             let (name, uploads, draws) = if matches!(scene, Scene::Lights) {
                 common::lights(&d, 0.63);
                 ("lights", 1, 16)
+            } else if matches!(scene, Scene::Layers) {
+                common::layered_materials(&d);
+                ("layers", 4, 8)
             } else if matches!(scene, Scene::Perspective) {
                 common::horizon_scene(&d, false, false);
                 ("perspective", 3, 3)
@@ -414,6 +426,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Dynamic,
                 Scene::Lights,
                 Scene::TextureStages,
+                Scene::Layers,
                 Scene::Depth,
                 Scene::Perspective,
             ] {

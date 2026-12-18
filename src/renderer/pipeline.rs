@@ -1,4 +1,4 @@
-use super::scene::{Anisotropy, Blend, Cull, MipFilter, RasterState};
+use super::scene::{Anisotropy, Blend, Cull, MipFilter, RasterState, Sampling};
 use super::{invalid, output};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{Fxc::*, ID3DBlob};
@@ -45,7 +45,7 @@ pub(super) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3D
     }
     code.ok_or_else(|| invalid("shader compiler produced no code"))
 }
-fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 16] {
+fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 18] {
     let element = |semantic, index, format, slot, offset| D3D11_INPUT_ELEMENT_DESC {
         SemanticName: semantic,
         SemanticIndex: index,
@@ -76,6 +76,8 @@ fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 16] {
         element(s!("HAZE"), 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 88),
         element(s!("MATERIAL"), 0, DXGI_FORMAT_R32G32B32_UINT, 1, 104),
         element(s!("NORMAL"), 0, DXGI_FORMAT_R32G32B32A32_UINT, 2, 0),
+        element(s!("TEXCOORD"), 1, DXGI_FORMAT_R32G32_FLOAT, 2, 16),
+        element(s!("MATERIAL"), 1, DXGI_FORMAT_R32G32B32_UINT, 1, 116),
     ]
 }
 
@@ -198,6 +200,7 @@ pub(super) struct Pipeline {
     layout: ID3D11InputLayout,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    layered: ID3D11PixelShader,
     raster: [ID3D11RasterizerState; 3],
     samplers: Vec<ID3D11SamplerState>,
     opaque: ID3D11DepthStencilState,
@@ -212,6 +215,11 @@ impl Pipeline {
         let source = include_str!("mesh.hlsl");
         let v = compile(source, s!("project"), s!("vs_5_0"))?;
         let p = compile(source, s!("surface"), s!("ps_5_0"))?;
+        let layered = compile(
+            &format!("#define TWO_STAGES 1\n{source}"),
+            s!("surface"),
+            s!("ps_5_0"),
+        )?;
         let raster = D3D11_RASTERIZER_DESC {
             FillMode: D3D11_FILL_SOLID,
             CullMode: D3D11_CULL_NONE,
@@ -286,6 +294,7 @@ impl Pipeline {
                 layout: output(|out| device.CreateInputLayout(&layout(), bytes(&v), Some(out)))?,
                 vs: output(|out| device.CreateVertexShader(bytes(&v), None, Some(out)))?,
                 ps: output(|out| device.CreatePixelShader(bytes(&p), None, Some(out)))?,
+                layered: output(|out| device.CreatePixelShader(bytes(&layered), None, Some(out)))?,
                 raster: [
                     make_raster(D3D11_CULL_NONE)?,
                     make_raster(D3D11_CULL_FRONT)?,
@@ -325,7 +334,15 @@ impl Pipeline {
             Cull::Clockwise => 1,
             Cull::CounterClockwise => 2,
         };
-        let s = mode.sampling;
+        // SAFETY: draw validation bounds the rectangle and the sampler key.
+        unsafe {
+            ctx.RSSetState(&self.raster[index]);
+            ctx.RSSetScissorRects(Some(&[clip]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler(mode.sampling).clone())]));
+        }
+    }
+
+    fn sampler(&self, s: Sampling) -> &ID3D11SamplerState {
         let key = if s.anisotropy != Anisotropy::Off {
             48 + 8 * (s.anisotropy as usize - 1)
                 + usize::from(s.clamp_u)
@@ -342,12 +359,21 @@ impl Pipeline {
                     MipFilter::Linear => 32,
                 }
         };
-        // SAFETY: draw validation bounds the rectangle. Both state arrays
-        // were created on this context's device before the worker started.
+        &self.samplers[key]
+    }
+
+    pub fn detail(&self, ctx: &ID3D11DeviceContext, sample: Option<Sampling>) {
+        // SAFETY: both variants use the same vertex outputs and input layout.
         unsafe {
-            ctx.RSSetState(&self.raster[index]);
-            ctx.RSSetScissorRects(Some(&[clip]));
-            ctx.PSSetSamplers(0, Some(&[Some(self.samplers[key].clone())]));
+            ctx.PSSetShader(
+                if sample.is_some() {
+                    &self.layered
+                } else {
+                    &self.ps
+                },
+                None,
+            );
+            ctx.PSSetSamplers(1, Some(&[sample.map(|s| self.sampler(s).clone())]));
         }
     }
     pub fn material(&self, ctx: &ID3D11DeviceContext, mode: Blend) {

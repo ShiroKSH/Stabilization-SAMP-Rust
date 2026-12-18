@@ -174,7 +174,7 @@ impl Fog {
     }
 }
 
-/// Stage zero in a fixed-function draw. Default multiplies texture and tint.
+/// A fixed-function stage. Default multiplies the texture and current colour.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct TextureStage {
@@ -182,11 +182,29 @@ pub struct TextureStage {
     pub(super) factor: [u8; 4],
 }
 
+#[derive(Clone, Default)]
+pub struct TextureLayer {
+    pub texture: Option<Texture>,
+    pub stage: TextureStage,
+    pub sampling: Sampling,
+    pub uv1: bool,
+}
+
+fn same_texture(left: &Option<Texture>, right: &Option<Texture>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => a.matches(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Draw {
     pub mesh: Mesh,
     pub texture: Option<Texture>,
     pub stage: TextureStage,
+    pub uv1: bool,
+    pub detail: Option<TextureLayer>,
     pub world: Matrix,
     pub tint: [u8; 4],
     pub alpha_test: u8,
@@ -201,6 +219,8 @@ impl Draw {
             mesh,
             texture: None,
             stage: TextureStage::default(),
+            uv1: false,
+            detail: None,
             world: IDENTITY,
             tint: [255; 4],
             alpha_test: 0,
@@ -214,8 +234,11 @@ impl Draw {
         self.mesh.matches(&next.mesh)
             && self.blend == next.blend
             && self.raster == next.raster
-            && match (&self.texture, &next.texture) {
-                (Some(a), Some(b)) => a.matches(b),
+            && same_texture(&self.texture, &next.texture)
+            && match (&self.detail, &next.detail) {
+                (Some(a), Some(b)) => {
+                    a.sampling == b.sampling && same_texture(&a.texture, &b.texture)
+                }
                 (None, None) => true,
                 _ => false,
             }
@@ -300,8 +323,10 @@ pub(super) struct Instance {
     pub fog: Fog,
     pub light_base: u32,
     pub stage: TextureStage,
+    pub detail: TextureStage,
+    pub coords: u32,
 }
-const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 116);
+const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 128);
 
 pub fn compose(left: &Matrix, right: &Matrix) -> Matrix {
     left.map(|row| {
@@ -344,6 +369,12 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
             fog: draw.fog,
             light_base: 0,
             stage: draw.stage,
+            detail: draw
+                .detail
+                .as_ref()
+                .map_or_else(TextureStage::default, |d| d.stage),
+            coords: u32::from(draw.uv1)
+                | (u32::from(draw.detail.as_ref().is_some_and(|d| d.uv1)) << 1),
         });
         unsafe {
             job.slots.add(i).write(value);

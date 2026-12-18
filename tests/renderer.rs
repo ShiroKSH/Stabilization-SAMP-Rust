@@ -946,6 +946,133 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
     }
 }
 
+#[test]
+fn secondary_coordinates_survive_instance_compaction() {
+    let mut gpu = Renderer::new(Driver::Warp, 128, 64).unwrap();
+    let pool = Executor::new(3).unwrap();
+    let assets = gpu.assets();
+    let records = [[-1f32, 1f32], [1., 1.], [1., -1.], [-1., -1.]]
+        .map(|[x, y]| [x, y, 0., 0.25, 0.5, 0.75, 0.5]);
+    let bytes: Vec<_> = records
+        .iter()
+        .flatten()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    let mut stream = d3d9::Stream {
+        fvf: D3DFVF_XYZ | D3DFVF_TEX2,
+        stride: 28,
+        vertices: &bytes,
+        indices: d3d9::Indices::Sequential,
+        primitive: D3DPT_TRIANGLEFAN,
+        extent: [128, 64],
+        palette: &[],
+    };
+    let (mesh, _) = stream.upload(&assets, &pool).unwrap();
+    stream.stride = 20;
+    assert!(stream.upload(&assets, &pool).is_err());
+    stream.stride = 28;
+    stream.fvf = D3DFVF_XYZ | D3DFVF_TEX3;
+    assert!(stream.upload(&assets, &pool).is_err());
+    let tex = assets
+        .texture(2, 1, &[[175, 0, 0, 255], [0, 183, 0, 255]])
+        .unwrap();
+    let mut wall = sample(&quad(&assets), 0.25, [0, 0, 255, 255], Blend::Opaque);
+    wall.world[0][0] = 0.5;
+    wall.world[3][0] = -0.5;
+    let mut frame = Frame {
+        draws: vec![wall],
+        ..Default::default()
+    };
+    for i in 0..192 {
+        let mut d = sample(&mesh, 0.75, [255; 4], Blend::Opaque);
+        d.world[0][0] = 0.08;
+        d.world[1][1] = 0.15;
+        d.world[3][0] = [-0.75, 0.25, 0.75][i % 3];
+        d.detail = Some(TextureLayer {
+            texture: Some(tex.clone()),
+            uv1: i % 3 == 2,
+            ..Default::default()
+        });
+        frame.draws.push(d);
+    }
+    gpu.set_occlusion(Occlusion::On);
+    let stats = gpu.draw(&frame, &pool).unwrap();
+    assert_eq!((stats.draws, stats.occlusion_tests), (2, 192));
+    assert_eq!(gpu.occlusion_counts().unwrap().unwrap().visible, 128);
+    let image = gpu.pixels().unwrap();
+    assert_eq!(image[32 * 128 + 16], [0, 0, 255, 255]);
+    assert_eq!(image[32 * 128 + 80], [175, 0, 0, 255]);
+    assert_eq!(image[32 * 128 + 112], [0, 183, 0, 255]);
+    gpu.set_occlusion(Occlusion::Off);
+    gpu.draw(&frame, &pool).unwrap();
+    assert!(image == gpu.pixels().unwrap());
+    let other = Renderer::new(Driver::Warp, 16, 16).unwrap();
+    frame.draws[1].detail.as_mut().unwrap().texture =
+        Some(other.assets().texture(1, 1, &[[255; 4]]).unwrap());
+    assert!(gpu.draw(&frame, &pool).is_err());
+    frame.draws[1].detail = Some(TextureLayer {
+        texture: Some(tex),
+        uv1: true,
+        ..Default::default()
+    });
+    frame.draws[1].mesh = quad(&assets);
+    assert!(gpu.draw(&frame, &pool).is_err());
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_layered_materials_and_replay() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let pool = std::sync::Arc::new(Executor::new(7).unwrap());
+    for replay in [false, true] {
+        let native = common::device9(host.0).unwrap();
+        common::layered_materials(&native);
+        let reference = read_back_buffer(&native).unwrap();
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, pool.clone()).unwrap();
+        let d = api.device();
+        common::layered_materials(d);
+        assert_eq!(api.totals().accepted_draws, 8, "{:?}", api.last_error());
+        let actual = if replay {
+            let input = unsafe { [d.GetTexture(0).unwrap(), d.GetTexture(1).unwrap()] };
+            let pixels = read_back_buffer(d).unwrap();
+            assert_eq!(api.totals().replayed_draws, 8);
+            assert_eq!(input, unsafe {
+                [d.GetTexture(0).unwrap(), d.GetTexture(1).unwrap()]
+            });
+            api.close().unwrap();
+            pixels
+        } else {
+            unsafe {
+                d.Present(null(), null(), HWND::default(), null()).unwrap();
+            }
+            let count = api.totals();
+            assert_eq!(
+                (count.frames, count.uploads, count.native_frames),
+                (1, 4, 0),
+                "{:?}",
+                api.last_error()
+            );
+            finish_offscreen(&api).pixels().unwrap()
+        };
+        let mut errors = [0; 8];
+        for (i, (a, b)) in actual.iter().zip(&reference).enumerate() {
+            let strip = (i % 128) / 16;
+            let max = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            errors[strip] = errors[strip].max(max);
+            if max > 0 && i % 128 % 16 == 8 && i / 128 == 10 {
+                println!("strip={strip} actual={a:?} expected={b:?}");
+            }
+        }
+        println!(
+            "dual D3D9 replay={replay} pixels={} errors={errors:?}",
+            actual.len()
+        );
+        assert_eq!(errors, [0; 8]);
+    }
+}
+
 fn check_late_camera(driver: Driver) {
     let mut gpu = Renderer::new(driver, 320, 160).unwrap();
     let pool = Executor::new(7).unwrap();

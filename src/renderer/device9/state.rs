@@ -24,8 +24,28 @@ pub(super) struct Material {
     pub fog: Fog,
     pub lighting: Option<super::super::Lighting>,
     pub cutoff: u8,
-    pub texture: Option<Arc<Surface>>,
+    pub base: Layer,
+    pub detail: Option<Layer>,
+}
+
+#[derive(Default)]
+pub(super) struct Layer {
+    pub image: Option<Arc<Surface>>,
+    pub sampling: Sampling,
     pub stage: TextureStage,
+    pub uv1: bool,
+}
+impl Layer {
+    fn matches(&self, other: &Self) -> bool {
+        self.sampling == other.sampling
+            && self.stage == other.stage
+            && self.uv1 == other.uv1
+            && match (&self.image, &other.image) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 impl Batch {
     pub(super) fn projection(&self, extent: [u32; 2], all_tested: bool) -> Option<Matrix> {
@@ -197,37 +217,47 @@ fn texture(d: &IDirect3DDevice9, stage: u32) -> Result<Option<IDirect3DBaseTextu
 fn stage_texture(
     d: &IDirect3DDevice9,
     batch: &mut Batch,
-    coords: bool,
+    coords: u32,
     world: bool,
-) -> Result<(Option<Arc<Surface>>, Sampling, TextureStage)> {
+    index: u32,
+) -> Result<Option<Layer>> {
     let stage = |p| -> Result<u32> {
         let mut v = 0;
         unsafe {
-            d.GetTextureStageState(0, p, &mut v)?;
+            d.GetTextureStageState(index, p, &mut v)?;
         }
         Ok(v)
     };
     let sampler = |p| -> Result<u32> {
         let mut v = 0;
         unsafe {
-            d.GetSamplerState(0, p, &mut v)?;
+            d.GetSamplerState(index, p, &mut v)?;
         }
         Ok(v)
     };
-    let mut next = 0;
-    unsafe {
-        d.GetTextureStageState(1, D3DTSS_COLOROP, &mut next)?;
+    let color = D3DTEXTUREOP(stage(D3DTSS_COLOROP)? as i32);
+    if color == D3DTOP_DISABLE {
+        return Ok(None);
     }
-    if next != D3DTOP_DISABLE.0 as u32 {
-        return Err(invalid("additional texture stage"));
+    if index == 1 {
+        let mut next = 0;
+        unsafe {
+            d.GetTextureStageState(2, D3DTSS_COLOROP, &mut next)?;
+        }
+        if next != D3DTOP_DISABLE.0 as u32 {
+            return Err(invalid("third texture stage"));
+        }
     }
-    let image = texture(d, 0)?;
-    let (operations, sampled) = super::stage::read(d, stage, image.is_some())?;
+    let image = texture(d, index)?;
+    let (operations, sampled) = super::stage::read(d, stage, image.is_some(), index != 0, color)?;
     let Some(base) = image.filter(|_| sampled) else {
-        return Ok((None, Sampling::default(), operations));
+        return Ok(Some(Layer {
+            stage: operations,
+            ..Default::default()
+        }));
     };
-    if !coords
-        || stage(D3DTSS_TEXCOORDINDEX)? != 0
+    let uv = stage(D3DTSS_TEXCOORDINDEX)?;
+    if uv >= coords
         || stage(D3DTSS_TEXTURETRANSFORMFLAGS)? != 0
         || sampler(D3DSAMP_MAXMIPLEVEL)? != 0
         || sampler(D3DSAMP_MIPMAPLODBIAS)? != 0
@@ -279,11 +309,12 @@ fn stage_texture(
     {
         sampling.anisotropy = batch.filtering;
     }
-    Ok((
-        Some(capture(&base.cast()?, sampling.mip, batch)?),
+    Ok(Some(Layer {
+        image: Some(capture(&base.cast()?, sampling.mip, batch)?),
         sampling,
-        operations,
-    ))
+        stage: operations,
+        uv1: uv == 1,
+    }))
 }
 
 pub(super) fn clip(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<Option<[u32; 4]>> {
@@ -379,7 +410,7 @@ impl Material {
             && self.camera == previous.camera
             && self.blend == previous.blend
             && self.raster == previous.raster
-            && self.stage == previous.stage
+            && self.base.matches(&previous.base)
             && self.fog == previous.fog
             && match (&self.lighting, &previous.lighting) {
                 (Some(a), Some(b)) => a.same_sources(b),
@@ -387,11 +418,18 @@ impl Material {
                 _ => false,
             }
             && self.cutoff == previous.cutoff
-            && match (&self.texture, &previous.texture) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            && match (&self.detail, &previous.detail) {
+                (Some(a), Some(b)) => a.matches(b),
                 (None, None) => true,
                 _ => false,
             }
+    }
+
+    pub fn textures(&self) -> [Option<&Arc<Surface>>; 2] {
+        [
+            self.base.image.as_ref(),
+            self.detail.as_ref().and_then(|stage| stage.image.as_ref()),
+        ]
     }
 
     pub fn joints(&self, data: &[u8]) -> Vec<u8> {
@@ -420,15 +458,16 @@ impl Material {
             _ => return Err(invalid("unsupported position layout")),
         };
         let skin = Skin::read(d, slots, fvf & D3DFVF_LASTBETA_UBYTE4 != 0)?;
-        let coords = fvf & D3DFVF_TEX1 != 0;
-        if fvf
-            & !(D3DFVF_POSITION_MASK
-                | D3DFVF_DIFFUSE
-                | D3DFVF_SPECULAR
-                | D3DFVF_TEX1
-                | D3DFVF_NORMAL
-                | D3DFVF_LASTBETA_UBYTE4)
-            != 0
+        let coords = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+        if coords > 2
+            || fvf
+                & !(D3DFVF_POSITION_MASK
+                    | D3DFVF_DIFFUSE
+                    | D3DFVF_SPECULAR
+                    | D3DFVF_TEXCOUNT_MASK
+                    | D3DFVF_NORMAL
+                    | D3DFVF_LASTBETA_UBYTE4)
+                != 0
             || (screen && fvf & D3DFVF_NORMAL != 0)
         {
             return Err(invalid("unsupported vertex declaration"));
@@ -559,7 +598,11 @@ impl Material {
             _ => return Err(invalid("unsupported cull mode")),
         };
         let scissor = clip(d, extent)?;
-        let (texture, sampling, stage) = stage_texture(d, batch, coords, !screen)?;
+        let (base, detail) = match stage_texture(d, batch, coords, !screen, 0)? {
+            Some(layer) => (layer, stage_texture(d, batch, coords, !screen, 1)?),
+            None => (Layer::default(), None),
+        };
+        let sampling = base.sampling;
         Ok(Self {
             skin,
             channels: input.channels,
@@ -570,8 +613,8 @@ impl Material {
             camera,
             blend,
             cutoff,
-            texture,
-            stage,
+            base,
+            detail,
             fog,
             lighting,
             raster: RasterState {

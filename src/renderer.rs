@@ -22,7 +22,7 @@ pub use pipeline::FixedBlend;
 use pipeline::Pipeline;
 pub use scene::{
     Anisotropy, Blend, Cull, Draw, Fog, FogCurve, FogDepth, Frame, IDENTITY, Matrix, MipFilter,
-    RasterState, Sampling, TextureStage, Vertex, compose,
+    RasterState, Sampling, TextureLayer, TextureStage, Vertex, compose,
 };
 use scene::{Commands, Instance};
 use target::{Stream, Target};
@@ -190,6 +190,13 @@ impl Renderer {
                 .all(|v| v.is_finite())
             || frame.draws.iter().any(|d| {
                 !self.assets.owns(&d.mesh, d.texture.as_ref())
+                    || d.detail.as_ref().is_some_and(|layer| {
+                        !self.assets.owns(&d.mesh, layer.texture.as_ref())
+                            || (layer.sampling.anisotropy != Anisotropy::Off
+                                && !layer.sampling.supports_anisotropy())
+                    })
+                    || ((d.uv1 || d.detail.as_ref().is_some_and(|layer| layer.uv1))
+                        && !d.mesh.0.has_uv1)
                     || (d
                         .lighting
                         .as_ref()
@@ -261,6 +268,7 @@ impl Renderer {
             let offsets = [0u32; 3];
             let mut last = None;
             let mut last_raster = None;
+            let mut last_detail = None;
             let horizon =
                 self.ambient
                     .as_ref()
@@ -276,6 +284,12 @@ impl Renderer {
                 let item = &frame.draws[batch.state];
                 let mesh = &item.mesh.0;
                 let image = &item.texture.as_ref().unwrap_or(&self.white).0.view;
+                let detail = item.detail.as_ref();
+                let sampling = detail.map(|d| d.sampling);
+                if last_detail != sampling {
+                    self.pipeline.detail(ctx, sampling);
+                    last_detail = sampling;
+                }
                 if last_raster != Some(item.raster) {
                     self.pipeline.raster(ctx, item.raster, extent);
                     last_raster = Some(item.raster);
@@ -301,7 +315,9 @@ impl Renderer {
                     );
                     ctx.IASetIndexBuffer(&mesh.indices, DXGI_FORMAT_R32_UINT, 0);
                     ctx.IASetPrimitiveTopology(mesh.topology);
-                    ctx.PSSetShaderResources(0, Some(&[Some(image.clone())]));
+                    let extra =
+                        detail.map(|d| d.texture.as_ref().unwrap_or(&self.white).0.view.clone());
+                    ctx.PSSetShaderResources(0, Some(&[Some(image.clone()), extra]));
                     if let Some((_, args, offset)) = indirect {
                         ctx.DrawIndexedInstancedIndirect(args, offset);
                     } else {
@@ -315,6 +331,7 @@ impl Renderer {
                     stats.ambient_occlusion = true;
                     last = None;
                     last_raster = None;
+                    last_detail = None;
                 }
             }
         }
@@ -322,7 +339,7 @@ impl Renderer {
         unsafe {
             ctx.OMSetRenderTargets(None, None);
             ctx.VSSetShaderResources(0, Some(&[None]));
-            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None]));
         }
         self.target.resolve(ctx);
         self.occlusion.finish(&self.assets.device, ctx);
