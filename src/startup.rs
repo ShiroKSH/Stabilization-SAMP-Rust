@@ -206,13 +206,15 @@ fn connect(settings: Settings, log: &Path) -> bool {
         let period = Duration::from_secs(u64::from(settings.log_seconds));
         let mut clock = crate::counters::ProcessMeter::start();
         let mut threads = crate::counters::threads::Meter::start();
+        let worker_ids = runtime.pool.worker_ids();
         let mut activity = runtime.pool.activity();
         loop {
             std::thread::sleep(period);
-            let s = runtime.stats.sample();
+            let (s, callers) = runtime.stats.sample_by_caller();
             let next = runtime.pool.activity();
             let lanes = crate::counters::WorkerDelta::new(&activity, &next);
             let distribution = threads.read();
+            let attribution = distribution.attribution(&callers, &worker_ids);
             let graphics = format!(
                 "{} {}",
                 crate::renderer::bridge::session_status(),
@@ -221,11 +223,15 @@ fn connect(settings: Settings, log: &Path) -> bool {
             match clock.read() {
                 Some(cores) => write_line(
                     log,
-                    format_args!("{s} process_cores={cores:.2} {distribution} {lanes} {graphics}"),
+                    format_args!(
+                        "{s} process_cores={cores:.2} {distribution} {attribution} {lanes} {graphics}"
+                    ),
                 ),
                 None => write_line(
                     log,
-                    format_args!("{s} process_cores=unavailable {distribution} {lanes} {graphics}"),
+                    format_args!(
+                        "{s} process_cores=unavailable {distribution} {attribution} {lanes} {graphics}"
+                    ),
                 ),
             }
             activity = next;

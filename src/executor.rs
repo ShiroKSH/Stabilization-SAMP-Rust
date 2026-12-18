@@ -193,6 +193,15 @@ impl Executor {
         1 + self.threads.len()
     }
 
+    #[cfg(any(test, target_arch = "x86"))]
+    pub(crate) fn worker_ids(&self) -> Vec<u32> {
+        // SAFETY: the pool retains all handles throughout the logging session.
+        self.threads
+            .iter()
+            .map(|h| unsafe { GetThreadId(h.as_raw_handle()) })
+            .collect()
+    }
+
     /// Cumulative completed items and CPU time per helper in spawn order.
     /// Read only from diagnostics, never inside a tile or on the render path.
     pub fn activity(&self) -> Vec<crate::counters::WorkerActivity> {

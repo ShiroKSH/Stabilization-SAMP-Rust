@@ -1,4 +1,5 @@
 use crate::executor::Report;
+mod callers;
 #[cfg(any(test, target_arch = "x86"))]
 pub(crate) mod threads;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -14,7 +15,7 @@ pub struct Counters {
     parallel: AtomicU32,
     bursts: AtomicU32,
     elements: AtomicU64,
-    helpers: AtomicU64,
+    helpers: callers::Callers,
     cpu: AtomicUsize,
     peak: AtomicU32,
 }
@@ -68,13 +69,17 @@ impl Counters {
         }
         self.parallel.fetch_add(1, Relaxed);
         self.elements.fetch_add(r.items as u64, Relaxed);
-        self.helpers.fetch_add(r.offloaded as u64, Relaxed);
+        self.helpers.record(r.offloaded as u64);
         self.cpu.fetch_or(r.cpu_mask, Relaxed);
         self.peak.fetch_max(r.peak, Relaxed);
     }
     pub fn sample(&self) -> Sample {
+        self.sample_by_caller().0
+    }
+    pub(crate) fn sample_by_caller(&self) -> (Sample, callers::Breakdown) {
+        let by_caller = self.helpers.drain();
         let short = self.short.swap(0, Relaxed);
-        Sample {
+        let sample = Sample {
             points: self.points.swap(0, Relaxed),
             directions: self.directions.swap(0, Relaxed),
             largest: self.largest.swap(0, Relaxed),
@@ -84,10 +89,11 @@ impl Counters {
             parallel: self.parallel.swap(0, Relaxed),
             bursts: self.bursts.swap(0, Relaxed),
             elements: self.elements.swap(0, Relaxed),
-            helpers: self.helpers.swap(0, Relaxed),
+            helpers: by_caller.total(),
             mask: self.cpu.swap(0, Relaxed),
             peak: self.peak.swap(0, Relaxed),
-        }
+        };
+        (sample, by_caller)
     }
 }
 impl std::fmt::Display for Sample {

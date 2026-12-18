@@ -1,11 +1,12 @@
 //! CPU distribution among threads observed at both ends of a log interval.
+use super::callers::{Breakdown, Identity};
 use std::collections::HashMap;
 use std::fmt;
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME};
 use windows_sys::Win32::System::Diagnostics::ProcessSnapshotting::*;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 
-type Times = HashMap<(u32, u64), u64>;
+type Times = HashMap<Identity, u64>;
 
 struct Snapshot(HPSS);
 impl Drop for Snapshot {
@@ -74,6 +75,7 @@ pub(crate) struct Distribution {
     matched: usize,
     active: usize,
     busiest: [u64; 3],
+    ranked: [Identity; 3],
     total: u64,
 }
 impl Distribution {
@@ -89,13 +91,47 @@ impl Distribution {
             }
             result.total += delta;
             result.active += 1;
-            for top in &mut result.busiest {
-                if delta > *top {
+            let mut source = *thread;
+            for (top, owner) in result.busiest.iter_mut().zip(&mut result.ranked) {
+                if delta > *top || (delta == *top && source < *owner) {
                     std::mem::swap(&mut delta, top);
+                    std::mem::swap(&mut source, owner);
                 }
             }
         }
         result
+    }
+
+    pub(crate) fn attribution(&self, callers: &Breakdown, workers: &[u32]) -> String {
+        let mut other = callers.total();
+        let work = self.ranked.map(|key| {
+            if key.0 != 0
+                && let Some(n) = callers.work(key)
+            {
+                other -= n;
+                n.to_string()
+            } else {
+                "na".into()
+            }
+        });
+        let roles = self.ranked.map(|(id, _)| {
+            if id == 0 {
+                "na"
+            } else if workers.contains(&id) {
+                "worker"
+            } else if workers.contains(&0) {
+                "na"
+            } else {
+                "other"
+            }
+        });
+        format!(
+            "top3_helper_elements={} top3_roles={} unranked_helper_elements={} unknown_source={}",
+            work.join(","),
+            roles.join(","),
+            other - callers.unknown,
+            callers.unknown
+        )
     }
 }
 impl fmt::Display for Distribution {
@@ -169,15 +205,61 @@ fn recycled_threads_and_missing_samples_do_not_inflate_cpu_time() {
 }
 
 #[test]
+fn attributes_only_matched_sources_in_cpu_order() {
+    let before = Times::from([
+        ((3, 1), 0),
+        ((4, 2), 0),
+        ((8, 3), 0),
+        ((9, 4), 0),
+        ((7, 5), 0),
+    ]);
+    let after = Times::from([
+        ((3, 1), 900),
+        ((4, 2), 1000),
+        ((8, 3), 900),
+        ((9, 4), 60),
+        ((7, 6), 2000),
+    ]);
+    let counts = super::callers::Callers::default();
+    counts.add(Some((4, 2)), 35);
+    counts.add(Some((3, 1)), 4);
+    counts.add(Some((3, 9)), 6);
+    counts.add(Some((9, 4)), 10);
+    counts.add(Some((7, 6)), 9);
+    let stats = Distribution::between(&before, &after);
+    assert_eq!(
+        stats.attribution(&counts.drain(), &[8]),
+        "top3_helper_elements=35,4,0 top3_roles=other,other,worker unranked_helper_elements=25 unknown_source=0"
+    );
+    counts.add(None, 8);
+    assert_eq!(
+        Distribution::default().attribution(&counts.drain(), &[]),
+        "top3_helper_elements=na,na,na top3_roles=na,na,na unranked_helper_elements=0 unknown_source=8"
+    );
+}
+
+#[test]
 fn measures_current_process_thread_time() {
     use std::time::{Duration, Instant};
     let mut meter = Meter::start();
     assert!(meter.0.is_some());
+    let counts = super::callers::Callers::default();
+    counts.record(123);
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(100) {
         std::hint::spin_loop();
     }
     let report = meter.read();
+    let here = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let samples = counts.drain();
+    let key = meter
+        .0
+        .as_ref()
+        .unwrap()
+        .keys()
+        .find(|k| k.0 == here)
+        .unwrap();
+    assert_eq!(samples.work(*key), Some(123));
     println!("thread sample {report}");
     assert!(report.active > 0 && report.total > 0);
 }
@@ -191,6 +273,8 @@ fn transforms_and_sampling_cost() {
     };
     use std::time::{Duration, Instant};
     let pool = Executor::new(7).unwrap();
+    let workers = pool.worker_ids();
+    let counters = super::Counters::default();
     let matrix = Axes::new([
         [0.5, 0.1, 0.6],
         [0.8, 1., -0.5],
@@ -211,10 +295,12 @@ fn transforms_and_sampling_cost() {
         let mut batches = 0;
         while start.elapsed() < Duration::from_millis(350) {
             let r = run(&mut output, cutoff);
+            counters.record(r);
             mask |= r.cpu_mask;
             batches += 1;
         }
         let cores = clock.read().unwrap();
+        let (counts, callers) = counters.sample_by_caller();
         let stats = threads.read();
         assert!(stats.active != 0 && stats.total > 0);
         assert!(
@@ -224,8 +310,10 @@ fn transforms_and_sampling_cost() {
                 .all(|(p, q)| matrix.map(*p, Kind::Position) == *q)
         );
         println!(
-            "transforms scheduled={} batches={batches} mask={mask:08X} cores={cores:.2} {stats}",
-            warm.scheduled
+            "transforms scheduled={} batches={batches} mask={mask:08X} cores={cores:.2} {stats} helper_elements={} {}",
+            warm.scheduled,
+            counts.helpers,
+            stats.attribution(&callers, &workers)
         );
     }
     let mut times = [0; 31];
