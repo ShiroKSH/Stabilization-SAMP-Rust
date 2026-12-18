@@ -243,8 +243,11 @@ impl Renderer {
                             || (layer.sampling.anisotropy != Anisotropy::Off
                                 && !layer.sampling.supports_anisotropy())
                     })
-                    || ((d.uv1 || d.detail.as_ref().is_some_and(|layer| layer.uv1))
-                        && !d.mesh.0.has_uv1)
+                    // A vertex program may generate TEXCOORD1. Its actual
+                    // inputs and outputs were validated during capture.
+                    || (!d.mesh.0.has_uv1
+                        && (d.uv1 || d.detail.as_ref().is_some_and(|layer| layer.uv1))
+                        && !d.custom_vertex())
                     || (d
                         .lighting
                         .as_ref()

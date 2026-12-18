@@ -332,6 +332,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                     33 => ("branches", 4, 9),
                     101 => ("vertex1", 4, 9),
                     102 => ("vertex2", 4, 9),
+                    103 => ("vertex2_generated_uv", 5, 9),
                     _ => ("pair3", 5, 9),
                 }
             } else if matches!(scene, Scene::Stencil) {
@@ -528,6 +529,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Effect(33),
                 Scene::Effect(101),
                 Scene::Effect(102),
+                Scene::Effect(103),
             ] {
                 exercise_device(api, device_api, scene);
             }

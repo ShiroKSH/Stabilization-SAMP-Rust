@@ -57,6 +57,17 @@ Out main(float4 position:POSITION, float4 color:COLOR0, float2 uv:TEXCOORD0) {
     v.uv=uv;
     return v;
 }";
+const TWO_COORDINATES: &str = r"
+float4 offset : register(c4);
+void main(float4 position:POSITION, float4 color:COLOR0, float2 uv:TEXCOORD0,
+          out float4 clip:POSITION, out float4 ink:COLOR0,
+          out float2 base:TEXCOORD0, out float2 detail:TEXCOORD1) {
+    clip=position+offset;
+    ink=color;
+    base=uv;
+    detail=uv.yx;
+}";
+
 const PIXEL: &str = r"
 sampler2D image:register(s0);
 sampler2D layer:register(s1);
@@ -127,6 +138,7 @@ pub struct Effect {
     vertex: Option<IDirect3DVertexShader9>,
     matrix: bool,
     conditional: bool,
+    generated_uv: bool,
     pixel: Option<IDirect3DPixelShader9>,
     images: [IDirect3DTexture9; 2],
 }
@@ -134,7 +146,19 @@ impl Effect {
     /// 0 uses fixed vertices and ps_2_0. 2 and 3 use matching shader pairs.
     /// 11 through 14 use the original fixed-length pixel instruction format.
     /// 101 and 102 leave texture operations on the fixed pixel path.
+    /// 103 also computes TEXCOORD1 from the only UV pair in the mesh.
     pub fn new(device: &IDirect3DDevice9, version: u32) -> Self {
+        if version == 103 {
+            let words = compile(TWO_COORDINATES, s!("vs_2_0"));
+            return Self {
+                vertex: Some(unsafe { device.CreateVertexShader(words.as_ptr()).unwrap() }),
+                matrix: false,
+                conditional: false,
+                generated_uv: true,
+                pixel: None,
+                images: [texture(device, 16), texture(device, 8)],
+            };
+        }
         if matches!(version, 101 | 102) {
             let mut effect = Self::new(device, version - 100);
             effect.pixel = None;
@@ -191,6 +215,7 @@ impl Effect {
                 vertex: None,
                 matrix: false,
                 conditional: false,
+                generated_uv: false,
                 pixel: Some(unsafe { device.CreatePixelShader(words.as_ptr()).unwrap() }),
                 images: [texture(device, 16), texture(device, 8)],
             };
@@ -228,6 +253,7 @@ impl Effect {
                 vertex: v.map(|v| device.CreateVertexShader(v.as_ptr()).unwrap()),
                 matrix: false,
                 conditional,
+                generated_uv: false,
                 pixel: Some(device.CreatePixelShader(p.as_ptr()).unwrap()),
                 images: [texture(device, 16), texture(device, 8)],
             }
@@ -244,12 +270,21 @@ impl Effect {
             d.SetVertexShader(self.vertex.as_ref()).unwrap();
             d.SetPixelShader(self.pixel.as_ref()).unwrap();
             if self.pixel.is_none() {
-                d.SetTexture(1, None).unwrap();
-                for (i, a, b) in [
-                    (0, D3DTA_TEXTURE, D3DTA_DIFFUSE),
-                    (1, D3DTA_CURRENT, D3DTA_TFACTOR),
-                ] {
-                    d.SetTextureStageState(i, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
+                let ops = if self.generated_uv {
+                    [
+                        (D3DTOP_MODULATE, D3DTA_TFACTOR),
+                        (D3DTOP_ADD, D3DTA_TEXTURE),
+                    ]
+                } else {
+                    d.SetTexture(1, None).unwrap();
+                    [
+                        (D3DTOP_MODULATE, D3DTA_DIFFUSE),
+                        (D3DTOP_MODULATE, D3DTA_TFACTOR),
+                    ]
+                };
+                for (i, a) in [(0, D3DTA_TEXTURE), (1, D3DTA_CURRENT)] {
+                    let (op, b) = ops[i as usize];
+                    d.SetTextureStageState(i, D3DTSS_COLOROP, op.0 as u32)
                         .unwrap();
                     d.SetTextureStageState(i, D3DTSS_COLORARG1, a).unwrap();
                     d.SetTextureStageState(i, D3DTSS_COLORARG2, b).unwrap();
