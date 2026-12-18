@@ -15,6 +15,7 @@ pub struct Settings {
     pub occlusion: Occlusion,
     pub hbao: u32,
     pub late_mouse: u32,
+    pub camera_hz: u32,
 }
 
 impl Default for Settings {
@@ -31,6 +32,7 @@ impl Default for Settings {
             occlusion: Occlusion::Auto,
             hbao: 0,
             late_mouse: 0,
+            camera_hz: 0,
         }
     }
 }
@@ -84,6 +86,7 @@ impl Settings {
                 "hiz" if n == 1 => result.occlusion = Occlusion::Auto,
                 "hbao" if n <= 100 => result.hbao = n,
                 "latemouse" if n <= 5000 => result.late_mouse = n,
+                "camerahz" if n == 0 || (32..=1000).contains(&n) => result.camera_hz = n,
                 _ => return Err(invalid()),
             }
         }
@@ -106,6 +109,13 @@ fn factory_settings_and_bounds() {
     assert_eq!(v.occlusion, Occlusion::Auto);
     assert_eq!(v.hbao, 0);
     assert_eq!(v.late_mouse, 0);
+    assert_eq!(v.camera_hz, 0);
+    assert_eq!(
+        Settings::parse("[Runtime]\nCameraHz=240")
+            .unwrap()
+            .camera_hz,
+        240
+    );
     assert_eq!(
         Settings::parse("[Runtime]\nLateMouse=5000")
             .unwrap()
@@ -145,6 +155,8 @@ fn factory_settings_and_bounds() {
         "HiZ=2",
         "HBAO=101",
         "LateMouse=5001",
+        "CameraHz=31",
+        "CameraHz=1001",
         "Enabled=-1",
         "MinBatch=0",
         "BurstBatch=8191",

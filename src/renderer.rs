@@ -192,6 +192,19 @@ impl Renderer {
         projection: Option<&Matrix>,
         sample: Option<&camera::Sample>,
     ) -> Result<FrameStats> {
+        let correction = sample
+            .zip(projection)
+            .and_then(|(mouse, lens)| mouse.correction(lens));
+        self.draw_corrected(frame, pool, projection, correction.as_ref())
+    }
+
+    fn draw_corrected(
+        &mut self,
+        frame: &Frame,
+        pool: &Executor,
+        projection: Option<&Matrix>,
+        correction: Option<&Matrix>,
+    ) -> Result<FrameStats> {
         if frame.draws.len() > 262_144
             || frame.draws.iter().map(Draw::parameter_rows).sum::<usize>() > 1 << 22
             || !frame
@@ -222,10 +235,7 @@ impl Renderer {
         {
             return Err(invalid("invalid frame or foreign device"));
         }
-        let correction = sample
-            .zip(projection)
-            .and_then(|(mouse, lens)| mouse.correction(lens));
-        let preparation = self.commands.prepare(frame, pool, correction.as_ref());
+        let preparation = self.commands.prepare(frame, pool, correction);
         let instances = self.commands.instances.len();
         let mut stats = FrameStats {
             preparation,

@@ -1,9 +1,11 @@
 //! Late camera updates use only relative motion since the frame's input sample.
 //! They never change the simulation, gameplay camera or pointer position.
 use super::{Matrix, compose, invalid};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use windows::core::Result;
+
+const MAX_AGE: Duration = Duration::from_millis(32);
 
 #[cfg(target_arch = "x86")]
 pub(crate) mod raw;
@@ -44,6 +46,8 @@ struct Position {
 struct Motion {
     position: Mutex<Position>,
     gain: f32,
+    interval: Option<Duration>,
+    output: Mutex<Weak<super::worker::Mailbox>>,
 }
 
 #[derive(Clone)]
@@ -58,16 +62,31 @@ pub struct Sample {
 impl Mouse {
     /// Sensitivity in microradians per relative mouse count.
     pub fn new(gain: u32) -> Result<Self> {
+        Self::with_refresh(gain, 0)
+    }
+
+    /// Redraw a retained scene on motion up to the supplied rate in Hz.
+    /// Zero keeps the usual one camera update per submitted frame.
+    pub fn with_refresh(gain: u32, hz: u32) -> Result<Self> {
         if !(1..=5000).contains(&gain) {
             return Err(invalid("mouse sensitivity outside 1..5000"));
+        }
+        if hz != 0 && !(32..=1000).contains(&hz) {
+            return Err(invalid("invalid camera update frequency"));
         }
         Ok(Self(Arc::new(Motion {
             position: Mutex::default(),
             gain: gain as f32 * 0.000001,
+            interval: (hz != 0)
+                .then(|| Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(hz)))),
+            output: Default::default(),
         })))
     }
     /// Supply relative motion from the application's focused window.
     pub fn relative(&self, x: i32, y: i32) {
+        if x == 0 && y == 0 {
+            return;
+        }
         if let Ok(mut p) = self.0.position.lock() {
             if x.unsigned_abs() > 32767 || y.unsigned_abs() > 32767 {
                 p.epoch = p.epoch.wrapping_add(1);
@@ -75,6 +94,18 @@ impl Mouse {
             }
             p.x = p.x.wrapping_add(i64::from(x));
             p.y = p.y.wrapping_add(i64::from(y));
+        }
+        if self.0.interval.is_some() {
+            // Release the binding before locking the worker's mailbox.
+            let target = self
+                .0
+                .output
+                .lock()
+                .ok()
+                .and_then(|output| output.upgrade());
+            if let Some(output) = target {
+                output.motion();
+            }
         }
     }
     /// Cancel outstanding deltas on focus loss or a change of input mode.
@@ -97,18 +128,36 @@ impl Mouse {
     }
 }
 
+pub(super) struct Update {
+    pub correction: Option<Matrix>,
+}
+
 impl Sample {
+    pub(super) fn expires(&self) -> Instant {
+        self.start + MAX_AGE
+    }
+
+    pub(super) fn listen(&self, target: &Arc<super::worker::Mailbox>) -> Option<Duration> {
+        let interval = self.source.0.interval?;
+        *self.source.0.output.lock().ok()? = Arc::downgrade(target);
+        Some(interval)
+    }
+
     pub(super) fn correction(&self, p: &Matrix) -> Option<Matrix> {
-        let now = *self.source.0.position.try_lock().ok()?;
-        if self.start.elapsed() > Duration::from_millis(32) || now.epoch != self.original.epoch {
+        self.update(p)?.correction
+    }
+
+    pub(super) fn update(&self, p: &Matrix) -> Option<Update> {
+        let now = *self.source.0.position.lock().ok()?;
+        if Instant::now() >= self.expires() || now.epoch != self.original.epoch {
             return None;
         }
         let dx = now.x.wrapping_sub(self.original.x);
         let dy = now.y.wrapping_sub(self.original.y);
-        if dx == 0 && dy == 0 {
-            return None;
-        }
         let [x, y, u, v, a, s, b] = perspective(p)?;
+        if dx == 0 && dy == 0 {
+            return Some(Update { correction: None });
+        }
         let angle = -self.source.0.gain * s;
         let (mut yaw, mut pitch) = (dx as f32 * angle, dy as f32 * angle);
         let scale = (0.035 / yaw.hypot(pitch)).min(1.);
@@ -132,7 +181,9 @@ impl Sample {
         ];
         let mut correction = compose(&inverse, &compose(&rotate, p));
         correction[2] = [0., 0., 1., 0.];
-        Some(correction)
+        Some(Update {
+            correction: Some(correction),
+        })
     }
 }
 
@@ -153,6 +204,8 @@ mod tests {
     fn sample_ignores_stale_motion_focus_changes_and_missing_projection() {
         assert!(Mouse::new(0).is_err());
         assert!(Mouse::new(5001).is_err());
+        assert!(Mouse::with_refresh(500, 31).is_err());
+        assert!(Mouse::with_refresh(500, 1001).is_err());
         let mouse = Mouse::new(250).unwrap();
         let p = lens(1.);
         let mut sample = mouse.sample().unwrap();

@@ -1529,6 +1529,59 @@ fn check_late_camera(driver: Driver) {
         actual.len(),
         stats.preparation.peak
     );
+
+    use std::time::{Duration, Instant};
+    frame.draws.drain(1..1024);
+    let mouse = camera::Mouse::with_refresh(1000, 360).unwrap();
+    let worker = RenderWorker::spawn(gpu, pool.into()).unwrap();
+    let wait = |draws, updates| {
+        let start = Instant::now();
+        loop {
+            let progress = worker.progress();
+            if progress.rendered == draws && progress.camera_redraws == updates {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2), "{progress:?}");
+            std::thread::yield_now();
+        }
+    };
+    worker.submit(frame.clone()).unwrap();
+    wait(1, 0);
+    worker
+        .submit_with_camera(frame, Some(p), mouse.sample())
+        .unwrap();
+    wait(2, 0);
+    mouse.relative(20, 10);
+    wait(2, 1);
+    mouse.relative(-20, -10);
+    wait(2, 2);
+    mouse.relative(20, 10);
+    wait(2, 3);
+    std::thread::sleep(Duration::from_millis(40));
+    mouse.relative(20, 10);
+    std::thread::sleep(Duration::from_millis(8));
+    worker.close();
+    let (mut output, progress) = worker.join().unwrap();
+    assert_eq!(
+        (
+            progress.submitted,
+            progress.completed,
+            progress.rendered,
+            progress.replaced
+        ),
+        (2, 2, 2, 0)
+    );
+    assert_eq!((progress.camera_redraws, progress.late_frames), (3, 2));
+    let pixels = output.pixels().unwrap();
+    let diff = pixels.iter().zip(&actual).filter(|(p, q)| p != q).count();
+    println!(
+        "redraw {driver:?} submissions={} updates={} pixels={} diff={diff}",
+        progress.submitted,
+        progress.camera_redraws,
+        pixels.len()
+    );
+    assert_eq!(pixels.len(), actual.len());
+    assert_eq!(diff, 0);
 }
 
 #[test]
@@ -1540,6 +1593,87 @@ fn camera_updates_world_without_moving_overlay() {
 #[ignore = "requires hardware D3D11"]
 fn hardware_late_camera() {
     check_late_camera(Driver::Hardware);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_camera_redraw_stops_at_native_present() {
+    use std::{
+        ptr::{null, null_mut},
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let api = device9::Adapter::windowed(&native, Executor::new(7).unwrap().into()).unwrap();
+    let d = api.device();
+    let mouse = camera::Mouse::with_refresh(1000, 360).unwrap();
+    let pump = || {
+        unsafe {
+            PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE);
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    };
+    let wait = |frames, updates| {
+        let start = Instant::now();
+        loop {
+            let progress = api.progress().unwrap();
+            if progress.rendered == frames && progress.camera_redraws == updates {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2), "{progress:?}");
+            pump();
+        }
+    };
+    let present = || unsafe { d.Present(null(), null(), host.0, null()).unwrap() };
+    common::horizon_scene(d, false, false);
+    present();
+    wait(1, 0);
+    api.track_mouse(Some(mouse.clone())).unwrap();
+    common::horizon_scene(d, false, false);
+    present();
+    wait(2, 0);
+    mouse.relative(20, 10);
+    wait(2, 1);
+    present();
+    mouse.relative(-20, -10);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(12) {
+        pump();
+    }
+    assert_eq!(api.progress().unwrap().camera_redraws, 1);
+    common::horizon_scene(d, true, false);
+    present();
+    wait(3, 1);
+    mouse.relative(-12, 10);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(12) {
+        pump();
+    }
+    assert_eq!(api.progress().unwrap().camera_redraws, 1);
+    common::horizon_scene(d, false, false);
+    present();
+    wait(4, 1);
+    mouse.relative(20, 10);
+    wait(4, 2);
+    assert_eq!((api.totals().frames, api.totals().native_frames), (4, 1));
+    api.close().unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some((mut gpu, progress)) = api.finish().unwrap() {
+            assert_eq!(progress.camera_redraws, 2);
+            assert_eq!(progress.late_frames, 2);
+            let pixels = gpu.pixels().unwrap();
+            assert_eq!(pixels[10 * 128 + 65], [22, 192, 96, 255]);
+            println!(
+                "window redraws={} frames={} hud=ok",
+                progress.camera_redraws, progress.rendered
+            );
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        pump();
+    }
 }
 
 #[test]

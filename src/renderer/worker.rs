@@ -1,8 +1,10 @@
+mod pacer;
 use super::{Assets, Frame, FrameStats, Matrix, Renderer, invalid};
 use crate::executor::{Executor, WorkTotals};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::core::Result;
 
 #[derive(Clone, Debug, Default)]
@@ -18,6 +20,7 @@ pub struct Progress {
     pub depth_error: Option<i32>,
     pub ambient_frames: u64,
     pub late_frames: u64,
+    pub camera_redraws: u64,
     pub output_busy: u64,
     pub completed: u64,
     pub latest: Option<Result<FrameStats>>,
@@ -30,18 +33,38 @@ struct View {
 
 enum Job {
     Draw(u64, Frame, View),
+    Refresh,
+    Discard,
     Reset([u32; 2], u32, bool, mpsc::Sender<Result<()>>),
 }
+
+struct Follow {
+    serial: u64,
+    requested: bool,
+    next: Instant,
+    interval: Duration,
+}
+
+struct Snapshot {
+    id: u64,
+    frame: Frame,
+    view: View,
+    correction: Option<Matrix>,
+}
+
 #[derive(Default)]
 struct Queue {
     pending: Option<Job>,
+    follow: Option<Follow>,
+    redrawing: bool,
     stop: bool,
     progress: Progress,
 }
 #[derive(Default)]
-struct Mailbox {
+pub(super) struct Mailbox {
     queue: Mutex<Queue>,
     wake: Condvar,
+    pacer: std::sync::OnceLock<Option<pacer::Pacer>>,
 }
 
 #[cfg(target_arch = "x86")]
@@ -56,7 +79,25 @@ impl Observer {
     }
 }
 impl Mailbox {
-    fn submit(&self, frame: Frame, view: View) -> Result<u64> {
+    fn notify(&self) {
+        self.wake.notify_one();
+        if let Some(Some(timer)) = self.pacer.get() {
+            timer.interrupt();
+        }
+    }
+
+    pub(super) fn motion(&self) {
+        let Ok(mut q) = self.queue.lock() else { return };
+        if let Some(follow) = &mut q.follow
+            && !follow.requested
+        {
+            follow.requested = true;
+            drop(q);
+            self.notify();
+        }
+    }
+
+    fn submit(self: &Arc<Self>, frame: Frame, view: View) -> Result<u64> {
         let mut q = self.queue.lock().unwrap();
         if q.stop {
             return Err(invalid("render worker stopped"));
@@ -64,26 +105,79 @@ impl Mailbox {
         if matches!(q.pending, Some(Job::Reset(..))) {
             return Err(invalid("window reset pending"));
         }
+        let interval = view
+            .sample
+            .as_ref()
+            .zip(view.projection.as_ref())
+            .and_then(|(sample, _)| sample.listen(self));
         q.progress.submitted += 1;
         let serial = q.progress.submitted;
+        q.follow = interval.map(|interval| Follow {
+            serial,
+            requested: false,
+            next: Instant::now(),
+            interval,
+        });
         let stale = q.pending.replace(Job::Draw(serial, frame, view));
         q.progress.replaced += u64::from(stale.is_some());
         drop(q);
-        self.wake.notify_one();
+        self.notify();
         // Destruction may release GPU resources. Keep it outside the lock.
         drop(stale);
         Ok(serial)
     }
-    fn receive(&self) -> Option<Job> {
+    fn receive(&self, expires: Option<Instant>) -> Option<Job> {
         let mut q = self.queue.lock().unwrap();
-        while q.pending.is_none() && !q.stop {
-            q = self.wake.wait(q).unwrap();
+        loop {
+            if q.pending.is_some() || q.stop {
+                return q.pending.take();
+            }
+            if let Some(expiry) = expires
+                && (q.follow.is_none() || Instant::now() >= expiry)
+            {
+                q.follow = None;
+                return Some(Job::Discard);
+            }
+            if let Some(follow) = &mut q.follow
+                && follow.requested
+            {
+                if expires.is_some_and(|end| follow.next >= end) {
+                    q.follow = None;
+                    return Some(Job::Discard);
+                }
+                let delay = follow.next.saturating_duration_since(Instant::now());
+                if delay.is_zero() {
+                    follow.requested = false;
+                    q.redrawing = true;
+                    return Some(Job::Refresh);
+                }
+                if let Some(timer) = self.pacer.get_or_init(pacer::Pacer::new)
+                    && timer.arm(delay)
+                {
+                    drop(q);
+                    timer.wait();
+                    q = self.queue.lock().unwrap();
+                } else {
+                    q = self.wake.wait_timeout(q, delay).unwrap().0;
+                }
+                continue;
+            }
+            q = if let Some(end) = expires {
+                self.wake
+                    .wait_timeout(q, end.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    .0
+            } else {
+                self.wake.wait(q).unwrap()
+            };
         }
-        q.pending.take()
     }
     fn close(&self) {
-        self.queue.lock().unwrap().stop = true;
-        self.wake.notify_one();
+        let mut q = self.queue.lock().unwrap();
+        q.stop = true;
+        q.follow = None;
+        drop(q);
+        self.notify();
     }
 }
 
@@ -104,21 +198,71 @@ impl RenderWorker {
         let receiver = inbox.clone();
         let assets = renderer.assets();
         let thread = Builder::new().name("samp-render".into()).spawn(move || {
-            while let Some(job) = receiver.receive() {
-                let (id, frame, view) = match job {
-                    Job::Draw(id, frame, view) => (id, frame, view),
+            let mut retained: Option<Snapshot> = None;
+            while let Some(job) = receiver.receive(
+                retained
+                    .as_ref()
+                    .and_then(|s| s.view.sample.as_ref())
+                    .map(|s| s.expires()),
+            ) {
+                let redraw = matches!(job, Job::Refresh);
+                let mut snapshot = match job {
+                    Job::Draw(id, frame, view) => {
+                        retained = None;
+                        Snapshot {
+                            id,
+                            frame,
+                            view,
+                            correction: None,
+                        }
+                    }
+                    Job::Refresh => {
+                        let Some(saved) = retained.take() else {
+                            let mut queue = receiver.queue.lock().unwrap();
+                            queue.redrawing = false;
+                            continue;
+                        };
+                        saved
+                    }
+                    Job::Discard => {
+                        retained = None;
+                        continue;
+                    }
                     Job::Reset(size, samples, vsync, reply) => {
+                        retained = None;
                         let _ = reply.send(renderer.reset_display(size, samples, vsync));
                         continue;
                     }
                 };
+                let start = Instant::now();
+                let id = snapshot.id;
+                let view = &snapshot.view;
+                let update = view
+                    .sample
+                    .as_ref()
+                    .zip(view.projection.as_ref())
+                    .and_then(|(s, p)| s.update(p));
+                let correction = update.as_ref().and_then(|u| u.correction);
+                if redraw && (update.is_none() || snapshot.correction == correction) {
+                    let mut q = receiver.queue.lock().unwrap();
+                    q.redrawing = false;
+                    if q.follow.as_ref().is_some_and(|f| f.serial == id) {
+                        if update.is_some() {
+                            retained = Some(snapshot);
+                        } else {
+                            q.follow = None;
+                        }
+                    }
+                    continue;
+                }
+                snapshot.correction = correction;
                 let mut busy = false;
                 let result = renderer
-                    .draw_with_camera(
-                        &frame,
+                    .draw_corrected(
+                        &snapshot.frame,
                         &pool,
                         view.projection.as_ref(),
-                        view.sample.as_ref(),
+                        correction.as_ref(),
                     )
                     .and_then(|stats| {
                         if renderer.display.is_some() {
@@ -129,11 +273,13 @@ impl RenderWorker {
                         Ok(stats)
                     });
                 let mut queue = receiver.queue.lock().unwrap();
+                queue.redrawing = false;
                 queue.progress.completed = id;
                 queue.progress.depth_error = renderer.occlusion_error().map(|e| e.code().0);
                 queue.progress.output_busy += u64::from(busy);
-                queue.progress.rendered += u64::from(result.is_ok());
                 if let Ok(stats) = &result {
+                    queue.progress.rendered += u64::from(!redraw);
+                    queue.progress.camera_redraws += u64::from(redraw);
                     queue.progress.preparation.add(stats.preparation);
                     queue.progress.ambient_frames += u64::from(stats.ambient_occlusion);
                     queue.progress.late_frames += u64::from(stats.late_camera);
@@ -147,6 +293,7 @@ impl RenderWorker {
                 }
                 if result.is_err() {
                     queue.stop = true;
+                    queue.follow = None;
                     let stale = queue.pending.take();
                     queue.progress.latest = Some(result);
                     drop(queue);
@@ -154,6 +301,16 @@ impl RenderWorker {
                     break;
                 }
                 queue.progress.latest = Some(result);
+                if let Some(follow) = &mut queue.follow
+                    && follow.serial == id
+                {
+                    if update.is_some() {
+                        follow.next = start + follow.interval;
+                        retained = Some(snapshot);
+                    } else {
+                        queue.follow = None;
+                    }
+                }
             }
             renderer
         })?;
@@ -168,6 +325,20 @@ impl RenderWorker {
         self.assets.clone()
     }
 
+    // A native presentation or Reset must not race a retained camera update.
+    pub(super) fn pause_camera(&self) {
+        let mut q = self.inbox.queue.lock().unwrap();
+        if q.follow.take().is_some() {
+            drop(q);
+            self.inbox.notify();
+        }
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        let q = self.inbox.queue.lock().unwrap();
+        !q.redrawing && q.progress.submitted == q.progress.completed
+    }
+
     // The D3D9 owner waits for the last submitted frame before a native Reset.
     // Resize DXGI on its own thread while the owner services window messages.
     pub(super) fn reset_display(
@@ -180,6 +351,8 @@ impl RenderWorker {
         let mut q = self.inbox.queue.lock().unwrap();
         if q.stop
             || q.pending.is_some()
+            || q.redrawing
+            || q.follow.is_some()
             || q.progress.submitted != q.progress.completed
             || self.is_finished()
         {
@@ -187,7 +360,7 @@ impl RenderWorker {
         }
         q.pending = Some(Job::Reset(size, samples, vsync, send));
         drop(q);
-        self.inbox.wake.notify_one();
+        self.inbox.notify();
         Ok(receive)
     }
 
@@ -240,13 +413,64 @@ impl Drop for RenderWorker {
 
 #[test]
 fn pending_frames_are_bounded_and_close_drains_last() {
-    let inbox = Mailbox::default();
+    let inbox = Arc::new(Mailbox::default());
     for _ in 0..100 {
         inbox.submit(Frame::default(), View::default()).unwrap();
     }
     inbox.close();
     assert!(inbox.submit(Frame::default(), View::default()).is_err());
-    assert!(matches!(inbox.receive(), Some(Job::Draw(100, ..))));
-    assert!(inbox.receive().is_none());
+    assert!(matches!(inbox.receive(None), Some(Job::Draw(100, ..))));
+    assert!(inbox.receive(None).is_none());
     assert_eq!(inbox.queue.lock().unwrap().progress.replaced, 99);
+}
+
+#[test]
+fn new_submission_and_shutdown_preempt_camera_updates() {
+    use super::{IDENTITY, camera::Mouse};
+    let inbox = Arc::new(Mailbox::default());
+    let mouse = Mouse::with_refresh(500, 60).unwrap();
+    let view = || View {
+        projection: Some(IDENTITY),
+        sample: mouse.sample(),
+    };
+    inbox.submit(Frame::default(), view()).unwrap();
+    assert!(matches!(inbox.receive(None), Some(Job::Draw(1, ..))));
+    mouse.relative(20, 0);
+    mouse.relative(10, 0);
+    assert!(
+        inbox
+            .queue
+            .lock()
+            .unwrap()
+            .follow
+            .as_ref()
+            .unwrap()
+            .requested
+    );
+    inbox.submit(Frame::default(), view()).unwrap();
+    assert!(matches!(inbox.receive(None), Some(Job::Draw(2, ..))));
+    assert!(
+        !inbox
+            .queue
+            .lock()
+            .unwrap()
+            .follow
+            .as_ref()
+            .unwrap()
+            .requested
+    );
+    mouse.relative(-1, 0);
+    assert!(matches!(
+        inbox.receive(Some(Instant::now())),
+        Some(Job::Discard)
+    ));
+    assert!(inbox.queue.lock().unwrap().follow.is_none());
+    inbox.submit(Frame::default(), view()).unwrap();
+    assert!(matches!(inbox.receive(None), Some(Job::Draw(3, ..))));
+    mouse.relative(-2, 0);
+    inbox.close();
+    assert!(inbox.receive(None).is_none());
+    let q = inbox.queue.lock().unwrap();
+    assert_eq!((q.progress.submitted, q.progress.replaced), (3, 0));
+    assert!(q.follow.is_none());
 }

@@ -35,6 +35,7 @@ struct Plan {
     window: usize,
     options: WindowOptions,
     late_mouse: u32,
+    camera_hz: u32,
 }
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -173,7 +174,7 @@ fn window() -> Option<(usize, u32)> {
         (thread != 0 && process == GetCurrentProcessId()).then_some((hwnd, thread))
     }
 }
-pub(crate) fn arm(table: usize, options: WindowOptions, late_mouse: u32) {
+pub(crate) fn arm(table: usize, options: WindowOptions, late_mouse: u32, camera_hz: u32) {
     let Some((window, owner)) = window() else {
         set(Status::Info("no_window"));
         return;
@@ -184,6 +185,7 @@ pub(crate) fn arm(table: usize, options: WindowOptions, late_mouse: u32) {
             window,
             options,
             late_mouse,
+            camera_hz,
         })
         .is_ok()
     {
@@ -233,7 +235,7 @@ unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
     // this aligned SDK field. Only its window thread can update it.
     let slot = unsafe { AtomicPtr::from_ptr(DEVICE as *mut *mut c_void) };
     let mouse = (plan.late_mouse != 0)
-        .then(|| Mouse::new(plan.late_mouse).ok())
+        .then(|| Mouse::with_refresh(plan.late_mouse, plan.camera_hz).ok())
         .flatten();
     let outcome = unsafe {
         connect(

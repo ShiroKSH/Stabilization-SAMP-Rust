@@ -319,6 +319,7 @@ impl Adapter {
         if state.phase != Phase::Ready || state.batch.is_some() {
             return Err(invalid("mouse changes require an idle adapter"));
         }
+        state.drain()?;
         state.mouse = mouse;
         Ok(())
     }
@@ -379,10 +380,8 @@ impl State {
         let Some(worker) = &self.worker else {
             return Ok(());
         };
-        Self::wait_for(|| {
-            let p = worker.progress();
-            Ok(p.completed == p.submitted || worker.is_finished())
-        })
+        worker.pause_camera();
+        Self::wait_for(|| Ok(worker.idle() || worker.is_finished()))
     }
 
     fn wait_for(mut done: impl FnMut() -> Result<bool>) -> Result<()> {

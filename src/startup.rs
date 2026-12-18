@@ -188,6 +188,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
                 ambient: settings.hbao,
             },
             settings.late_mouse,
+            settings.camera_hz,
         );
     }
     write_line(
