@@ -123,3 +123,69 @@ impl ProcessMeter {
         (seconds > 0.).then(|| delta as f64 * 1e-7 / seconds)
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerActivity {
+    pub items: u64,
+    /// Kernel plus user time in Windows FILETIME units of 100 ns.
+    pub cpu_ticks: Option<u64>,
+}
+
+pub(crate) unsafe fn worker_ticks(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::System::Threading::GetThreadTimes;
+    let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the owner holds the thread handle for this synchronous query.
+    if unsafe { GetThreadTimes(handle, &mut start, &mut end, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let time = |v: FILETIME| u64::from(v.dwHighDateTime) << 32 | u64::from(v.dwLowDateTime);
+    time(kernel).checked_add(time(user))
+}
+
+pub struct WorkerDelta<'a> {
+    prev: &'a [WorkerActivity],
+    next: &'a [WorkerActivity],
+}
+impl<'a> WorkerDelta<'a> {
+    pub fn new(prev: &'a [WorkerActivity], next: &'a [WorkerActivity]) -> Self {
+        Self { prev, next }
+    }
+}
+impl std::fmt::Display for WorkerDelta<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pairs = || self.prev.iter().zip(self.next);
+        let busy = pairs().filter(|(p, n)| p.items != n.items).count();
+        write!(f, "busy_helpers={busy} worker_items=")?;
+        for (i, (a, b)) in pairs().enumerate() {
+            if i > 0 {
+                write!(f, ",")?;
+            }
+            write!(f, "{}", b.items.wrapping_sub(a.items))?;
+        }
+        write!(f, " worker_ms=")?;
+        for (i, (a, b)) in pairs().enumerate() {
+            if i > 0 {
+                write!(f, ",")?;
+            }
+            match b
+                .cpu_ticks
+                .and_then(|total| total.checked_sub(a.cpu_ticks?))
+            {
+                Some(delta) => write!(f, "{:.3}", delta as f64 / 10000.)?,
+                None => write!(f, "na")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn distinguishes_work_done_from_coarse_cpu_samples() {
+    let stat = |items, cpu_ticks| WorkerActivity { items, cpu_ticks };
+    let previous = [stat(1, Some(3)), stat(9, None), stat(4, Some(10000))];
+    let next = [stat(1, Some(3)), stat(20, Some(3)), stat(5, Some(166250))];
+    assert_eq!(
+        WorkerDelta::new(&previous, &next).to_string(),
+        "busy_helpers=2 worker_items=0,11,1 worker_ms=0.000,na,15.625"
+    );
+}

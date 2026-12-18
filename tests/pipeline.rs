@@ -95,3 +95,27 @@ fn concurrent_publishers_finish_their_own_buffers() {
         }
     });
 }
+
+#[test]
+fn helper_totals_account_for_completed_ranges() {
+    let pool = Executor::new(7).unwrap();
+    let mut positions = vec![[1., 2., 3.]; 65537];
+    let transform = Axes::new([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1., 2., 3.]]);
+    let first = pool.activity();
+    let mut total = 0;
+    for _ in 0..50 {
+        total += pool
+            .apply(&transform, Kind::Position, &mut positions, 8192)
+            .offloaded as u64;
+    }
+    let last = pool.activity();
+    assert_eq!(last.len(), 7);
+    let mut reported = 0;
+    for (a, b) in first.iter().zip(&last) {
+        reported += b.items - a.items;
+        assert!(b.cpu_ticks.unwrap() >= a.cpu_ticks.unwrap());
+    }
+    assert_eq!(reported, total);
+    assert!(positions.iter().all(|v| *v == [51., 102., 153.]));
+    assert_eq!(Executor::new(0).unwrap().activity().len(), 0);
+}

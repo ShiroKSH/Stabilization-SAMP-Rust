@@ -25,6 +25,18 @@ struct Mailbox {
     queue: Mutex<Queue>,
     wake: Condvar,
 }
+
+#[cfg(target_arch = "x86")]
+pub(super) struct Observer(std::sync::Weak<Mailbox>);
+
+#[cfg(target_arch = "x86")]
+impl Observer {
+    pub fn snapshot(&self) -> Option<(bool, Progress)> {
+        let inbox = self.0.upgrade()?;
+        let queue = inbox.queue.lock().ok()?;
+        Some((queue.stop, queue.progress.clone()))
+    }
+}
 impl Mailbox {
     fn submit(&self, frame: Frame) -> Result<u64> {
         let mut q = self.queue.lock().unwrap();
@@ -62,6 +74,10 @@ pub struct RenderWorker {
     assets: Assets,
 }
 impl RenderWorker {
+    #[cfg(target_arch = "x86")]
+    pub(super) fn observer(&self) -> Observer {
+        Observer(Arc::downgrade(&self.inbox))
+    }
     pub fn spawn(mut renderer: Renderer, pool: Arc<Executor>) -> io::Result<Self> {
         let inbox = Arc::new(Mailbox::default());
         let receiver = inbox.clone();

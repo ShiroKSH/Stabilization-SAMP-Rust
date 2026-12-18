@@ -3,9 +3,10 @@
 use std::ffi::c_void;
 use std::io;
 use std::ops::Range;
+use std::os::windows::io::AsRawHandle;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::thread::{Builder, JoinHandle};
 use windows_sys::Win32::System::Threading::*;
 
@@ -40,10 +41,10 @@ fn here() -> usize {
 }
 
 impl Batch {
-    fn drain(&self, remote: bool) {
+    fn drain(&self, remote: bool) -> usize {
         let mut start = self.next.fetch_add(self.step, Relaxed);
         if start >= self.size {
-            return;
+            return 0;
         }
         let mut rows = 0;
         let current = self.running.fetch_add(1, Relaxed) + 1;
@@ -65,6 +66,7 @@ impl Batch {
         if remote {
             self.helpers.fetch_add(rows, Relaxed);
         }
+        rows
     }
 }
 
@@ -75,7 +77,10 @@ const WAITED: u32 = 3;
 
 #[repr(align(64))]
 #[derive(Default)]
-struct Ticket(AtomicU32);
+struct Ticket {
+    state: AtomicU32,
+    items: AtomicU64,
+}
 struct Team {
     entry: AtomicPtr<Batch>,
     round: AtomicU32,
@@ -104,7 +109,8 @@ impl Team {
         }
     }
     fn serve(&self, index: usize) {
-        let door = &self.tickets[index].0;
+        let ticket = &self.tickets[index];
+        let door = &ticket.state;
         loop {
             let generation = self.round.load(Acquire);
             if self.closing.load(Acquire) {
@@ -117,8 +123,9 @@ impl Team {
                 let current = self.entry.load(Acquire);
                 // SAFETY: a taken ticket forces the submitter to wait for this
                 // exact worker. It cannot revoke the batch while a ticket is held.
-                unsafe {
-                    (*current).drain(true);
+                let count = unsafe { (*current).drain(true) };
+                if count > 0 {
+                    ticket.items.fetch_add(count as u64, Relaxed);
                 }
                 if door.swap(FREE, AcqRel) == WAITED {
                     // SAFETY: the submitter shares this ticket until completion.
@@ -133,7 +140,7 @@ impl Team {
     }
     fn reclaim(&self, count: usize) {
         for ticket in &self.tickets[..count] {
-            let door = &ticket.0;
+            let door = &ticket.state;
             if door.compare_exchange(OFFERED, FREE, AcqRel, Acquire) != Err(TAKEN) {
                 continue;
             }
@@ -186,6 +193,21 @@ impl Executor {
         1 + self.threads.len()
     }
 
+    /// Cumulative completed items and CPU time per helper in spawn order.
+    /// Read only from diagnostics, never inside a tile or on the render path.
+    pub fn activity(&self) -> Vec<crate::counters::WorkerActivity> {
+        self.threads
+            .iter()
+            .zip(self.team.tickets.iter())
+            .map(|(handle, ticket)| {
+                let items = ticket.items.load(Acquire);
+                // SAFETY: this join handle keeps the Windows thread handle open.
+                let cpu_ticks = unsafe { crate::counters::worker_ticks(handle.as_raw_handle()) };
+                crate::counters::WorkerActivity { items, cpu_ticks }
+            })
+            .collect()
+    }
+
     /// The kernel must accept disjoint concurrent ranges, must never unwind, and
     /// must keep the entire pointed-to object valid through dispatch.
     pub(crate) unsafe fn dispatch(
@@ -234,7 +256,7 @@ impl Executor {
         }
         let requested = count - 1;
         for ticket in &self.team.tickets[..requested] {
-            ticket.0.store(OFFERED, Release);
+            ticket.state.store(OFFERED, Release);
         }
         self.team.notify();
         batch.drain(false);

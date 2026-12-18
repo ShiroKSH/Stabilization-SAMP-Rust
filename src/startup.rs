@@ -156,7 +156,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
     // SAFETY: both entries matched the stock RenderWare callbacks in this edition.
     let fallback = DEFAULTS.map(|p| unsafe { std::mem::transmute::<usize, Native>(p) });
     let stage = Engine {
-        pool,
+        pool: pool.into(),
         cutoff: settings.batch,
         fallback,
         stats: Default::default(),
@@ -185,13 +185,24 @@ fn connect(settings: Settings, log: &Path) -> bool {
     {
         let period = Duration::from_secs(u64::from(settings.log_seconds));
         let mut clock = crate::counters::ProcessMeter::start();
+        let mut activity = runtime.pool.activity();
         loop {
             std::thread::sleep(period);
             let s = runtime.stats.sample();
+            let next = runtime.pool.activity();
+            let lanes = crate::counters::WorkerDelta::new(&activity, &next);
+            let graphics = crate::renderer::bridge::session_status();
             match clock.read() {
-                Some(cores) => write_line(log, format_args!("{s} process_cores={cores:.2}")),
-                None => write_line(log, format_args!("{s} process_cores=unavailable")),
+                Some(cores) => write_line(
+                    log,
+                    format_args!("{s} process_cores={cores:.2} {lanes} {graphics}"),
+                ),
+                None => write_line(
+                    log,
+                    format_args!("{s} process_cores=unavailable {lanes} {graphics}"),
+                ),
             }
+            activity = next;
         }
     }
     true
@@ -215,6 +226,9 @@ fn start(module: HMODULE) {
     if !settings.enabled {
         write_line(&log, format_args!("status=disabled"));
         return;
+    }
+    if settings.log_seconds > 0 {
+        write_line(&log, format_args!("status=initializing"));
     }
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {

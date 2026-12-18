@@ -7,17 +7,17 @@ use crate::{
 };
 use std::mem::size_of;
 use std::ptr;
-use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicUsize,
     Ordering::{AcqRel, Acquire},
 };
+use std::sync::{Arc, OnceLock};
 
 pub(crate) type Native =
     unsafe extern "C" fn(*mut Triple, *const Triple, i32, *const f32) -> *mut Triple;
 
 pub(crate) struct Engine {
-    pub pool: Executor,
+    pub pool: Arc<Executor>,
     pub cutoff: usize,
     pub fallback: [Native; 2],
     pub stats: Counters,
@@ -146,7 +146,7 @@ mod tests {
         second.store(fallback[1] as usize, Relaxed);
         assert!(
             LIVE.set(Engine {
-                pool: Executor::new(7).unwrap(),
+                pool: Executor::new(7).unwrap().into(),
                 cutoff: 2048,
                 fallback,
                 stats: Default::default()

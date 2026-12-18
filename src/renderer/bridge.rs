@@ -157,6 +157,46 @@ struct Active {
     images: HashMap<u32, Texture>,
 }
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+
+// Never take ACTIVE from the log thread. Entry points reject a contended
+// session lock to prevent reentrant calls during a window message.
+#[cfg(target_arch = "x86")]
+static MONITOR: Mutex<Option<super::worker::Observer>> = Mutex::new(None);
+
+#[cfg(target_arch = "x86")]
+pub(crate) fn session_status() -> String {
+    let snapshot = MONITOR
+        .lock()
+        .ok()
+        .and_then(|item| item.as_ref()?.snapshot());
+    let Some((stopping, state)) = snapshot else {
+        return "renderer=unattached".into();
+    };
+    let mode = if state.latest.as_ref().is_some_and(Result::is_err) {
+        "failed"
+    } else if stopping {
+        "stopping"
+    } else {
+        "attached"
+    };
+    format!(
+        "renderer={mode} frames_total={} replaced_total={} output_busy_total={}",
+        state.rendered, state.replaced, state.output_busy
+    )
+}
+
+fn select_pool(threads: u32) -> Result<Arc<Executor>> {
+    #[cfg(target_arch = "x86")]
+    if let Some(engine) = crate::renderware::LIVE.get()
+        && (threads == 0 || threads as usize == engine.pool.lanes())
+    {
+        return Ok(engine.pool.clone());
+    }
+    let layout = Layout::discover(false, threads).map_err(|_| Error::from_hresult(E_FAIL))?;
+    Ok(Arc::new(
+        Executor::new(layout.helpers()).map_err(|_| Error::from_hresult(E_FAIL))?,
+    ))
+}
 thread_local! {
     // The device is single-threaded. Only the producer retains the 9Ex reader.
     static READER:RefCell<Option<SharedFrames>>=const{RefCell::new(None)};
@@ -216,12 +256,13 @@ unsafe fn start(input: *const Options, legacy: Option<&IDirect3DDevice9Ex>) -> i
         } else {
             None
         };
-        let layout =
-            Layout::discover(false, cfg.threads).map_err(|_| Error::from_hresult(E_FAIL))?;
-        let pool =
-            Arc::new(Executor::new(layout.helpers()).map_err(|_| Error::from_hresult(E_FAIL))?);
+        let pool = select_pool(cfg.threads)?;
         let worker =
             RenderWorker::spawn(renderer, pool.clone()).map_err(|_| Error::from_hresult(E_FAIL))?;
+        #[cfg(target_arch = "x86")]
+        if let Ok(mut monitor) = MONITOR.lock() {
+            *monitor = Some(worker.observer());
+        }
         if reader.is_some() {
             READER.replace(reader);
         }
@@ -478,4 +519,50 @@ static OUTPUT: Output9 = Output9 {
 #[unsafe(no_mangle)]
 pub extern "C" fn SampD3D9ExV1() -> *const Output9 {
     &OUTPUT
+}
+
+#[cfg(all(test, target_arch = "x86"))]
+#[test]
+fn logging_never_rejects_submissions_or_owns_a_session() {
+    let cfg = Options {
+        size: [8, 8],
+        flags: SOFTWARE,
+        threads: 1,
+        ..Default::default()
+    };
+    let packet = Snapshot {
+        clear: [0.; 4],
+        view_projection: super::IDENTITY,
+        objects: Array::from_slice(&[]),
+    };
+    // SAFETY: the test owns the only native session and all its input records.
+    unsafe {
+        assert_eq!(open(&cfg), 0);
+        std::thread::scope(|scope| {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let reading = barrier.clone();
+            scope.spawn(move || {
+                reading.wait();
+                for _ in 0..512 {
+                    assert!(session_status().starts_with("renderer=attached "));
+                }
+            });
+            barrier.wait();
+            for _ in 0..512 {
+                assert_eq!(submit(&packet), 0);
+            }
+        });
+        assert_eq!(stop(), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let code = finish(std::ptr::null_mut(), 0);
+            if code != PENDING {
+                assert_eq!(code, 0);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(session_status(), "renderer=unattached");
+    }
 }
