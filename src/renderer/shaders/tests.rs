@@ -268,3 +268,70 @@ fn loops_must_close_at_the_same_branch_depth_and_preserve_required_outputs() {
     assert!(repeat_stage(&[&yes, &yes, write]).is_none());
     assert!(repeat_stage(&[write, &yes]).is_none());
 }
+
+#[test]
+fn relative_vertex_reads_require_initialized_axes_on_every_path() {
+    let parse = |before: &[u32], source: &[u32]| {
+        let mut words = vec![0xfffe0200];
+        words.extend_from_slice(before);
+        words.extend_from_slice(source);
+        words.extend_from_slice(&[0x02000001, 0xd00f0000, 0xa0e40005, 0xffff]);
+        Program::decode(Some(&words), None).and_then(|p| p.vertex)
+    };
+    let set = [0x0200002e, 0xb0020000, 0xa0550003];
+    let fetch = [0x03000001, 0xc00f0000, 0xa0e42008, 0xb0550000];
+    let valid = parse(&set, &fetch).unwrap();
+    assert_eq!(valid.float_rows(), 256);
+    assert_eq!(valid.constants, [3, 5]);
+    assert!(valid.body.contains("addr9.y+8"));
+    assert!(parse(&[], &fetch).is_none());
+    assert!(parse(&set, &[0x02000001, fetch[1], fetch[2]]).is_none());
+    for bad in [
+        0xb0000000, 0xb0e40000, 0xb0550001, 0xb1550000, 0xb0552000, 0xa0550000,
+    ] {
+        assert!(parse(&set, &[fetch[0], fetch[1], fetch[2], bad]).is_none());
+    }
+    for bad in [0x80e42000, 0xa0e42100, 0xa0e40008] {
+        assert!(parse(&set, &[fetch[0], fetch[1], bad, fetch[3]]).is_none());
+    }
+    let mut branch = vec![0x01000028, 0xe0e40801];
+    branch.extend_from_slice(&set);
+    branch.push(43);
+    assert!(parse(&branch, &fetch).is_none());
+    branch.pop();
+    branch.push(42);
+    branch.extend_from_slice(&set);
+    branch.push(43);
+    assert!(parse(&branch, &fetch).is_some());
+}
+
+#[test]
+fn legacy_matrix_addressing_uses_implicit_x_and_preserves_local_constants() {
+    let mut words = [
+        0xfffe0101,
+        81,
+        0xa00f0009,
+        0,
+        1.0f32.to_bits(),
+        0,
+        0,
+        1,
+        0xb0010000,
+        0xa0000000,
+        20,
+        0xc00f0000,
+        0xa0e40001,
+        0xa0e42008,
+        1,
+        0xd00f0000,
+        0xa0e40009,
+        0xffff,
+    ];
+    let stage = Program::decode(Some(&words), None).unwrap().vertex.unwrap();
+    assert_eq!(stage.float_rows(), 256);
+    assert_eq!(stage.overrides, [(9, [0., 1., 0., 0.])]);
+    assert_eq!(stage.body.matches("read9(").count(), 4);
+    assert!(stage.body.contains("addr9.x+11"));
+    words[8] = 0xb0020000;
+    assert!(Program::decode(Some(&words), None).is_none());
+}

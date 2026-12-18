@@ -1,4 +1,4 @@
-//! Conversion of fixed-function geometry submitted by a Direct3D 9
+//! Conversion of geometry submitted by a Direct3D 9
 //! producer. Ownership of the original stream ends at the synchronous upload.
 use super::lighting::LightVertex;
 use super::{Assets, Matrix, Mesh, Texture, Vertex, invalid};
@@ -64,11 +64,30 @@ pub struct Stream<'a> {
     pub palette: &'a [Matrix],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct BlendVertex {
+    pub weights: [f32; 4],
+    pub joints: [u8; 4],
+}
+const _: () = assert!(size_of::<BlendVertex>() == 20);
+
+pub(super) fn blend_slots(pos: u32) -> Option<u32> {
+    match pos {
+        D3DFVF_XYZ | D3DFVF_XYZRHW => Some(0),
+        D3DFVF_XYZB1 | D3DFVF_XYZB2 | D3DFVF_XYZB3 | D3DFVF_XYZB4 | D3DFVF_XYZB5 => {
+            Some((pos - D3DFVF_XYZB1) / 2 + 1)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Position {
     Object,
     Screen([f32; 2]),
     Skin { weights: usize, indexed: bool },
+    Program { weights: usize, indexed: bool },
 }
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 pub(super) struct Channels {
@@ -84,7 +103,7 @@ struct Layout {
     fields: Channels,
 }
 impl Layout {
-    fn parse(source: &Stream<'_>) -> Result<Self> {
+    fn parse(source: &Stream<'_>, programmable: bool) -> Result<Self> {
         let flags = source.fvf;
         let pos = flags & D3DFVF_POSITION_MASK;
         let indexed = flags & D3DFVF_LASTBETA_UBYTE4 != 0;
@@ -113,10 +132,15 @@ impl Layout {
                     16,
                 )
             }
-            D3DFVF_XYZB1 | D3DFVF_XYZB2 | D3DFVF_XYZB3 | D3DFVF_XYZB4 => {
-                let slots = ((pos - D3DFVF_XYZB1) / 2 + 1) as usize;
+            _ => {
+                let slots = blend_slots(pos)
+                    .filter(|&n| n != 0)
+                    .ok_or_else(|| invalid("unsupported vertex position"))?
+                    as usize;
                 let weights = slots - usize::from(indexed);
-                if weights > 3
+                let layout = if programmable && weights <= 4 {
+                    Position::Program { weights, indexed }
+                } else if weights > 3
                     || source.palette.is_empty()
                     || source.palette.len() > 256
                     || !source
@@ -127,10 +151,11 @@ impl Layout {
                         .all(|v| v.is_finite())
                 {
                     return Err(invalid("invalid matrix palette"));
-                }
-                (Position::Skin { weights, indexed }, 12 + slots * 4)
+                } else {
+                    Position::Skin { weights, indexed }
+                };
+                (layout, 12 + slots * 4)
             }
-            _ => return Err(invalid("unsupported vertex position")),
         };
         let normal = (flags & D3DFVF_NORMAL != 0).then_some(offset);
         if normal.is_some() {
@@ -176,7 +201,7 @@ impl Layout {
         data: &[u8],
         palette: &[Matrix],
         normal_palette: &[Option<super::lighting::Normal>],
-    ) -> Option<(Vertex, LightVertex)> {
+    ) -> Option<(Vertex, LightVertex, BlendVertex)> {
         let word = |i: usize| [data[i], data[i + 1], data[i + 2], data[i + 3]];
         let scalar = |i| f32::from_le_bytes(word(i));
         let at = self.fields.position;
@@ -190,11 +215,22 @@ impl Layout {
             position: p,
             ..Vertex::default()
         };
+        let mut blend = BlendVertex::default();
         match self.position {
             Position::Object => (),
             Position::Screen([x, y]) => {
                 v.position = [(p[0] + 0.5) * x - 1., (p[1] + 0.5) * y + 1., p[2]];
                 v.rhw = scalar(at + 12);
+            }
+            Position::Program { weights, indexed } => {
+                // D3DDECLTYPE_FLOAT1..3 extend to float4 with zeroes and w=1.
+                blend.weights[3] = 1.;
+                for (lane, weight) in blend.weights[..weights].iter_mut().enumerate() {
+                    *weight = scalar(12 + 4 * lane);
+                }
+                if indexed {
+                    blend.joints = word(12 + 4 * weights);
+                }
             }
             Position::Skin { weights, indexed } => {
                 let bones = if indexed {
@@ -260,6 +296,7 @@ impl Layout {
                 specular,
                 uv1,
             },
+            blend,
         ))
     }
 }
@@ -268,20 +305,21 @@ struct Decode<'a> {
     stream: &'a Stream<'a>,
     output: *mut Vertex,
     lights: Option<*mut LightVertex>,
+    blends: Option<*mut BlendVertex>,
     normal_palette: Vec<Option<super::lighting::Normal>>,
     failed: AtomicBool,
 }
 
 unsafe fn decode(context: *const c_void, range: Range<usize>) {
     // SAFETY: Layout::parse bounds every field in a record. The executor
-    // partitions complete records and joins before either buffer can expire.
+    // partitions complete records and joins before any buffer can expire.
     let task = unsafe { &*context.cast::<Decode<'_>>() };
     let stride = task.stream.stride;
     for i in range {
         let data = &task.stream.vertices[i * stride..(i + 1) * stride];
-        let Some((v, light)) = task
-            .layout
-            .unpack(data, task.stream.palette, &task.normal_palette)
+        let Some((v, light, blend)) =
+            task.layout
+                .unpack(data, task.stream.palette, &task.normal_palette)
         else {
             task.failed.store(true, Relaxed);
             return;
@@ -290,6 +328,9 @@ unsafe fn decode(context: *const c_void, range: Range<usize>) {
             task.output.add(i).write(v);
             if let Some(out) = task.lights {
                 out.add(i).write(light);
+            }
+            if let Some(out) = task.blends {
+                out.add(i).write(blend);
             }
         }
     }
@@ -306,14 +347,18 @@ impl Stream<'_> {
         pool: &Executor,
         channels: Option<Channels>,
     ) -> Result<(Mesh, Report)> {
-        let mut layout = Layout::parse(self)?;
+        let mut layout = Layout::parse(self, channels.is_some() && self.palette.is_empty())?;
+        let weighted = matches!(
+            layout.position,
+            Position::Skin { .. } | Position::Program { .. }
+        );
         if let Some(fields) = channels {
             let size = if matches!(layout.position, Position::Screen(_)) {
                 16
             } else {
                 12
             };
-            if (matches!(layout.position, Position::Skin { .. }) && fields.position != 0)
+            if (weighted && fields.position != 0)
                 || fields.position > self.stride - size
                 || fields.normal.is_some_and(|i| i > self.stride - 12)
                 || fields.diffuse.is_some_and(|i| i > self.stride - 4)
@@ -331,6 +376,8 @@ impl Stream<'_> {
         }
         let (indices, topology) = self.indices.expand(n, self.primitive)?;
         let mut vertices = vec![Vertex::default(); n];
+        let mut blends = matches!(layout.position, Position::Program { .. })
+            .then(|| vec![BlendVertex::default(); n]);
         let mut lights = layout
             .fields
             .normal
@@ -346,16 +393,13 @@ impl Stream<'_> {
             } else {
                 Vec::new()
             };
-        let cutoff = if matches!(layout.position, Position::Skin { .. }) {
-            2048
-        } else {
-            8192
-        };
+        let cutoff = if weighted { 2048 } else { 8192 };
         let task = Decode {
             layout,
             stream: self,
             output: vertices.as_mut_ptr(),
             lights: lights.as_mut().map(Vec::as_mut_ptr),
+            blends: blends.as_mut().map(Vec::as_mut_ptr),
             normal_palette,
             failed: AtomicBool::new(false),
         };
@@ -370,6 +414,7 @@ impl Stream<'_> {
                 &indices,
                 topology,
                 lights.as_deref(),
+                blends.as_deref(),
                 task.layout.fields.uv1.is_some(),
             )?,
             report,

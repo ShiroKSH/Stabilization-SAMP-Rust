@@ -17,6 +17,8 @@ struct Input {
     uint4 normalColor : NORMAL;
     float2 extraUV : TEXCOORD1;
     uint3 layer : MATERIAL1;
+    float4 weights : BLENDWEIGHT;
+    uint4 joints : BLENDINDICES;
 };
 
 struct Pixel {

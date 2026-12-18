@@ -2,6 +2,7 @@
 //! and numeric literals reach HLSL. Comment payloads never enter the source.
 mod flow;
 mod loops;
+mod palette;
 use std::fmt::Write;
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::Win32::Graphics::Direct3D9::{
@@ -16,21 +17,35 @@ const POSITION: usize = 0;
 const NORMAL: usize = 1;
 const COLOR: usize = 2;
 const UV: usize = 4;
+const WEIGHTS: usize = 6;
+const INDICES: usize = 7;
 const FIELDS: [&str; 6] = ["position", "normal", "c0", "c1", "uv0", "uv1"];
 
 #[derive(Default)]
 pub(super) struct Stage {
     pub body: String,
     pub constants: Vec<u32>,
+    pub relative: bool,
+    pub overrides: Vec<(usize, [f32; 4])>,
     pub booleans: Vec<u32>,
     pub integers: Vec<u32>,
     repeats: Vec<loops::Span>,
     instructions: usize,
-    pub inputs: [u8; 6],
+    pub inputs: [u8; 8],
     pub outputs: [u8; 6],
     pub samplers: u8,
     pub writes_depth: bool,
     pub version: u8,
+}
+
+impl Stage {
+    pub fn float_rows(&self) -> usize {
+        if self.relative {
+            256
+        } else {
+            self.constants.len()
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +93,8 @@ fn semantic(token: u32) -> Option<usize> {
         (D3DDECLUSAGE_NORMAL, 0) => Some(NORMAL),
         (D3DDECLUSAGE_COLOR, 0..=1) => Some(COLOR + index),
         (D3DDECLUSAGE_TEXCOORD, 0..=1) => Some(UV + index),
+        (D3DDECLUSAGE_BLENDWEIGHT, 0) => Some(WEIGHTS),
+        (D3DDECLUSAGE_BLENDINDICES, 0) => Some(INDICES),
         _ => None,
     }
 }
@@ -117,7 +134,10 @@ impl Writer {
         let sm2 = self.stage.version == 2;
         if self.kind == Kind::Vertex && kind == D3DSPR_OUTPUT && self.stage.version == 3 {
             let field = semantic(usage)?;
-            if field == NORMAL || self.targets.get_mut(n)?.replace(field).is_some() {
+            if field == NORMAL
+                || field >= FIELDS.len()
+                || self.targets.get_mut(n)?.replace(field).is_some()
+            {
                 return None;
             }
             return Some(());
@@ -133,7 +153,7 @@ impl Writer {
         } else {
             return None;
         };
-        if self.kind != Kind::Vertex && field < COLOR {
+        if self.kind != Kind::Vertex && !(COLOR..FIELDS.len()).contains(&field) {
             return None;
         }
         if self.kind == Kind::FixedPixel && field == COLOR + 1 {
@@ -173,6 +193,11 @@ impl Writer {
             return None;
         }
         self.defined[n] = true;
+        if self.kind == Kind::Vertex {
+            self.stage
+                .overrides
+                .push((n, [*a, *b, *c, *d].map(f32::from_bits)));
+        }
         writeln!(
             self.stage.body,
             "float4 k{n}=asfloat(uint4({a}u,{b}u,{c}u,{d}u));"
@@ -190,6 +215,8 @@ impl Writer {
                 3 => "unpackColor(v.normalColor.w)",
                 UV => "float4(v.uv,0,1)",
                 5 => "float4(v.extraUV,0,1)",
+                WEIGHTS => "v.weights",
+                INDICES => "float4(v.joints)",
                 _ => return None,
             },
             Kind::FixedPixel => match field {
@@ -204,6 +231,10 @@ impl Writer {
     }
 
     fn source(&mut self, word: u32) -> Option<String> {
+        self.source_at(word, None)
+    }
+
+    fn source_at(&mut self, word: u32, address: Option<u8>) -> Option<String> {
         let (kind, n) = register(word)?;
         let value = match kind {
             D3DSPR_INPUT if self.kind != Kind::Vertex && self.stage.version == 1 && n == 0 => {
@@ -227,7 +258,11 @@ impl Writer {
                 self.input(n + 2)?
             }
             D3DSPR_CONST if n < self.constant_limit() => {
-                if self.defined[n] {
+                if let Some(axis) = address {
+                    self.stage.relative = true;
+                    let channel = b"xyzw"[usize::from(axis)] as char;
+                    format!("read9(v.material.x,addr9.{channel}+{n})")
+                } else if self.defined[n] {
                     format!("k{n}")
                 } else {
                     let constants = &mut self.stage.constants;
@@ -239,7 +274,7 @@ impl Writer {
                             constants.len() - 1
                         });
                     if self.kind == Kind::Vertex {
-                        format!("parameters[v.material.x+{k}u]")
+                        format!("vc{n}")
                     } else {
                         format!("coefficients[p.stage.y+{k}u]")
                     }
@@ -328,8 +363,11 @@ impl Writer {
     }
 
     fn arithmetic(&mut self, op: D3DSHADER_INSTRUCTION_OPCODE_TYPE, src: &[u32]) -> Option<String> {
-        if let (M4X4 | M4X3 | M3X4 | M3X3 | M3X2, [vector, base]) = (op, src) {
-            let (D3DSPR_CONST, n) = register(*base)? else {
+        let operands = self.operands(src)?;
+        if let (M4X4 | M4X3 | M3X4 | M3X3 | M3X2, &[(vector, vaddr), (base, baddr)]) =
+            (op, operands.as_slice())
+        {
+            let (D3DSPR_CONST, n) = register(base)? else {
                 return None;
             };
             let width = if matches!(op, M4X4 | M4X3) {
@@ -343,21 +381,24 @@ impl Writer {
                 _ => 4,
             };
             if n + rows > self.constant_limit()
-                || swizzle(*base) != "xyzw"
+                || swizzle(base) != "xyzw"
                 || base & D3DSP_SRCMOD_MASK != 0
             {
                 return None;
             }
-            let input = self.source(*vector)?;
+            let input = self.source_at(vector, vaddr)?;
             let mut fields = Vec::with_capacity(4);
             for i in 0..rows {
-                let c = self.source(base + i as u32)?;
+                let c = self.source_at(base + i as u32, baddr)?;
                 fields.push(format!("dot({input}.{width},{c}.{width})"));
             }
             fields.resize(4, "0.0".into());
             return Some(format!("float4({})", fields.join(",")));
         }
-        let args: Vec<_> = src.iter().map(|&s| self.source(s)).collect::<Option<_>>()?;
+        let args: Vec<_> = operands
+            .into_iter()
+            .map(|(s, a)| self.source_at(s, a))
+            .collect::<Option<_>>()?;
         Some(match (op, args.as_slice()) {
             (D3DSIO_MOV, [a]) => a.clone(),
             (D3DSIO_ABS, [a]) => format!("abs({a})"),
@@ -507,6 +548,9 @@ impl Writer {
         }
         self.started = true;
         let (&dst, src) = params.split_first()?;
+        if self.kind == Kind::Vertex && register(dst)?.0 == D3DSPR_ADDR {
+            return self.address(op, dst, src);
+        }
         if let (D3DSPR_DEPTHOUT, index) = register(dst)? {
             if self.kind == Kind::Vertex
                 || self.stage.version < 2
@@ -531,7 +575,7 @@ impl Writer {
             self.stage.writes_depth = true;
             return writeln!(self.stage.body, "depth9=saturate({z});").ok();
         }
-        if mask(dst) == 0 || dst & 0x0fc0_0000 != 0 || src.len() > 3 {
+        if mask(dst) == 0 || dst & 0x0fc0_0000 != 0 {
             return None;
         }
         let value = match (op, src) {
@@ -590,13 +634,14 @@ fn parse(words: &[u32], kind: Kind) -> Option<Stage> {
             if version == 1 && kind != Kind::Vertex {
                 writer.stage.body.push_str("result=r0;\n");
             }
+            // Vertex stages use the high nibble for a0 initialization.
             let required = if writer.stage.writes_depth {
                 15 | DEPTH
             } else {
                 15
             };
             return (tail.is_empty()
-                && writer.written == required
+                && writer.written & required == required
                 && writer.branches.is_empty()
                 && writer.loops.is_empty()
                 && writer.stage.within_budget(&[0; 16]))

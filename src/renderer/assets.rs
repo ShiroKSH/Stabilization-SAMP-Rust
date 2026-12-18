@@ -13,6 +13,7 @@ pub struct Mesh(pub(super) Arc<Geometry>);
 pub(super) struct Geometry {
     pub vertices: ID3D11Buffer,
     pub light_vertices: Option<ID3D11Buffer>,
+    pub blend_vertices: Option<ID3D11Buffer>,
     pub has_uv1: bool,
     pub indices: ID3D11Buffer,
     pub count: u32,
@@ -153,6 +154,7 @@ impl Assets {
             indices,
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             None,
+            None,
             false,
         )
     }
@@ -162,6 +164,7 @@ impl Assets {
         indices: &[u32],
         topology: D3D_PRIMITIVE_TOPOLOGY,
         light_vertices: Option<&[LightVertex]>,
+        blend_vertices: Option<&[super::d3d9::BlendVertex]>,
         has_uv1: bool,
     ) -> Result<Mesh> {
         let valid = match topology {
@@ -176,6 +179,10 @@ impl Assets {
             || indices.len() > 16_777_216
             || indices.is_empty()
             || (has_uv1 && light_vertices.is_none())
+            || blend_vertices.is_some_and(|v| {
+                v.len() != vertices.len()
+                    || !v.iter().all(|x| x.weights.iter().all(|n| n.is_finite()))
+            })
             || light_vertices.is_some_and(|v| {
                 v.len() != vertices.len()
                     || !v
@@ -192,6 +199,9 @@ impl Assets {
             has_uv1,
             vertices: self.upload(vertices, D3D11_BIND_VERTEX_BUFFER)?,
             light_vertices: light_vertices
+                .map(|n| self.upload(n, D3D11_BIND_VERTEX_BUFFER))
+                .transpose()?,
+            blend_vertices: blend_vertices
                 .map(|n| self.upload(n, D3D11_BIND_VERTEX_BUFFER))
                 .transpose()?,
             indices: self.upload(indices, D3D11_BIND_INDEX_BUFFER)?,

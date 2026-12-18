@@ -119,13 +119,29 @@ struct Varying {
             let _ = writeln!(locals, "float4 r{n}=0;");
         }
         let vertex = if let Some(v) = &self.vertex {
-            source.push_str("Varying transform9(Input v) {\nVarying result=(Varying)0;\n");
+            if v.relative {
+                source.push_str(
+                    "
+float4 read9(uint base,int index) {
+    uint row=(uint)index;
+    return row<256u ? parameters[base+min(row,255u)] : 0.0;
+}
+",
+                );
+            }
+            source.push_str(
+                "Varying transform9(Input v) {\nVarying result=(Varying)0;\nint4 addr9=0;\n",
+            );
             source.push_str(&locals);
-            let _ = writeln!(source, "const uint boolOffset={}u;", v.constants.len());
+            for (slot, &n) in v.constants.iter().enumerate() {
+                let i = if v.relative { n as usize } else { slot };
+                let _ = writeln!(source, "float4 vc{n}=parameters[v.material.x+{i}u];");
+            }
+            let _ = writeln!(source, "const uint boolOffset={}u;", v.float_rows());
             let _ = writeln!(
                 source,
                 "const uint intOffset={}u;",
-                v.constants.len() + v.booleans.len()
+                v.float_rows() + v.booleans.len()
             );
             source.push_str(&v.body);
             source.push_str(
@@ -334,25 +350,31 @@ impl Cache {
         }
         if let Some(v) = &program.vertex {
             let coords = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+            let format = fvf & D3DFVF_POSITION_MASK;
+            let slots = super::d3d9::blend_slots(format)
+                .filter(|_| format != D3DFVF_XYZRHW)
+                .ok_or_else(|| invalid("unsupported shader position"))?;
+            let indexed = fvf & D3DFVF_LASTBETA_UBYTE4 != 0;
             let fields = [
-                fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZ,
+                true,
                 fvf & D3DFVF_NORMAL != 0,
                 fvf & D3DFVF_DIFFUSE != 0,
                 fvf & D3DFVF_SPECULAR != 0,
                 coords > 0,
                 coords > 1,
+                slots > u32::from(indexed),
+                indexed && slots > 0,
             ];
-            if !fields[0]
-                || v.inputs
-                    .iter()
-                    .zip(fields)
-                    .any(|(&used, have)| used != 0 && !have)
+            if v.inputs
+                .iter()
+                .zip(fields)
+                .any(|(&used, have)| used != 0 && !have)
             {
                 return Err(invalid("missing programmable vertex input"));
             }
         }
         let rows = |stage: &tokens::Stage| {
-            stage.constants.len() + stage.booleans.len() + stage.integers.len()
+            stage.float_rows() + stage.booleans.len() + stage.integers.len()
         };
         let split = program.vertex.as_ref().map_or(0, rows);
         let mut values = vec![[0f32; 4]; split + program.pixel.as_ref().map_or(0, rows)];
@@ -363,16 +385,30 @@ impl Cache {
         {
             let Some(stage) = stage else { continue };
             let mut start = offset;
-            for run in stage.constants.chunk_by(|a, b| *b == *a + 1) {
+            if stage.relative {
+                let count = stage.float_rows();
+                let rows = &mut values[start..start + count];
+                // SAFETY: this is one complete, per-draw VS constant table.
+                // A failed device read aborts capture before the frame is queued.
                 unsafe {
-                    let dst = values.as_mut_ptr().add(start).cast::<f32>();
-                    if is_vertex {
-                        device.GetVertexShaderConstantF(run[0], dst, run.len() as u32)?;
-                    } else {
-                        device.GetPixelShaderConstantF(run[0], dst, run.len() as u32)?;
-                    }
+                    device.GetVertexShaderConstantF(0, rows.as_mut_ptr().cast(), count as u32)?;
                 }
-                start += run.len();
+                for &(index, value) in &stage.overrides {
+                    rows[index] = value;
+                }
+                start += count;
+            } else {
+                for run in stage.constants.chunk_by(|a, b| *b == *a + 1) {
+                    unsafe {
+                        let dst = values.as_mut_ptr().add(start).cast::<f32>();
+                        if is_vertex {
+                            device.GetVertexShaderConstantF(run[0], dst, run.len() as u32)?;
+                        } else {
+                            device.GetPixelShaderConstantF(run[0], dst, run.len() as u32)?;
+                        }
+                    }
+                    start += run.len();
+                }
             }
             // Boolean constants are per draw, just like floating-point rows.
             // A shader-local DEFB is resolved by the decoder and has no slot.

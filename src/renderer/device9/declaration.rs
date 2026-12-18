@@ -76,7 +76,7 @@ fn parse(elements: &[D3DVERTEXELEMENT9]) -> Result<Input> {
             (
                 D3DDECLUSAGE_BLENDWEIGHT,
                 0,
-                D3DDECLTYPE_FLOAT1 | D3DDECLTYPE_FLOAT2 | D3DDECLTYPE_FLOAT3,
+                D3DDECLTYPE_FLOAT1 | D3DDECLTYPE_FLOAT2 | D3DDECLTYPE_FLOAT3 | D3DDECLTYPE_FLOAT4,
             ) if at == 12 && position == Some(0) && !indexed => {
                 weights = kind.0 as usize + 1;
                 weights * 4

@@ -489,3 +489,78 @@ fn hardware_ordinary_shader_loops_restore_previous_draws() {
     let actual = finish_offscreen(&api).pixels().unwrap();
     assert!(actual == expected);
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_shader_palette() {
+    for second in [false, true] {
+        let host = hidden_window();
+        let native = common::device9(host.0).unwrap();
+        common::palette::draw(&native, second, false);
+        let expected = read_back_buffer(&native).unwrap();
+        let start = 32 * 128 + usize::from(second) * 4;
+        assert_eq!(expected[start + 3], [255, 0, u8::from(second) * 255, 255]);
+        assert_eq!(expected[start + 11], [0, 0, 0, 255]);
+        assert_eq!(
+            expected[start + 19],
+            [255, 255, u8::from(second) * 255, 255]
+        );
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        for pose in [!second, second] {
+            common::palette::draw(api.device(), pose, false);
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap();
+            }
+        }
+        let t = api.totals();
+        println!("palette second={second} {t:?} {:?}", api.last_error());
+        assert_eq!(
+            (t.frames, t.accepted_draws, t.rejected_draws, t.uploads),
+            (2, 16, 0, 2)
+        );
+        let actual = finish_offscreen(&api).pixels().unwrap();
+        let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+        println!(
+            "palette second={second} pixels={} differences={diff}",
+            actual.len()
+        );
+        assert_eq!(actual.len(), 8192);
+        assert_eq!(diff, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_shader_palette_alternates_fixed_and_programmable_skin() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::palette::draw(&native, false, true);
+    let expected = read_back_buffer(&native).unwrap();
+    for tile in 0..8 {
+        let color = if tile % 2 == 1 {
+            [255; 4]
+        } else {
+            [255, 0, 0, 255]
+        };
+        assert_eq!(expected[32 * 128 + 16 * tile + 3], color);
+    }
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    common::palette::draw(api.device(), false, true);
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = api.totals();
+    println!("palette mixed {t:?} {:?}", api.last_error());
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.rejected_draws, t.uploads),
+        (1, 8, 0, 6)
+    );
+    let actual = finish_offscreen(&api).pixels().unwrap();
+    assert!(actual == expected);
+}

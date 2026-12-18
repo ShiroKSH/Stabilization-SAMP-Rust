@@ -313,8 +313,9 @@ impl Renderer {
                 size_of::<Vertex>() as u32,
                 size_of::<Instance>() as u32,
                 size_of::<lighting::LightVertex>() as u32,
+                size_of::<d3d9::BlendVertex>() as u32,
             ];
-            let offsets = [0u32; 3];
+            let offsets = [0u32; 4];
             let mut last = None;
             let mut last_raster = None;
             let mut last_clear = None;
@@ -373,13 +374,14 @@ impl Renderer {
                     Some(mesh.vertices.clone()),
                     Some(indirect.map_or(stream, |(visible, _, _)| visible).clone()),
                     mesh.light_vertices.clone(),
+                    mesh.blend_vertices.clone(),
                 ];
                 // SAFETY: instances needing a secondary stream were checked above. Batch ranges are
                 // contiguous slices of the mapped array, all indices validated on upload.
                 unsafe {
                     ctx.IASetVertexBuffers(
                         0,
-                        3,
+                        buffers.len() as u32,
                         Some(buffers.as_ptr()),
                         Some(strides.as_ptr()),
                         Some(offsets.as_ptr()),

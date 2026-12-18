@@ -283,6 +283,7 @@ impl RawDraw {
             if let Some(last) = prior
                 && last.stride == stride
                 && last.fvf == material.fvf
+                && last.source.joints.is_empty() != material.fixed_skin()
                 && last.channels == material.channels
                 && last.source.data == data.as_ref()
             {

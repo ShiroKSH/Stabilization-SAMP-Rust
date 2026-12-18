@@ -202,6 +202,7 @@ enum Scene {
     Perspective,
     Stencil,
     ShaderDepth,
+    Palette,
     Effect(u32),
 }
 fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
@@ -225,6 +226,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Palette => {
+            common::palette::draw(&native, true, false);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::ShaderDepth => {
             common::shader_depth::draw(
                 &native,
@@ -322,6 +327,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             Scene::Lights
                 | Scene::Stencil
                 | Scene::ShaderDepth
+                | Scene::Palette
                 | Scene::Effect(_)
                 | Scene::TextureStages
                 | Scene::Depth
@@ -346,6 +352,9 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                     103 => ("vertex2_generated_uv", 5, 9),
                     _ => ("pair3", 5, 9),
                 }
+            } else if matches!(scene, Scene::Palette) {
+                common::palette::draw(&d, true, false);
+                ("palette", 2, 8)
             } else if matches!(scene, Scene::ShaderDepth) {
                 common::shader_depth::draw(
                     &d,
@@ -540,6 +549,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Perspective,
                 Scene::Stencil,
                 Scene::ShaderDepth,
+                Scene::Palette,
                 Scene::Effect(0),
                 Scene::Effect(1),
                 Scene::Effect(14),

@@ -527,6 +527,10 @@ impl Material {
         ]
     }
 
+    pub(super) fn fixed_skin(&self) -> bool {
+        self.skin.is_some()
+    }
+
     pub fn joints(&self, data: &[u8]) -> Vec<u8> {
         match self.skin {
             Some(skin) => skin.indices(data, self.stride as usize),
@@ -546,14 +550,14 @@ impl Material {
         let fvf = input.fvf;
         let position = fvf & D3DFVF_POSITION_MASK;
         let screen = position == D3DFVF_XYZRHW;
-        let slots = match position {
-            D3DFVF_XYZ | D3DFVF_XYZRHW => 0,
-            D3DFVF_XYZB1 | D3DFVF_XYZB2 | D3DFVF_XYZB3 | D3DFVF_XYZB4 => {
-                (position - D3DFVF_XYZB1) / 2 + 1
-            }
-            _ => return Err(invalid("unsupported position layout")),
+        let slots = super::super::d3d9::blend_slots(position)
+            .ok_or_else(|| invalid("unsupported position layout"))?;
+        let custom_vertex = program.as_ref().is_some_and(|p| p.program.custom_vertex());
+        let skin = if custom_vertex {
+            None
+        } else {
+            Skin::read(d, slots, fvf & D3DFVF_LASTBETA_UBYTE4 != 0)?
         };
-        let skin = Skin::read(d, slots, fvf & D3DFVF_LASTBETA_UBYTE4 != 0)?;
         let coords = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
         if coords > 2
             || fvf
@@ -568,7 +572,6 @@ impl Material {
         {
             return Err(invalid("unsupported vertex declaration"));
         }
-        let custom_vertex = program.as_ref().is_some_and(|p| p.program.custom_vertex());
         let get = |p| -> Result<u32> {
             let mut value = 0;
             unsafe {

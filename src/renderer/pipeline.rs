@@ -45,7 +45,7 @@ pub(super) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3D
     }
     code.ok_or_else(|| invalid("shader compiler produced no code"))
 }
-fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 18] {
+fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 20] {
     let element = |semantic, index, format, slot, offset| D3D11_INPUT_ELEMENT_DESC {
         SemanticName: semantic,
         SemanticIndex: index,
@@ -78,6 +78,8 @@ fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 18] {
         element(s!("NORMAL"), 0, DXGI_FORMAT_R32G32B32A32_UINT, 2, 0),
         element(s!("TEXCOORD"), 1, DXGI_FORMAT_R32G32_FLOAT, 2, 16),
         element(s!("MATERIAL"), 1, DXGI_FORMAT_R32G32B32_UINT, 1, 116),
+        element(s!("BLENDWEIGHT"), 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 3, 0),
+        element(s!("BLENDINDICES"), 0, DXGI_FORMAT_R8G8B8A8_UINT, 3, 16),
     ]
 }
 
