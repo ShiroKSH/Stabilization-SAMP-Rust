@@ -1,0 +1,160 @@
+//! Load an x86 build and exercise the exported renderer without starting a game.
+use samp_stabilizer::renderer::{IDENTITY, bridge::*};
+use std::os::windows::ffi::OsStrExt;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct3D9::{
+    D3DFMT_A8R8G8B8, D3DFVF_DIFFUSE, D3DFVF_TEX1, D3DFVF_XYZ, D3DPT_TRIANGLEFAN,
+};
+use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::System::LibraryLoader::*;
+
+const EDGE: u32 = 128;
+fn ok(hr: i32) {
+    assert_eq!(hr, 0, "renderer HRESULT {hr:#010x}");
+}
+fn exercise(api: &Api, flags: u32) {
+    let config = Options {
+        size: [EDGE; 2],
+        flags,
+        ..Default::default()
+    };
+    let mut bytes = Vec::new();
+    for [x, y] in [[-1f32, -1f32], [1., -1.], [1., 1.], [-1., 1.]] {
+        bytes.extend(
+            [x.to_bits(), y.to_bits(), 0.5f32.to_bits(), u32::MAX, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
+    }
+    let indices = [0, 1, 2, 3];
+    let mut mesh = Model {
+        fvf: D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1,
+        stride: 24,
+        primitive: D3DPT_TRIANGLEFAN.0,
+        vertices: Array::from_slice(&bytes),
+        indices16: Array::from_slice(&indices),
+        indices32: Array::from_slice(&[]),
+        palette: Array::from_slice(&[]),
+    };
+    let bgra = [127, 255, 255, 255];
+    let texture = Raster {
+        size: [1, 1],
+        format: D3DFMT_A8R8G8B8.0,
+        pitch: 4,
+        bytes: Array::from_slice(&bgra),
+    };
+    let mut tiles = Vec::new();
+    let mut expected = Vec::new();
+    for y in 0..EDGE {
+        for x in 0..EDGE {
+            let mut world = IDENTITY;
+            world[0][0] = 1. / EDGE as f32;
+            world[1][1] = 1. / EDGE as f32;
+            world[3][0] = (x * 2 + 1) as f32 / EDGE as f32 - 1.;
+            world[3][1] = 1. - (y * 2 + 1) as f32 / EDGE as f32;
+            let tint = [(2 * x) as u8, (2 * y) as u8, 255, 255];
+            tiles.push(Object {
+                model: 17,
+                texture: 23,
+                world,
+                tint,
+                alpha_test: 0,
+                blend: 0,
+                reserved: [0; 2],
+            });
+            expected.push([tint[0], tint[1], 127, 255]);
+        }
+    }
+    let frame = Snapshot {
+        clear: [0.; 4],
+        view_projection: IDENTITY,
+        objects: Array::from_slice(&tiles),
+    };
+    let mut pixels = vec![[0u8; 4]; expected.len()];
+    let mut stats = Counters::default();
+    // SAFETY: this program keeps the DLL and all inputs alive until the call
+    // returns. No frame references a caller's arrays after submission.
+    unsafe {
+        assert!((api.open)(null()) < 0);
+        ok((api.open)(&config));
+        assert!((api.open)(&config) < 0);
+        assert!((api.submit)(&frame) < 0);
+        ok((api.model)(17, &mesh));
+        mesh.stride = 0;
+        assert!((api.model)(17, &mesh) < 0);
+        ok((api.texture)(23, &texture));
+        bytes.fill(0);
+        assert_eq!((api.finish)(null_mut(), 0), PENDING);
+        ok((api.submit)(&frame));
+        ok((api.release)(17, 23));
+        tiles.clear();
+        ok((api.stop)());
+        let start = Instant::now();
+        loop {
+            ok((api.poll)(&mut stats));
+            if stats.finished != 0 {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "timeout waiting for renderer"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!((api.finish)(pixels.as_mut_ptr(), 1) < 0);
+        ok((api.finish)(pixels.as_mut_ptr(), pixels.len() as u32));
+        assert!((api.poll)(&mut stats) < 0);
+    }
+    println!("{stats:?}");
+    assert_eq!(
+        (
+            stats.rendered,
+            stats.completed,
+            stats.instances,
+            stats.draw_calls
+        ),
+        (1, 1, EDGE * EDGE, 1)
+    );
+    let mismatches = pixels.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!("compared={} differences={mismatches}", pixels.len());
+    assert_eq!(mismatches, 0);
+}
+
+fn main() -> std::io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let path = std::fs::canonicalize(
+        args.next()
+            .ok_or_else(|| std::io::Error::other("pass an ASI file to load"))?,
+    )?;
+    let flags = if args.next().is_some_and(|s| s == "--hardware") {
+        0
+    } else {
+        SOFTWARE
+    };
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: use only a trusted build. The named export is resolved on this
+    // exact module. Stop all renderer threads before dropping the DLL reference.
+    unsafe {
+        let dll = LoadLibraryExW(
+            wide.as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        );
+        if dll.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let address = GetProcAddress(dll, c"SampRendererV1".as_ptr().cast())
+            .expect("missing renderer export");
+        let entry: Entry = std::mem::transmute(address);
+        let api = &*entry();
+        assert_eq!(api.bytes as usize, size_of::<Api>());
+        for _ in 0..2 {
+            exercise(api, flags);
+        }
+        if FreeLibrary(dll) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}

@@ -1,5 +1,6 @@
 //! Retained geometry, parallel visibility and an immediate Direct3D 11 context.
 mod assets;
+pub mod bridge;
 pub mod d3d9;
 mod display;
 mod pipeline;

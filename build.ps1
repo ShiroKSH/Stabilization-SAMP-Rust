@@ -28,6 +28,7 @@ try {
     Copy-Item -LiteralPath $notices -Destination $folder -Force
     if ($Check) {
         Invoke-ProjectCargo run --locked --example load '--' $plugin
+        Invoke-ProjectCargo run --locked --example render_asi '--' $plugin --warp
     }
     Get-FileHash -LiteralPath $plugin -Algorithm SHA256 | Format-List
 } finally {
