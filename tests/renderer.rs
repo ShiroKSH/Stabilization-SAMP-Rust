@@ -162,6 +162,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 mod common;
 #[path = "renderer/output.rs"]
 mod output_tests;
+#[path = "renderer/textures.rs"]
+mod texture_tests;
 use common::{
     SCREEN, begin_native, device9ex, hidden_window, read_back_buffer, reference_image,
     screen_vertices,
@@ -3756,11 +3758,15 @@ fn hardware_ordinary_large_texture_blocks() {
     let expected = read_back_buffer(&native).unwrap();
     assert_eq!(expected[20], [225, 27, 65, 255]);
     assert_eq!(expected[90], [10, 135, 35, 255]);
-    for helpers in [0, 7] {
+    for (helpers, external) in [(0, false), (7, false), (7, true)] {
         let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
         let a =
             device9::Adapter::new(&native, gpu, Executor::new(helpers).unwrap().into()).unwrap();
-        common::last_texel(a.device(), true);
+        common::last_texel_from(
+            a.device(),
+            if external { &native } else { a.device() },
+            true,
+        );
         unsafe {
             a.device()
                 .Present(null(), null(), HWND::default(), null())
@@ -3774,7 +3780,9 @@ fn hardware_ordinary_large_texture_blocks() {
             a.last_error()
         );
         let work = a.last_texture_work();
-        assert_eq!(work.items, 32 * 128);
+        // The application changes the last texel once during 32 draws.
+        // Only managed resources from this front end guarantee write tracking.
+        assert_eq!(work.items, if external { 32 * 128 } else { 2 * 128 });
         assert_eq!(work.scheduled, helpers > 0);
         assert!(work.offloaded <= work.items && work.peak <= helpers + 1);
         if helpers == 0 {
@@ -3783,7 +3791,7 @@ fn hardware_ordinary_large_texture_blocks() {
         let output = finish_offscreen(&a).pixels().unwrap();
         let errors = output.iter().zip(&expected).filter(|(p, q)| p != q).count();
         println!(
-            "D3D9 texture blocks helpers={helpers} work={work:?} pixels={} errors={errors}",
+            "D3D9 texture blocks helpers={helpers} external={external} work={work:?} pixels={} errors={errors}",
             output.len()
         );
         assert_eq!(output.len(), expected.len());

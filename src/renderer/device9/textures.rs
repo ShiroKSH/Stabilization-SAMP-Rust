@@ -7,6 +7,8 @@ use windows::Win32::Graphics::Direct3D9::*;
 use windows::core::{Interface, Result};
 
 mod rows;
+mod tracked;
+pub(super) use tracked::{Registry, create, native};
 
 #[derive(PartialEq, Eq)]
 struct Level {
@@ -135,6 +137,7 @@ pub(super) fn capture(
     source: &IDirect3DTexture9,
     mip: MipFilter,
     batch: &mut Batch,
+    registry: &Registry,
 ) -> Result<Arc<Surface>> {
     let mut desc = D3DSURFACE_DESC::default();
     // SAFETY: query the live 2D resource on its owner thread.
@@ -160,8 +163,12 @@ pub(super) fn capture(
     let key = source.as_raw().addr();
     let size = [desc.Width, desc.Height];
     let format = desc.Format.0;
-    // Addresses are hints, never identities. A native resource can be edited
-    // or replaced between any two draws. Validate its bytes under a fresh lock.
+    // Addresses are hints. Only our live owner can confirm that a particular
+    // level still matches the immutable bytes from an earlier lock.
+    let owner = registry.find(key);
+    let tracked = owner
+        .as_ref()
+        .and_then(|image| image.cast_object_ref::<tracked::Managed>().ok());
     let current = batch.textures.get(&key);
     let hint = if current.is_none() {
         batch
@@ -179,15 +186,25 @@ pub(super) fn capture(
     let mut levels = Vec::with_capacity(count as usize);
     for i in 0..count {
         let old = previous.and_then(|s| s.levels.get(i as usize));
-        let captured = snapshot(
-            source,
-            i,
-            dimensions(&desc, i)?,
-            old,
-            &mut remaining,
-            &batch.pool,
-            &mut batch.texture_work,
-        )?;
+        let captured = if let (Some(owner), Some(image)) = (tracked, old)
+            && owner.matches(i, image)
+        {
+            image.clone()
+        } else {
+            let image = snapshot(
+                source,
+                i,
+                dimensions(&desc, i)?,
+                old,
+                &mut remaining,
+                &batch.pool,
+                &mut batch.texture_work,
+            )?;
+            if let Some(owner) = tracked {
+                owner.remember(i, &image);
+            }
+            image
+        };
         // The frame budget counts each version once, even when it shares
         // immutable storage with a snapshot from the previous frame.
         if current.is_none() && old.is_some_and(|item| Arc::ptr_eq(item, &captured)) {

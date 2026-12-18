@@ -246,43 +246,7 @@ struct Indices {
 
 macro_rules! buffer {
     ($obj:ident,$impl:ident,$interface:ident,$methods:ident,$desc:ident,$create:ident,$unwrap:ident) => {
-        impl IDirect3DResource9_Impl for $impl {
-            fn GetDevice(&self) -> Result<IDirect3DDevice9> {
-                Ok(self.mapping.owner.clone())
-            }
-            fn SetPrivateData(
-                &self,
-                id: *const GUID,
-                data: *const c_void,
-                len: u32,
-                flags: u32,
-            ) -> Result<()> {
-                unsafe { self.native.SetPrivateData(id, data, len, flags) }
-            }
-            fn GetPrivateData(
-                &self,
-                id: *const GUID,
-                data: *mut c_void,
-                len: *mut u32,
-            ) -> Result<()> {
-                unsafe { self.native.GetPrivateData(id, data, len) }
-            }
-            fn FreePrivateData(&self, id: *const GUID) -> Result<()> {
-                unsafe { self.native.FreePrivateData(id) }
-            }
-            fn SetPriority(&self, p: u32) -> u32 {
-                unsafe { self.native.SetPriority(p) }
-            }
-            fn GetPriority(&self) -> u32 {
-                unsafe { self.native.GetPriority() }
-            }
-            fn PreLoad(&self) {
-                unsafe { self.native.PreLoad() }
-            }
-            fn GetType(&self) -> D3DRESOURCETYPE {
-                unsafe { self.native.GetType() }
-            }
-        }
+        super::resource_methods!($impl, mapping.owner);
         impl $methods for $impl {
             fn Lock(&self, start: u32, len: u32, out: *mut *mut c_void, flags: u32) -> Result<()> {
                 if out.is_null() {

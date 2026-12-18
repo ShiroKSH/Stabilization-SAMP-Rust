@@ -7,6 +7,49 @@ pub mod host;
 mod input;
 mod interface;
 mod lights;
+// Resource interfaces expose the owning front end and forward native metadata.
+macro_rules! resource_methods {
+    ($impl:ident, $($field:ident).+) => {
+        impl IDirect3DResource9_Impl for $impl {
+            fn GetDevice(&self) -> Result<IDirect3DDevice9> {
+                Ok(self.$($field).+.clone())
+            }
+            fn SetPrivateData(
+                &self,
+                id: *const GUID,
+                data: *const c_void,
+                len: u32,
+                flags: u32,
+            ) -> Result<()> {
+                unsafe { self.native.SetPrivateData(id, data, len, flags) }
+            }
+            fn GetPrivateData(
+                &self,
+                id: *const GUID,
+                data: *mut c_void,
+                len: *mut u32,
+            ) -> Result<()> {
+                unsafe { self.native.GetPrivateData(id, data, len) }
+            }
+            fn FreePrivateData(&self, id: *const GUID) -> Result<()> {
+                unsafe { self.native.FreePrivateData(id) }
+            }
+            fn SetPriority(&self, p: u32) -> u32 {
+                unsafe { self.native.SetPriority(p) }
+            }
+            fn GetPriority(&self) -> u32 {
+                unsafe { self.native.GetPriority() }
+            }
+            fn PreLoad(&self) {
+                unsafe { self.native.PreLoad() }
+            }
+            fn GetType(&self) -> D3DRESOURCETYPE {
+                unsafe { self.native.GetType() }
+            }
+        }
+    };
+}
+use resource_methods;
 mod resources;
 mod stage;
 mod state;
@@ -116,6 +159,7 @@ struct Device {
     state: RefCell<State>,
     native: IDirect3DDevice9,
     buffers: buffers::Registry,
+    textures: textures::Registry,
     replay_changed: AtomicBool,
 }
 
@@ -272,6 +316,7 @@ impl Adapter {
             state: RefCell::new(state),
             native: native.clone(),
             buffers: Default::default(),
+            textures: Default::default(),
             replay_changed: AtomicBool::new(true),
         });
         // SAFETY: Device begins with a static SDK-typed vtable. Its single initial
@@ -828,7 +873,7 @@ impl Device {
                 let program = state.programs.capture(&self.native, input.fvf)?;
                 stage = "material";
                 let mut material = Material::read(
-                    &self.native,
+                    self,
                     input,
                     state.size,
                     state.samples,

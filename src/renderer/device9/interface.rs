@@ -1,7 +1,7 @@
 //! An owned Direct3D 9 front end. All dispatch slots use the SDK types. The
 //! host chooses this interface explicitly. The original device is never edited.
 #![allow(non_snake_case)]
-use super::{Device, RawDraw, buffers};
+use super::{Device, RawDraw, buffers, textures};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -102,7 +102,6 @@ plain {
     SetDialogBoxMode(a: BOOL) -> HRESULT;
     SetGammaRamp(a: u32, b: u32, c: *const D3DGAMMARAMP) -> ();
     GetGammaRamp(a: u32, b: *mut D3DGAMMARAMP) -> ();
-    CreateTexture(a: u32, b: u32, c: u32, d: u32, e: D3DFORMAT, f: D3DPOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
     CreateVolumeTexture(a: u32, b: u32, c: u32, d: u32, e: u32, f: D3DFORMAT, g: D3DPOOL, h: *mut *mut c_void, i: *mut HANDLE) -> HRESULT;
     CreateCubeTexture(a: u32, b: u32, c: u32, d: D3DFORMAT, e: D3DPOOL, f: *mut *mut c_void, g: *mut HANDLE) -> HRESULT;
     CreateRenderTarget(a: u32, b: u32, c: D3DFORMAT, d: D3DMULTISAMPLE_TYPE, e: u32, f: BOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
@@ -125,8 +124,6 @@ plain {
     EndStateBlock(a: *mut *mut c_void) -> HRESULT;
     SetClipStatus(a: *const D3DCLIPSTATUS9) -> HRESULT;
     GetClipStatus(a: *mut D3DCLIPSTATUS9) -> HRESULT;
-    GetTexture(a: u32, b: *mut *mut c_void) -> HRESULT;
-    SetTexture(a: u32, b: *mut c_void) -> HRESULT;
     GetTextureStageState(a: u32, b: D3DTEXTURESTAGESTATETYPE, c: *mut u32) -> HRESULT;
     SetTextureStageState(a: u32, b: D3DTEXTURESTAGESTATETYPE, c: u32) -> HRESULT;
     GetSamplerState(a: u32, b: D3DSAMPLERSTATETYPE, c: *mut u32) -> HRESULT;
@@ -173,7 +170,6 @@ barrier {
     GetSwapChain(a: u32, b: *mut *mut c_void) -> HRESULT;
     GetBackBuffer(a: u32, b: u32, c: D3DBACKBUFFER_TYPE, d: *mut *mut c_void) -> HRESULT;
     UpdateSurface(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const POINT) -> HRESULT;
-    UpdateTexture(a: *mut c_void, b: *mut c_void) -> HRESULT;
     GetRenderTargetData(a: *mut c_void, b: *mut c_void) -> HRESULT;
     GetFrontBufferData(a: u32, b: *mut c_void) -> HRESULT;
     StretchRect(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const RECT, e: D3DTEXTUREFILTERTYPE) -> HRESULT;
@@ -189,6 +185,10 @@ barrier {
     CreateQuery(a: D3DQUERYTYPE, b: *mut *mut c_void) -> HRESULT;
 }
 special {
+    CreateTexture;
+    GetTexture;
+    SetTexture;
+    UpdateTexture;
     SetTransform;
     LightEnable;
     CreateVertexBuffer;
@@ -208,6 +208,86 @@ special {
     DrawIndexedPrimitive;
     Reset;
 }
+}
+
+unsafe extern "system" fn CreateTexture(
+    this: *mut c_void,
+    w: u32,
+    h: u32,
+    levels: u32,
+    usage: u32,
+    fmt: D3DFORMAT,
+    pool: D3DPOOL,
+    out: *mut *mut c_void,
+    shared: *mut HANDLE,
+) -> HRESULT {
+    // SAFETY: publish a front end only after successful native creation.
+    unsafe {
+        let device = &*this.cast::<Device>();
+        device.replay_changed.store(true, Relaxed);
+        let d = &device.native;
+        let hr =
+            (d.vtable().CreateTexture)(d.as_raw(), w, h, levels, usage, fmt, pool, out, shared);
+        if hr.is_ok()
+            && usage == 0
+            && pool == D3DPOOL_MANAGED
+            && shared.is_null()
+            && w <= 4096
+            && h <= 4096
+        {
+            textures::create(this, out);
+        }
+        hr
+    }
+}
+
+unsafe extern "system" fn GetTexture(
+    this: *mut c_void,
+    stage: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    unsafe {
+        let device = &*this.cast::<Device>();
+        device.replay_changed.store(true, Relaxed);
+        let d = &device.native;
+        let hr = (d.vtable().GetTexture)(d.as_raw(), stage, out);
+        if hr.is_ok() {
+            device.textures.wrap_result(out);
+        }
+        hr
+    }
+}
+
+unsafe extern "system" fn SetTexture(
+    this: *mut c_void,
+    stage: u32,
+    texture: *mut c_void,
+) -> HRESULT {
+    unsafe {
+        let device = &*this.cast::<Device>();
+        device.replay_changed.store(true, Relaxed);
+        let d = &device.native;
+        (d.vtable().SetTexture)(d.as_raw(), stage, textures::native(texture, false))
+    }
+}
+
+unsafe extern "system" fn UpdateTexture(
+    this: *mut c_void,
+    source: *mut c_void,
+    dest: *mut c_void,
+) -> HRESULT {
+    unsafe {
+        let device = &*this.cast::<Device>();
+        if let Err(e) = device.fallback("UpdateTexture") {
+            return e.code();
+        }
+        let d = &device.native;
+        (d.vtable().UpdateTexture)(
+            d.as_raw(),
+            textures::native(source, false),
+            textures::native(dest, true),
+        )
+    }
 }
 
 unsafe extern "system" fn SetTransform(

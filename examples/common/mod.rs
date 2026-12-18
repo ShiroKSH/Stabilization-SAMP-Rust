@@ -818,6 +818,10 @@ pub fn instanced_scene(d: &IDirect3DDevice9, instances: u32) {
 }
 
 pub fn last_texel(d: &IDirect3DDevice9, measure: bool) {
+    last_texel_from(d, d, measure);
+}
+
+pub fn last_texel_from(d: &IDirect3DDevice9, factory: &IDirect3DDevice9, measure: bool) {
     use std::ptr::{null, null_mut};
     use std::time::Instant;
     use windows::Win32::Foundation::RECT;
@@ -838,17 +842,18 @@ pub fn last_texel(d: &IDirect3DDevice9, measure: bool) {
     // last texel is changed, between draws with no outstanding pixel lock.
     unsafe {
         let mut slot = None;
-        d.CreateTexture(
-            1024,
-            1024,
-            1,
-            0,
-            D3DFMT_A8R8G8B8,
-            D3DPOOL_MANAGED,
-            &mut slot,
-            null_mut(),
-        )
-        .unwrap();
+        factory
+            .CreateTexture(
+                1024,
+                1024,
+                1,
+                0,
+                D3DFMT_A8R8G8B8,
+                D3DPOOL_MANAGED,
+                &mut slot,
+                null_mut(),
+            )
+            .unwrap();
         let image = slot.unwrap();
         let paint = |init: bool, value: u32| {
             let mut map = D3DLOCKED_RECT::default();

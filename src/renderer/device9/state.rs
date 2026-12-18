@@ -259,13 +259,14 @@ fn texture_transform(
 }
 
 fn stage_texture(
-    d: &IDirect3DDevice9,
+    device: &super::Device,
     batch: &mut Batch,
     coords: u32,
     world: bool,
     index: u32,
     program: Option<&super::super::shaders::Program>,
 ) -> Result<Option<Layer>> {
+    let d = &device.native;
     let stage = |p| -> Result<u32> {
         let mut v = 0;
         unsafe {
@@ -389,7 +390,12 @@ fn stage_texture(
         sampling.anisotropy = batch.filtering;
     }
     Ok(Some(Layer {
-        image: Some(capture(&base.cast()?, sampling.mip, batch)?),
+        image: Some(capture(
+            &base.cast()?,
+            sampling.mip,
+            batch,
+            &device.textures,
+        )?),
         sampling,
         stage: operations,
         uv1: uv == 1,
@@ -559,7 +565,7 @@ impl Material {
     }
 
     pub fn read(
-        d: &IDirect3DDevice9,
+        device: &super::Device,
         input: super::declaration::Input,
         extent: [u32; 2],
         count: u32,
@@ -567,6 +573,7 @@ impl Material {
         lights: &super::lights::Slots,
         program: Option<super::super::shaders::Binding>,
     ) -> Result<Self> {
+        let d = &device.native;
         let fvf = input.fvf;
         let position = fvf & D3DFVF_POSITION_MASK;
         let screen = position == D3DFVF_XYZRHW;
@@ -742,8 +749,11 @@ impl Material {
             return Err(invalid("depth offset requires fixed 24-bit depth"));
         }
         let code = program.as_ref().map(|p| p.program.as_ref());
-        let (base, detail) = match stage_texture(d, batch, coords, !screen, 0, code)? {
-            Some(layer) => (layer, stage_texture(d, batch, coords, !screen, 1, code)?),
+        let (base, detail) = match stage_texture(device, batch, coords, !screen, 0, code)? {
+            Some(layer) => (
+                layer,
+                stage_texture(device, batch, coords, !screen, 1, code)?,
+            ),
             None => (Layer::default(), None),
         };
         let sampling = base.sampling;
