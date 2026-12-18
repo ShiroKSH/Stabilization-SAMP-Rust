@@ -7,6 +7,7 @@ pub struct Settings {
     pub threads: u32,
     pub expand: bool,
     pub batch: usize,
+    pub burst_batch: usize,
     pub log_seconds: u32,
     pub windowed_d3d9: bool,
 }
@@ -18,6 +19,7 @@ impl Default for Settings {
             threads: 0,
             expand: true,
             batch: 65536,
+            burst_batch: 16384,
             log_seconds: 5,
             windowed_d3d9: false,
         }
@@ -63,6 +65,9 @@ impl Settings {
                 "threads" if n <= 32 => result.threads = n,
                 "expandsinglecpu" if n <= 1 => result.expand = n == 1,
                 "minbatch" if (512..=4194304).contains(&n) => result.batch = n as usize,
+                "burstbatch" if n == 0 || (16384..=4194304).contains(&n) => {
+                    result.burst_batch = n as usize
+                }
                 "logseconds" if n <= 600 => result.log_seconds = n,
                 "windowedd3d9" if n <= 1 => result.windowed_d3d9 = n == 1,
                 _ => return Err(invalid()),
@@ -83,6 +88,18 @@ fn factory_settings_and_bounds() {
             .unwrap();
     assert!(!v.enabled && !v.expand && v.threads == 4);
     assert!(!v.windowed_d3d9);
+    assert_eq!(
+        Settings::parse("[Runtime]\nBurstBatch=0")
+            .unwrap()
+            .burst_batch,
+        0
+    );
+    assert_eq!(
+        Settings::parse("[Runtime]\nBurstBatch=32768")
+            .unwrap()
+            .burst_batch,
+        32768
+    );
     assert!(
         Settings::parse("[Runtime]\nWindowedD3D9=1")
             .unwrap()
@@ -92,6 +109,8 @@ fn factory_settings_and_bounds() {
         "WindowedD3D9=2",
         "Enabled=-1",
         "MinBatch=0",
+        "BurstBatch=16383",
+        "BurstBatch=4194305",
         "Threads=400",
         "LogSeconds=700",
         "Threads=2=3",

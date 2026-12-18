@@ -2,10 +2,92 @@
 use crate::executor::{Executor, Report};
 use std::ffi::c_void;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod packed;
 
 pub type Triple = [f32; 3];
+
+/// One tracker per producer. An isolated transform should never have to
+/// wake the whole pool just because it happened to follow a busy frame.
+#[derive(Default, Clone, Copy)]
+pub struct Series {
+    end: Option<Instant>,
+    consecutive: u8,
+    elements: usize,
+    recent_long_run: bool,
+}
+
+impl Series {
+    pub const fn new() -> Self {
+        Self {
+            end: None,
+            consecutive: 0,
+            elements: 0,
+            recent_long_run: false,
+        }
+    }
+    fn advance(&mut self, now: Instant, count: usize) -> bool {
+        const LONG_RUN: usize = 524288;
+        if let Some(end) = self.end {
+            let gap = now.saturating_duration_since(end);
+            if gap > Duration::from_micros(2) {
+                self.recent_long_run =
+                    gap <= Duration::from_millis(100) && self.elements >= LONG_RUN;
+                self.consecutive = 0;
+                self.elements = 0;
+            }
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.elements = self.elements.saturating_add(count);
+        self.consecutive > 8 && (self.recent_long_run || self.elements > LONG_RUN)
+    }
+
+    /// Apply the lower threshold only to sustained runs of eligible arrays.
+    /// The caller still owns both arrays through the whole synchronous call.
+    pub fn run<T>(
+        &mut self,
+        n: usize,
+        normal: usize,
+        burst: usize,
+        run: impl FnOnce(usize) -> T,
+    ) -> T {
+        if burst == 0 || n < burst || n >= normal {
+            return run(normal);
+        }
+        let threshold = if self.advance(Instant::now(), n) {
+            burst
+        } else {
+            normal
+        };
+        let output = run(threshold);
+        self.end = Some(Instant::now());
+        output
+    }
+}
+
+#[test]
+fn series_waits_for_repeated_work_and_expires() {
+    let mut series = Series::new();
+    let mut now = Instant::now();
+    for (length, first_parallel) in [(16, 33), (40, 33), (16, 9), (16, 33), (32, 33)] {
+        for i in 1..=length {
+            assert_eq!(series.advance(now, 16384), i >= first_parallel);
+            now += Duration::from_micros(10);
+            series.end = Some(now);
+            now += Duration::from_micros(1);
+        }
+        now += Duration::from_millis(4);
+    }
+    now += Duration::from_secs(1);
+    for _ in 0..16 {
+        assert!(!series.advance(now, 16384));
+        series.end = Some(now);
+    }
+    assert_eq!(series.run(32768, 65536, 0, |t| t), 65536);
+    assert_eq!(series.run(8192, 65536, 16384, |t| t), 65536);
+    assert_eq!(series.run(65536, 65536, 16384, |t| t), 65536);
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Kind {

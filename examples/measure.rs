@@ -1,7 +1,7 @@
 use samp_stabilizer::counters::ProcessMeter;
 use samp_stabilizer::{
     executor::{Executor, Report},
-    geometry::{Axes, Kind},
+    geometry::{Axes, Kind, Series},
     hardware::Layout,
 };
 use std::hint::black_box;
@@ -66,6 +66,61 @@ fn spaced(pool: &Executor, m: &Axes) {
     }
 }
 
+fn bursts(pool: &Executor, m: &Axes) {
+    println!(
+        "points calls serial_us adaptive_us p95_serial p95_adaptive parallel_calls helpers% cpus"
+    );
+    for n in [16384, 32768] {
+        let input: Vec<_> = (0..n).map(|i| [i as f32, -(i as f32), 0.5]).collect();
+        let mut a = vec![[0.; 3]; n];
+        let mut b = a.clone();
+        let mut series = Series::new();
+        for count in [1, 4, 8, 12, 16, 32, 64] {
+            let mut pairs = [[0u64; 2]; 40];
+            let mut offloaded = 0;
+            let mut mask = 0;
+            let mut jobs = 0;
+            for (i, pair) in pairs.iter_mut().enumerate() {
+                for pass in 0..2 {
+                    let kind = (pass + i) % 2;
+                    let out = if kind == 0 { &mut a } else { &mut b };
+                    std::thread::sleep(Duration::from_millis(4));
+                    let start = Instant::now();
+                    for _ in 0..count {
+                        let r =
+                            series.run(n, 65536, if kind == 0 { 0 } else { 16384 }, |threshold| {
+                                pool.transform(black_box(m), Kind::Position, &input, out, threshold)
+                            });
+                        if r.scheduled {
+                            assert_eq!(kind, 1);
+                            assert!(count > 8);
+                            offloaded += r.offloaded;
+                            mask |= r.cpu_mask;
+                            jobs += 1;
+                        }
+                    }
+                    pair[kind] = start.elapsed().as_nanos() as u64;
+                }
+                assert_eq!(a, b);
+            }
+            let mut us = [pairs.map(|p| p[0]), pairs.map(|p| p[1])];
+            for t in &mut us {
+                t.sort_unstable();
+            }
+            let median = |t: [u64; 40]| (t[19] + t[20]) as f64 / 2000.;
+            println!(
+                "{n} {count:3} {:9.2} {:11.2} {:10.2} {:12.2} {jobs:10} {:6.2} {:3}",
+                median(us[0]),
+                median(us[1]),
+                us[0][37] as f64 / 1000.,
+                us[1][37] as f64 / 1000.,
+                100. * offloaded as f64 / (40 * n * count) as f64,
+                mask.count_ones()
+            );
+        }
+    }
+}
+
 fn main() {
     let system = Layout::discover(false, 0).unwrap();
     let pool = Executor::new(system.helpers()).unwrap();
@@ -83,6 +138,9 @@ fn main() {
     ]);
     if std::env::args().nth(1).as_deref() == Some("--spaced") {
         return spaced(&pool, &m);
+    }
+    if std::env::args().nth(1).as_deref() == Some("--bursts") {
+        return bursts(&pool, &m);
     }
     println!("  points   serial_us    pool_us    ratio    CPUs    peak    helpers%  mean_cores");
     for n in [

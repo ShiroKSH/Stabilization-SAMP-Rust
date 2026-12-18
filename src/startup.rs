@@ -155,9 +155,18 @@ fn connect(settings: Settings, log: &Path) -> bool {
     };
     // SAFETY: both entries matched the stock RenderWare callbacks in this edition.
     let fallback = DEFAULTS.map(|p| unsafe { std::mem::transmute::<usize, Native>(p) });
+    let burst = if pool.lanes() > 1
+        && settings.burst_batch < settings.batch
+        && is_x86_feature_detected!("avx2")
+    {
+        settings.burst_batch
+    } else {
+        0
+    };
     let stage = Engine {
         pool: pool.into(),
         cutoff: settings.batch,
+        burst,
         fallback,
         stats: Default::default(),
     };
@@ -176,7 +185,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
     write_line(
         log,
         format_args!(
-            "status=active physical={} threads={} initial_affinity={before:08X} affinity={:08X} min_batch={}",
+            "status=active physical={} threads={} initial_affinity={before:08X} affinity={:08X} min_batch={} burst_batch={burst}",
             topology.physical(),
             topology.helpers() + 1,
             topology.mask,
