@@ -116,7 +116,16 @@ fn write_line(log: &Path, message: std::fmt::Arguments<'_>) {
 fn intervals(mode: Result<&Engine, &'static str>) -> impl FnMut() -> String {
     let mut clock = crate::counters::ProcessMeter::start();
     let mut threads = crate::counters::threads::Meter::start();
-    let mut details = mode.map(|r| (r, r.pool.worker_ids(), r.pool.activity()));
+    let mut details = mode.map(|r| {
+        let coverage = r.pool.telemetry();
+        (
+            r,
+            coverage,
+            r.pool.worker_ids(),
+            r.pool.activity(),
+            Instant::now(),
+        )
+    });
     move || {
         let distribution = threads.read();
         let cores = clock
@@ -125,15 +134,21 @@ fn intervals(mode: Result<&Engine, &'static str>) -> impl FnMut() -> String {
         let affinity = hardware::masks()
             .map_or_else(|_| "unavailable".into(), |(mask, _)| format!("{mask:08X}"));
         match &mut details {
-            Ok((runtime, worker_ids, activity)) => {
+            Ok((runtime, coverage, worker_ids, activity, last)) => {
                 let (s, callers) = runtime.stats.sample_by_caller();
+                let jobs = coverage.sample();
                 let next = runtime.pool.activity();
+                let now = Instant::now();
                 let lanes = crate::counters::WorkerDelta::new(activity, &next);
+                let helper_cores = lanes
+                    .occupancy(now.duration_since(*last))
+                    .map_or_else(|| "na".into(), |n| format!("{n:.3}"));
+                *last = now;
                 let attribution = distribution.attribution(&callers, worker_ids);
                 let render = crate::renderer::bridge::session_status();
                 let device = crate::game_device::status();
                 let row = format!(
-                    "{s} process_cores={cores} {distribution} {attribution} {lanes} {render} {device} affinity={affinity}"
+                    "{s} process_cores={cores} helper_cores={helper_cores} {jobs} {distribution} {attribution} {lanes} {render} {device} affinity={affinity}"
                 );
                 *activity = next;
                 row
@@ -322,6 +337,8 @@ fn process_only_samples_never_report_work_by_absent_helpers() {
         assert!(line.ends_with(&format!(" affinity={before:08X}")));
         for field in [
             "observed_cpus=",
+            "widest_job_cores=",
+            "helper_cores=",
             "helper_elements=",
             "peak_tasks=",
             "worker_ms=",
@@ -357,6 +374,10 @@ fn active_samples_keep_separate_process_and_helper_counters() {
     assert!(first.starts_with("points=1 directions=0 max_batch=3 local_elements=3"));
     for field in [
         "process_cores=",
+        "helper_cores=",
+        "pool_jobs=0 ",
+        "widest_job_cores=",
+        "all_core_jobs=",
         "top3_ms=",
         "worker_ms=",
         "renderer=",
@@ -365,5 +386,20 @@ fn active_samples_keep_separate_process_and_helper_counters() {
     ] {
         assert!(first.contains(field), "{first}");
     }
-    assert!(read().starts_with("points=0 directions=0 max_batch=0 local_elements=0"));
+    let input = vec![[1., 2., 3.]; 65536];
+    let mut output = vec![[0.; 3]; input.len()];
+    let axes = crate::geometry::Axes::new([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]]);
+    let report = engine.pool.transform(
+        &axes,
+        crate::geometry::Kind::Position,
+        &input,
+        &mut output,
+        65536,
+    );
+    assert!(report.scheduled);
+    assert_eq!(input, output);
+    let row = read();
+    assert!(row.starts_with("points=0 directions=0 max_batch=0 local_elements=0"));
+    assert!(row.contains(" pool_jobs=1 "), "{row}");
+    assert!(read().contains(" pool_jobs=0 "));
 }

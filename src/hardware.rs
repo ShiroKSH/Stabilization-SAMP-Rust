@@ -52,30 +52,34 @@ impl Layout {
                 allowed = masks()?.0;
             }
         }
-        let mut bytes = 0;
-        // SAFETY: first request only asks for the required buffer size.
-        unsafe {
-            GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes);
-        }
-        let record = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
-        let mut masks = Vec::new();
-        if (record..=1024 * 1024).contains(&(bytes as usize)) {
-            let mut rows = vec![
-                SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default();
-                (bytes as usize).div_ceil(record)
-            ];
-            // SAFETY: rows holds at least the requested number of writable bytes.
-            if unsafe { GetLogicalProcessorInformation(rows.as_mut_ptr(), &mut bytes) } != 0 {
-                masks.extend(
-                    rows.iter()
-                        .take(bytes as usize / record)
-                        .filter(|r| r.Relationship == RelationProcessorCore)
-                        .map(|r| r.ProcessorMask),
-                );
-            }
-        }
-        Ok(Self::new(allowed, &masks, limit))
+        Ok(Self::new(allowed, &partitions(), limit))
     }
+}
+
+pub(crate) fn partitions() -> Vec<usize> {
+    let mut bytes = 0;
+    // SAFETY: first request only asks for the required buffer size.
+    unsafe {
+        GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes);
+    }
+    let record = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    let mut masks = Vec::new();
+    if (record..=1024 * 1024).contains(&(bytes as usize)) {
+        let mut rows = vec![
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default();
+            (bytes as usize).div_ceil(record)
+        ];
+        // SAFETY: rows holds at least the requested number of writable bytes.
+        if unsafe { GetLogicalProcessorInformation(rows.as_mut_ptr(), &mut bytes) } != 0 {
+            masks.extend(
+                rows.iter()
+                    .take(bytes as usize / record)
+                    .filter(|r| r.Relationship == RelationProcessorCore)
+                    .map(|r| r.ProcessorMask),
+            );
+        }
+    }
+    masks
 }
 pub fn masks() -> io::Result<(usize, usize)> {
     let (mut active, mut system) = (0, 0);

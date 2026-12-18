@@ -274,6 +274,7 @@ fn transforms_and_sampling_cost() {
     use std::time::{Duration, Instant};
     let pool = Executor::new(7).unwrap();
     let workers = pool.worker_ids();
+    let coverage = pool.telemetry();
     let counters = super::Counters::default();
     let matrix = Axes::new([
         [0.5, 0.1, 0.6],
@@ -288,6 +289,8 @@ fn transforms_and_sampling_cost() {
     };
     for cutoff in [usize::MAX, 65536] {
         let warm = run(&mut output, cutoff);
+        coverage.sample();
+        let previous = pool.activity();
         let mut threads = Meter::start();
         let mut clock = super::ProcessMeter::start();
         let start = Instant::now();
@@ -300,7 +303,17 @@ fn transforms_and_sampling_cost() {
             batches += 1;
         }
         let cores = clock.read().unwrap();
+        let next = pool.activity();
+        let helper_cores = super::WorkerDelta::new(&previous, &next)
+            .occupancy(start.elapsed())
+            .unwrap();
+        let jobs = coverage.sample();
         let (counts, callers) = counters.sample_by_caller();
+        assert_eq!(jobs.jobs, u64::from(counts.parallel));
+        if cutoff == usize::MAX {
+            assert_eq!(jobs.widest, 0);
+            assert_eq!(counts.helpers, 0);
+        }
         let stats = threads.read();
         assert!(stats.active != 0 && stats.total > 0);
         assert!(
@@ -310,7 +323,7 @@ fn transforms_and_sampling_cost() {
                 .all(|(p, q)| matrix.map(*p, Kind::Position) == *q)
         );
         println!(
-            "transforms scheduled={} batches={batches} mask={mask:08X} cores={cores:.2} {stats} helper_elements={} {}",
+            "transforms scheduled={} batches={batches} mask={mask:08X} cores={cores:.2} helper_cores={helper_cores:.3} {jobs} {stats} helper_elements={} {}",
             warm.scheduled,
             counts.helpers,
             stats.attribution(&callers, &workers)

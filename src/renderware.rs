@@ -335,6 +335,7 @@ mod tests {
         ];
         let start = std::sync::Barrier::new(3);
         let sizes = [65_537, 131_075, 262_151];
+        let coverage = engine.pool.telemetry();
         let calls = 128u32;
         std::thread::scope(|scope| {
             for (id, size) in sizes.into_iter().enumerate() {
@@ -369,7 +370,11 @@ mod tests {
         let stats = engine.stats.sample();
         let activity = engine.pool.activity();
         let busy = activity.iter().filter(|w| w.items > 0).count();
-        println!("three RenderWare sources busy_helpers={busy} {stats}");
+        let jobs = coverage.sample();
+        println!("three RenderWare sources busy_helpers={busy} {stats} {jobs}");
+        assert_eq!(jobs.jobs, u64::from(stats.parallel));
+        assert!(jobs.widest <= 8 && jobs.widest <= jobs.target);
+        assert_eq!(coverage.sample().jobs, 0);
         assert_eq!(
             (stats.points, stats.directions, stats.native),
             (calls * 2, calls, 0)

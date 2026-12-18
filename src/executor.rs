@@ -80,7 +80,9 @@ impl Batch {
             }
         }
         self.running.fetch_sub(1, Relaxed);
-        self.processors.fetch_or(first | here(), Relaxed);
+        // One observation per participant with work. A thread migrating
+        // during a batch must not count twice toward that batch's width.
+        self.processors.fetch_or(first, Relaxed);
         if remote {
             self.helpers.fetch_add(rows, Relaxed);
         }
@@ -214,6 +216,8 @@ impl Team {
 pub struct Executor {
     team: Arc<Team>,
     threads: Vec<JoinHandle<()>>,
+    #[cfg(any(test, target_arch = "x86"))]
+    telemetry: std::sync::OnceLock<crate::counters::cores::Coverage>,
 }
 impl Executor {
     pub fn new(helpers: u32) -> io::Result<Self> {
@@ -227,6 +231,8 @@ impl Executor {
         let mut pool = Self {
             team,
             threads: Vec::with_capacity(helpers),
+            #[cfg(any(test, target_arch = "x86"))]
+            telemetry: Default::default(),
         };
         for lane in 0..helpers {
             let worker = Arc::clone(&pool.team);
@@ -240,6 +246,12 @@ impl Executor {
     }
     pub fn lanes(&self) -> usize {
         1 + self.threads.len()
+    }
+
+    #[cfg(any(test, target_arch = "x86"))]
+    pub(crate) fn telemetry(&self) -> &crate::counters::cores::Coverage {
+        self.telemetry
+            .get_or_init(crate::counters::cores::Coverage::discover)
     }
 
     #[cfg(any(test, target_arch = "x86"))]
@@ -329,10 +341,15 @@ impl Executor {
         IN_BATCH.set(false);
         self.team.reclaim(slot, requested);
         self.team.entries[slot].store(ptr::null_mut(), Release);
+        let cpu_mask = batch.processors.load(Acquire);
+        #[cfg(any(test, target_arch = "x86"))]
+        if let Some(coverage) = self.telemetry.get() {
+            coverage.record(cpu_mask);
+        }
         Report {
             items: n,
             offloaded: batch.helpers.load(Acquire),
-            cpu_mask: batch.processors.load(Acquire),
+            cpu_mask,
             peak: batch.peak.load(Acquire),
             scheduled: true,
         }

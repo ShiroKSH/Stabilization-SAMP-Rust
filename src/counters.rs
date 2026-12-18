@@ -1,6 +1,8 @@
 use crate::executor::Report;
 mod callers;
 #[cfg(any(test, target_arch = "x86"))]
+pub(crate) mod cores;
+#[cfg(any(test, target_arch = "x86"))]
 pub(crate) mod threads;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -307,6 +309,20 @@ impl<'a> WorkerDelta<'a> {
     pub fn new(prev: &'a [WorkerActivity], next: &'a [WorkerActivity]) -> Self {
         Self { prev, next }
     }
+    /// CPU seconds spent by helpers per wall second of the same interval.
+    pub fn occupancy(&self, elapsed: std::time::Duration) -> Option<f64> {
+        if self.prev.len() != self.next.len() || elapsed.is_zero() {
+            return None;
+        }
+        let ticks = self
+            .prev
+            .iter()
+            .zip(self.next)
+            .try_fold(0u64, |sum, (a, b)| {
+                sum.checked_add(b.cpu_ticks?.checked_sub(a.cpu_ticks?)?)
+            })?;
+        Some(ticks as f64 * 1e-7 / elapsed.as_secs_f64())
+    }
 }
 impl std::fmt::Display for WorkerDelta<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -341,6 +357,17 @@ fn distinguishes_work_done_from_coarse_cpu_samples() {
     let stat = |items, cpu_ticks| WorkerActivity { items, cpu_ticks };
     let previous = [stat(1, Some(3)), stat(9, None), stat(4, Some(10000))];
     let next = [stat(1, Some(3)), stat(20, Some(3)), stat(5, Some(166250))];
+    let second = std::time::Duration::from_secs(1);
+    assert_eq!(WorkerDelta::new(&previous, &next).occupancy(second), None);
+    let a = [stat(1, Some(5)), stat(0, Some(20))];
+    let b = [stat(6, Some(10_000_005)), stat(1, Some(5_000_020))];
+    assert_eq!(WorkerDelta::new(&a, &b).occupancy(second), Some(1.5));
+    assert_eq!(WorkerDelta::new(&b, &a).occupancy(second), None);
+    assert_eq!(WorkerDelta::new(&a, &b[..1]).occupancy(second), None);
+    assert_eq!(
+        WorkerDelta::new(&a, &b).occupancy(std::time::Duration::ZERO),
+        None
+    );
     assert_eq!(
         WorkerDelta::new(&previous, &next).to_string(),
         "busy_helpers=2 worker_items=0,11,1 worker_ms=0.000,na,15.625"
