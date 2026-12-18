@@ -121,24 +121,49 @@ struct Buffer {
     transform: Axes,
     kind: Kind,
 }
+#[inline]
 unsafe fn tile(ptr: *const c_void, range: Range<usize>) {
     // SAFETY: the submitter provides disjoint or exactly coincident buffers.
     // Read each triple before overwriting it. No slice covers a neighboring tile.
     unsafe {
         let job = &*ptr.cast::<Buffer>();
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let start = if range.len() >= 32 && is_x86_feature_detected!("avx2") {
+        let start = if range.len() >= 24 && is_x86_feature_detected!("avx2") {
             packed::eight(job, range.clone())
         } else {
             range.start
         };
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         let start = range.start;
+        #[cfg(target_feature = "sse2")]
+        if start != range.end {
+            packed::rows(job, start..range.end);
+        }
+        #[cfg(not(target_feature = "sse2"))]
         for i in start..range.end {
             let v = job.input.add(i).read();
             job.output.add(i).write(job.transform.map(v, job.kind));
         }
     }
+}
+/// RenderWare can transform short arrays without reserving a work ticket.
+/// The two buffers must be disjoint or exactly coincident for n triples.
+#[cfg(any(test, target_arch = "x86"))]
+#[inline]
+pub(crate) unsafe fn local(
+    transform: Axes,
+    kind: Kind,
+    input: *const Triple,
+    output: *mut Triple,
+    n: usize,
+) {
+    let b = Buffer {
+        input,
+        output,
+        transform,
+        kind,
+    };
+    unsafe { tile(std::ptr::from_ref(&b).cast(), 0..n) }
 }
 impl Executor {
     pub fn transform(
@@ -192,5 +217,67 @@ impl Executor {
         };
         // SAFETY: the range kernel does not unwind or retain pointers.
         unsafe { self.dispatch(n, threshold, tile, std::ptr::from_ref(&b).cast()) }
+    }
+}
+
+#[cfg(all(test, target_feature = "sse2"))]
+#[test]
+#[ignore = "timing comparison for a release build"]
+fn short_ranges() {
+    use std::hint::black_box;
+    let matrix = Axes::new([
+        [0.2, 0.3, 0.4],
+        [0.1, -0.5, 0.25],
+        [1.01, 0.001, -0.6],
+        [-13., 15., 11.25],
+    ]);
+    for n in [1, 2, 3, 4, 8, 12, 16, 24, 31, 32, 63, 512, 16384, 65536] {
+        let input: Vec<_> = (0..n).map(|i| [3., i as f32 * -1.02, 10.1]).collect();
+        let mut output = vec![[0.; 3]; n];
+        let job = Buffer {
+            transform: matrix,
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            kind: Kind::Position,
+        };
+        let cycles = (120000 / n).max(4);
+        let measure = |run: &mut dyn FnMut(&Buffer)| {
+            let mut samples = [0; 7];
+            for time in &mut samples {
+                let start = Instant::now();
+                for _ in 0..cycles {
+                    run(black_box(&job));
+                }
+                *time = start.elapsed().as_nanos() * 10 / cycles as u128;
+            }
+            for (p, q) in input.iter().zip(&output) {
+                assert_eq!(
+                    matrix.map(*p, job.kind).map(f32::to_bits),
+                    q.map(f32::to_bits)
+                );
+            }
+            samples.sort_unstable();
+            samples[3] as f64 / 10.
+        };
+        let serial = measure(&mut |j| unsafe {
+            for i in 0..n {
+                let v = j.input.add(i).read();
+                j.output.add(i).write(j.transform.map(v, j.kind));
+            }
+        });
+        let sse = measure(&mut |j| unsafe {
+            packed::rows(j, 0..n);
+        });
+        let avx = if is_x86_feature_detected!("avx2") && n >= 8 {
+            measure(&mut |j| unsafe {
+                let tail = packed::eight(j, 0..n);
+                if tail < n {
+                    packed::rows(j, tail..n)
+                }
+            })
+        } else {
+            0.
+        };
+        println!("batch={n} ns scalar={serial} sse={sse} avx={avx}");
     }
 }

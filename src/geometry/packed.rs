@@ -53,3 +53,43 @@ pub(super) unsafe fn eight(job: &Buffer, range: Range<usize>) -> usize {
     }
     i
 }
+
+// The last lane is zero. No fourth word can be read from a triple at
+// the end of a page or a matrix row followed by an uninitialised flag.
+#[cfg(target_feature = "sse2")]
+#[inline(always)]
+unsafe fn xyz(v: *const f32) -> __m128 {
+    unsafe {
+        let xy = _mm_castsi128_ps(_mm_loadl_epi64(v.cast()));
+        _mm_movelh_ps(xy, _mm_load_ss(v.add(2)))
+    }
+}
+
+#[cfg(target_feature = "sse2")]
+#[inline]
+pub(super) unsafe fn rows(job: &Buffer, range: Range<usize>) {
+    // SAFETY: all three input components are read before any stores. The
+    // output is exactly twelve bytes, including for the final vertex.
+    unsafe {
+        let m = &job.transform.0;
+        let a = xyz(m[0].as_ptr());
+        let b = xyz(m[1].as_ptr());
+        let c = xyz(m[2].as_ptr());
+        let origin = xyz(m[3].as_ptr());
+        for i in range {
+            let [x, y, z] = job.input.add(i).read();
+            let first = _mm_mul_ps(a, _mm_set1_ps(x));
+            let second = _mm_mul_ps(b, _mm_set1_ps(y));
+            let third = _mm_mul_ps(c, _mm_set1_ps(z));
+            let d = _mm_add_ps(_mm_add_ps(first, second), third);
+            let result = if job.kind == Kind::Position {
+                _mm_add_ps(d, origin)
+            } else {
+                d
+            };
+            let to = job.output.add(i).cast::<f32>();
+            _mm_storel_epi64(to.cast(), _mm_castps_si128(result));
+            _mm_store_ss(to.add(2), _mm_movehl_ps(result, result));
+        }
+    }
+}

@@ -63,10 +63,8 @@ impl Engine {
         #[cfg(target_arch = "x86")]
         crate::game_device::defer_on_owner();
         self.stats.call(n.max(0) as u32, is_point);
-        if n < 32
-            || ((n as usize) < self.cutoff && !is_x86_feature_detected!("avx2"))
-            || !compatible(dst.addr(), src.addr(), mat.addr(), n as usize)
-        {
+        if n <= 0 || !compatible(dst.addr(), src.addr(), mat.addr(), n as usize) {
+            self.stats.native();
             // SAFETY: delegate unchanged to the original ABI, including unusual aliasing.
             return unsafe { (self.fallback[usize::from(!is_point)])(dst, src, n, mat) };
         }
@@ -74,10 +72,20 @@ impl Engine {
         // scalar loads skip flag words and the caller retains all engine objects.
         let frame = unsafe {
             Axes::new(std::array::from_fn(|r| {
-                std::array::from_fn(|k| mat.add(r * 4 + k).read())
+                if r == 3 && !is_point {
+                    [0.; 3]
+                } else {
+                    std::array::from_fn(|k| mat.add(r * 4 + k).read())
+                }
             }))
         };
         let count = n as usize;
+        if count < self.cutoff && (self.burst == 0 || count < self.burst) {
+            // SAFETY: the same accepted buffers remain owned by this caller.
+            unsafe { crate::geometry::local(frame, which, src, dst, count) };
+            self.stats.local(count as u32);
+            return dst;
+        }
         let calculate = |threshold| unsafe {
             self.pool
                 .raw_transform(frame, which, src, dst, count, threshold)
@@ -202,21 +210,25 @@ mod tests {
         let mut data = vec![[1., 2., 3.]; 100003];
         let buf = data.as_mut_ptr();
         unsafe {
-            p(buf, buf, 1, a.as_ptr());
+            assert_eq!(p(buf, buf, 1, a.as_ptr()), buf);
+            assert_eq!(buf.read(), [6., 8., 10.]);
+            buf.write([1., 2., 3.]);
             d(buf.add(1), buf, 65536, a.as_ptr());
             d(buf, buf, 193, a.as_ptr());
             assert_eq!(p(buf, buf, 100003, a.as_ptr()), buf);
             assert_eq!(d(buf, buf, 100003, a.as_ptr()), buf);
         }
-        let simd = is_x86_feature_detected!("avx2");
-        assert_eq!(FALLBACK.load(Relaxed), if simd { 2 } else { 3 });
+        assert_eq!(FALLBACK.load(Relaxed), 1);
         assert!(data.iter().all(|v| *v == [6., 8., 10.]));
         let snapshot = LIVE.get().unwrap().stats.sample();
         assert_eq!(
             (snapshot.points, snapshot.directions, snapshot.parallel),
             (2, 3, 2)
         );
-        assert_eq!(snapshot.local, if simd { 193 } else { 0 });
+        assert_eq!(
+            (snapshot.local, snapshot.short, snapshot.native),
+            (194, 1, 1)
+        );
         assert_eq!(snapshot.elements, 200006);
         assert_eq!(LIVE.get().unwrap().stats.sample().parallel, 0);
     }
@@ -262,6 +274,80 @@ mod tests {
         let cold = engine.stats.sample();
         assert_eq!((cold.bursts, cold.parallel, cold.local), (0, 0, 16384));
         assert!(output.iter().all(|v| *v == [5., 7., 9.]));
+    }
+
+    #[test]
+    fn packed_vectors_stop_at_the_last_byte_of_the_page() {
+        use windows_sys::Win32::System::{Memory::*, SystemInformation::*};
+        let engine = Engine {
+            pool: Executor::new(1).unwrap().into(),
+            cutoff: 65536,
+            burst: 16384,
+            fallback: [original as Native; 2],
+            stats: Default::default(),
+        };
+        let m = [
+            [0.178, -0.5, 0.1],
+            [1.01, 2., 4.12],
+            [0.2, 0.77, -1.],
+            [-3., -15., 1024.],
+        ];
+        let axes = Axes::new(m);
+        let matrix = m.map(|[x, y, z]| [x, y, z, f32::NAN]);
+        let mut short = 0;
+        // SAFETY: allocate two data pages with inaccessible pages immediately
+        // after each one. The largest array fits in one page, with a sentinel.
+        unsafe {
+            let mut info = SYSTEM_INFO::default();
+            GetSystemInfo(&mut info);
+            let page = info.dwPageSize as usize;
+            assert!(page >= 128 * size_of::<Triple>());
+            let mem = VirtualAlloc(
+                ptr::null(),
+                page * 4,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!mem.is_null());
+            for i in [1, 3] {
+                let mut old = 0;
+                assert_ne!(
+                    VirtualProtect(mem.byte_add(i * page), page, PAGE_NOACCESS, &mut old),
+                    0
+                );
+            }
+            for n in 1..=127 {
+                let src = mem.byte_add(page).cast::<Triple>().sub(n);
+                let dst = mem.byte_add(3 * page).cast::<Triple>().sub(n);
+                for which in [Kind::Position, Kind::Direction] {
+                    for target in [dst, src] {
+                        let point = |i: usize| [i as f32 * -1.2, 0.323 - i as f32, 1.99];
+                        for i in 0..n {
+                            src.add(i).write(point(i));
+                        }
+                        target.sub(1).write([17.; 3]);
+                        let out =
+                            engine.process(which, target, src, n as i32, matrix.as_ptr().cast());
+                        assert_eq!(out, target);
+                        assert_eq!(target.sub(1).read(), [17.; 3]);
+                        for i in 0..n {
+                            assert_eq!(
+                                target.add(i).read().map(f32::to_bits),
+                                axes.map(point(i), which).map(f32::to_bits)
+                            );
+                        }
+                        if n < 32 {
+                            short += n as u64;
+                        }
+                    }
+                }
+            }
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+        let stats = engine.stats.sample();
+        assert_eq!((stats.native, stats.short, stats.local), (0, short, 32512));
+        assert_eq!(stats.parallel, 0);
+        println!("bounded RenderWare {stats}");
     }
 
     #[test]
