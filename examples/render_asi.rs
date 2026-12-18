@@ -193,6 +193,7 @@ enum Scene {
     Lights,
     TextureStages,
     Depth,
+    Perspective,
 }
 fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
     use windows::Win32::Graphics::Direct3D9::IDirect3DDevice9;
@@ -215,6 +216,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Perspective => {
+            common::horizon_scene(&native, false, false);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Depth => {
             common::depth_scene(&native);
             common::read_back_buffer(&native).unwrap()
@@ -261,10 +266,16 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         std::thread::scope(|s| {
             s.spawn(|| assert!((device_api.stop)() < 0)).join().unwrap();
         });
-        if matches!(scene, Scene::Lights | Scene::TextureStages | Scene::Depth) {
+        if matches!(
+            scene,
+            Scene::Lights | Scene::TextureStages | Scene::Depth | Scene::Perspective
+        ) {
             let (name, uploads, draws) = if matches!(scene, Scene::Lights) {
                 common::lights(&d, 0.63);
                 ("lights", 1, 16)
+            } else if matches!(scene, Scene::Perspective) {
+                common::horizon_scene(&d, false, false);
+                ("perspective", 3, 3)
             } else if matches!(scene, Scene::Depth) {
                 common::depth_scene(&d);
                 ("depth", 2, 1025)
@@ -404,6 +415,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Lights,
                 Scene::TextureStages,
                 Scene::Depth,
+                Scene::Perspective,
             ] {
                 exercise_device(api, device_api, scene);
             }

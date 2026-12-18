@@ -1,4 +1,4 @@
-use super::{Assets, Frame, FrameStats, Renderer, invalid};
+use super::{Assets, Frame, FrameStats, Matrix, Renderer, invalid};
 use crate::executor::Executor;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,13 +15,14 @@ pub struct Progress {
     pub sampled_candidates: u64,
     pub sampled_hidden: u64,
     pub depth_error: Option<i32>,
+    pub ambient_frames: u64,
     pub output_busy: u64,
     pub completed: u64,
     pub latest: Option<Result<FrameStats>>,
 }
 #[derive(Default)]
 struct Queue {
-    pending: Option<(u64, Frame)>,
+    pending: Option<(u64, Frame, Option<Matrix>)>,
     stop: bool,
     progress: Progress,
 }
@@ -43,14 +44,14 @@ impl Observer {
     }
 }
 impl Mailbox {
-    fn submit(&self, frame: Frame) -> Result<u64> {
+    fn submit(&self, frame: Frame, projection: Option<Matrix>) -> Result<u64> {
         let mut q = self.queue.lock().unwrap();
         if q.stop {
             return Err(invalid("render worker stopped"));
         }
         q.progress.submitted += 1;
         let serial = q.progress.submitted;
-        let stale = q.pending.replace((serial, frame));
+        let stale = q.pending.replace((serial, frame, projection));
         q.progress.replaced += u64::from(stale.is_some());
         drop(q);
         self.wake.notify_one();
@@ -58,7 +59,7 @@ impl Mailbox {
         drop(stale);
         Ok(serial)
     }
-    fn receive(&self) -> Option<(u64, Frame)> {
+    fn receive(&self) -> Option<(u64, Frame, Option<Matrix>)> {
         let mut q = self.queue.lock().unwrap();
         while q.pending.is_none() && !q.stop {
             q = self.wake.wait(q).unwrap();
@@ -88,22 +89,25 @@ impl RenderWorker {
         let receiver = inbox.clone();
         let assets = renderer.assets();
         let thread = Builder::new().name("samp-render".into()).spawn(move || {
-            while let Some((id, frame)) = receiver.receive() {
+            while let Some((id, frame, projection)) = receiver.receive() {
                 let mut busy = false;
-                let result = renderer.draw(&frame, &pool).and_then(|stats| {
-                    if renderer.display.is_some() {
-                        renderer.present()?;
-                    } else if renderer.publisher.is_some() {
-                        busy = renderer.publish()?.is_none();
-                    }
-                    Ok(stats)
-                });
+                let result = renderer
+                    .draw_with_projection(&frame, &pool, projection.as_ref())
+                    .and_then(|stats| {
+                        if renderer.display.is_some() {
+                            renderer.present()?;
+                        } else if renderer.publisher.is_some() {
+                            busy = renderer.publish()?.is_none();
+                        }
+                        Ok(stats)
+                    });
                 let mut queue = receiver.queue.lock().unwrap();
                 queue.progress.completed = id;
                 queue.progress.depth_error = renderer.occlusion_error().map(|e| e.code().0);
                 queue.progress.output_busy += u64::from(busy);
                 queue.progress.rendered += u64::from(result.is_ok());
                 if let Ok(stats) = &result {
+                    queue.progress.ambient_frames += u64::from(stats.ambient_occlusion);
                     queue.progress.hierarchical_frames += u64::from(stats.occlusion_tests != 0);
                     queue.progress.depth_candidates += stats.occlusion_tests as u64;
                     if let Some(sample) = stats.occlusion_sample {
@@ -135,10 +139,13 @@ impl RenderWorker {
         self.assets.clone()
     }
     pub fn submit(&self, frame: Frame) -> Result<u64> {
+        self.submit_with_projection(frame, None)
+    }
+    pub fn submit_with_projection(&self, frame: Frame, projection: Option<Matrix>) -> Result<u64> {
         if self.is_finished() {
             return Err(invalid("render worker exited"));
         }
-        self.inbox.submit(frame)
+        self.inbox.submit(frame, projection)
     }
     pub fn progress(&self) -> Progress {
         self.inbox.queue.lock().unwrap().progress.clone()
@@ -174,10 +181,10 @@ impl Drop for RenderWorker {
 fn pending_frames_are_bounded_and_close_drains_last() {
     let inbox = Mailbox::default();
     for _ in 0..100 {
-        inbox.submit(Frame::default()).unwrap();
+        inbox.submit(Frame::default(), None).unwrap();
     }
     inbox.close();
-    assert!(inbox.submit(Frame::default()).is_err());
+    assert!(inbox.submit(Frame::default(), None).is_err());
     assert_eq!(inbox.receive().unwrap().0, 100);
     assert!(inbox.receive().is_none());
     assert_eq!(inbox.queue.lock().unwrap().progress.replaced, 99);

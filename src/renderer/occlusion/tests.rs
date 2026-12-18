@@ -222,3 +222,65 @@ fn automatic_depth_collects_multiple_occluders() {
     r.draw(&frame, &pool).unwrap();
     assert!(r.pixels().unwrap() == actual);
 }
+
+#[test]
+#[ignore = "requires a desktop D3D11 adapter with MSAA and timestamp queries"]
+fn hardware_horizon_cost() {
+    let lens = [
+        [0.5, 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 1.],
+        [0., 0., -0.1, 0.],
+    ];
+    let pool = Executor::new(1).unwrap();
+    for (width, height, samples) in [(1920, 1080, 1), (3440, 1440, 2)] {
+        let mut r = Renderer::with_samples(Driver::Hardware, width, height, samples).unwrap();
+        let assets = r.assets();
+        let ctx = r.context.clone();
+        let clock = query(&assets.device, D3D11_QUERY_TIMESTAMP_DISJOINT);
+        let begin = query(&assets.device, D3D11_QUERY_TIMESTAMP);
+        let end = query(&assets.device, D3D11_QUERY_TIMESTAMP);
+        let mut near = Draw::new(grid(&assets, 1));
+        near.world[0][0] = 0.5;
+        near.world[3] = [-0.5, 0., 1. - 0.1 / 2.5, 1.];
+        let mut far = Draw::new(grid(&assets, 1));
+        far.world[3][2] = 1. - 0.1 / 3.;
+        let frame = Frame {
+            draws: vec![near, far],
+            ..Default::default()
+        };
+        r.set_occlusion(Occlusion::On);
+        r.set_ambient_occlusion(80).unwrap();
+        for projection in [None, Some(&lens)] {
+            let mut timings = Vec::new();
+            for _ in 0..11 {
+                // SAFETY: every label is queried on the owning context with
+                // the matching result type, exclusively for this benchmark.
+                unsafe {
+                    ctx.Begin(&clock);
+                    ctx.End(&begin);
+                    let stats = r.draw_with_projection(&frame, &pool, projection).unwrap();
+                    ctx.End(&end);
+                    ctx.End(&clock);
+                    assert_eq!(stats.ambient_occlusion, projection.is_some());
+                    assert_eq!(stats.occlusion_tests, 1);
+                    let freq = read::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(&ctx, &clock);
+                    let t0 = read::<u64>(&ctx, &begin);
+                    let t1 = read::<u64>(&ctx, &end);
+                    if !freq.Disjoint.as_bool() && freq.Frequency > 0 && t1 >= t0 {
+                        timings.push((t1 - t0) * 1_000_000 / freq.Frequency);
+                    }
+                }
+            }
+            timings.sort_unstable();
+            let image = r.pixels().unwrap();
+            let contact = image[(width * height / 2 + width / 2 + 1) as usize];
+            assert_eq!(contact[0] < 255, projection.is_some());
+            println!(
+                "horizon size={width}x{height} samples={samples} enabled={} median_us={:?}",
+                projection.is_some(),
+                timings.get(timings.len() / 2)
+            );
+        }
+    }
+}

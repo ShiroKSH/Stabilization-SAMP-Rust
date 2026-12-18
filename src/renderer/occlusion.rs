@@ -40,7 +40,7 @@ struct Tile {
 }
 const _: () = assert!(size_of::<Tile>() == 48);
 
-fn depth(blend: Blend) -> (bool, bool) {
+pub(super) fn depth(blend: Blend) -> (bool, bool) {
     match blend {
         Blend::Opaque => (true, true),
         Blend::Alpha | Blend::Additive | Blend::LegacyAlpha => (true, false),

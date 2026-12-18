@@ -180,7 +180,14 @@ fn connect(settings: Settings, log: &Path) -> bool {
         return true;
     }
     if settings.windowed_d3d9 {
-        crate::game_device::arm(table, settings.adaptive_filtering, settings.occlusion);
+        crate::game_device::arm(
+            table,
+            crate::renderer::device9::WindowOptions {
+                adaptive_filtering: settings.adaptive_filtering,
+                occlusion: settings.occlusion,
+                ambient: settings.hbao,
+            },
+        );
     }
     write_line(
         log,

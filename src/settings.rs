@@ -13,6 +13,7 @@ pub struct Settings {
     pub windowed_d3d9: bool,
     pub adaptive_filtering: bool,
     pub occlusion: Occlusion,
+    pub hbao: u32,
 }
 
 impl Default for Settings {
@@ -27,6 +28,7 @@ impl Default for Settings {
             windowed_d3d9: false,
             adaptive_filtering: false,
             occlusion: Occlusion::Auto,
+            hbao: 0,
         }
     }
 }
@@ -78,6 +80,7 @@ impl Settings {
                 "adaptivefiltering" if n <= 1 => result.adaptive_filtering = n == 1,
                 "hiz" if n == 0 => result.occlusion = Occlusion::Off,
                 "hiz" if n == 1 => result.occlusion = Occlusion::Auto,
+                "hbao" if n <= 100 => result.hbao = n,
                 _ => return Err(invalid()),
             }
         }
@@ -98,6 +101,8 @@ fn factory_settings_and_bounds() {
     assert!(!v.windowed_d3d9);
     assert!(!v.adaptive_filtering);
     assert_eq!(v.occlusion, Occlusion::Auto);
+    assert_eq!(v.hbao, 0);
+    assert_eq!(Settings::parse("[Runtime]\nHBAO=100").unwrap().hbao, 100);
     assert_eq!(
         Settings::parse("[Runtime]\nHiZ=0").unwrap().occlusion,
         Occlusion::Off
@@ -128,6 +133,7 @@ fn factory_settings_and_bounds() {
         "WindowedD3D9=2",
         "AdaptiveFiltering=2",
         "HiZ=2",
+        "HBAO=101",
         "Enabled=-1",
         "MinBatch=0",
         "BurstBatch=16383",

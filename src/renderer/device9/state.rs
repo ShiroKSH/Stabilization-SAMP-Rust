@@ -27,6 +27,31 @@ pub(super) struct Material {
     pub texture: Option<Arc<Surface>>,
     pub stage: TextureStage,
 }
+impl Batch {
+    pub(super) fn projection(&self, extent: [u32; 2]) -> Option<Matrix> {
+        let mut common = None;
+        for packet in &self.packets {
+            let m = &packet.material;
+            if !super::super::occlusion::depth(m.blend).1 {
+                continue;
+            }
+            if m.fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZRHW
+                || common.is_some_and(|c| c != &m.camera)
+            {
+                return None;
+            }
+            common = Some(&m.camera);
+        }
+        // Match the half-pixel translation used by the geometry stream.
+        let mut p = common?[1];
+        for row in &mut p {
+            row[0] += row[3] / extent[0] as f32;
+            row[1] -= row[3] / extent[1] as f32;
+        }
+        Some(p)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Skin {
     weights: usize,

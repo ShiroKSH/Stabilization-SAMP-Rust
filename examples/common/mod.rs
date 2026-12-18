@@ -592,6 +592,82 @@ pub fn lights(d: &IDirect3DDevice9, brightness: f32) {
     }
 }
 
+pub fn horizon_scene(d: &IDirect3DDevice9, mixed_camera: bool, screen_depth: bool) {
+    use windows_numerics::Matrix4x4;
+    let mut lens = Matrix4x4 {
+        M11: 0.5,
+        M22: 1.,
+        M33: 1.,
+        M34: 1.,
+        M43: -0.1,
+        ..Default::default()
+    };
+    let world = |z: f32, right: f32| {
+        [[-1f32, 1f32], [right, 1.], [right, -1.], [-1., -1.]].map(|[x, y]| {
+            [
+                (x * z * 2.).to_bits(),
+                (y * z).to_bits(),
+                z.to_bits(),
+                0xffac9986,
+            ]
+        })
+    };
+    let hud = [[62f32, 5f32], [74., 5.], [74., 20.], [62., 20.]].map(|[x, y]| {
+        [
+            (x - 0.5).to_bits(),
+            (y - 0.5).to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff16c060,
+        ]
+    });
+    // SAFETY: this fixture creates its own depth buffer and passes complete
+    // arrays matching each FVF and stride to the immediate device.
+    unsafe {
+        let mut depth = None;
+        d.CreateDepthStencilSurface(
+            128,
+            64,
+            D3DFMT_D24S8,
+            D3DMULTISAMPLE_NONE,
+            0,
+            true,
+            &mut depth,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        d.SetDepthStencilSurface(depth.as_ref().unwrap()).unwrap();
+        begin_native(d);
+        d.Clear(
+            0,
+            std::ptr::null(),
+            (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) as u32,
+            0xff000000,
+            1.,
+            0,
+        )
+        .unwrap();
+        d.SetRenderState(D3DRS_ZENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_ZWRITEENABLE, 1).unwrap();
+        d.SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE).unwrap();
+        for (z, right) in [(3., 1.), (2.5, 0.)] {
+            if mixed_camera && right == 0. {
+                lens.M11 = 0.55;
+            }
+            d.SetTransform(D3DTS_PROJECTION, &lens).unwrap();
+            let vertices = world(z, right);
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices.as_ptr().cast(), 16)
+                .unwrap();
+        }
+        d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+        d.SetRenderState(D3DRS_ZENABLE, u32::from(screen_depth))
+            .unwrap();
+        d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, hud.as_ptr().cast(), 20)
+            .unwrap();
+        d.EndScene().unwrap();
+    }
+}
+
 pub fn depth_scene(d: &IDirect3DDevice9) {
     use windows_numerics::Matrix4x4;
     let world = |x, y, z| Matrix4x4 {

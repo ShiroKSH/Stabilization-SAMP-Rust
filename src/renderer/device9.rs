@@ -45,6 +45,13 @@ pub struct Totals {
 }
 
 const CAPTURE_BYTES: usize = 32 << 20;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowOptions {
+    pub occlusion: super::Occlusion,
+    pub ambient: u32,
+    pub adaptive_filtering: bool,
+}
+
 struct Batch {
     clear: [f32; 4],
     filtering: Anisotropy,
@@ -62,6 +69,7 @@ struct State {
     pool: Arc<Executor>,
     assets: Assets,
     filter: Option<(Instant, Anisotropy)>,
+    ambient: bool,
     worker: Option<RenderWorker>,
     size: [u32; 2],
     samples: u32,
@@ -101,6 +109,21 @@ impl Adapter {
         pool: Arc<Executor>,
         mode: super::Occlusion,
     ) -> Result<Self> {
+        Self::windowed_with_options(
+            native,
+            pool,
+            WindowOptions {
+                occlusion: mode,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn windowed_with_options(
+        native: &IDirect3DDevice9,
+        pool: Arc<Executor>,
+        options: WindowOptions,
+    ) -> Result<Self> {
         let mut p = D3DPRESENT_PARAMETERS::default();
         // SAFETY: query only the application's own device and its primary HWND.
         unsafe {
@@ -130,13 +153,18 @@ impl Adapter {
             p.BackBufferHeight,
             samples,
         )?;
-        gpu.set_occlusion(mode);
+        gpu.set_occlusion(options.occlusion);
+        gpu.set_ambient_occlusion(options.ambient)?;
         gpu.attach_display(
             p.hDeviceWindow,
             p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
             true,
         )?;
-        Self::new(native, gpu, pool)
+        let adapter = Self::new(native, gpu, pool)?;
+        if options.adaptive_filtering {
+            adapter.adaptive_filtering(true)?;
+        }
+        Ok(adapter)
     }
 
     pub fn new(native: &IDirect3DDevice9, renderer: Renderer, pool: Arc<Executor>) -> Result<Self> {
@@ -154,6 +182,7 @@ impl Adapter {
             return Err(invalid("unexpected initial back buffer"));
         }
         let assets = renderer.assets();
+        let ambient = renderer.ambient.is_some();
         let worker =
             RenderWorker::spawn(renderer, pool.clone()).map_err(|_| Error::from_hresult(E_FAIL))?;
         #[cfg(target_arch = "x86")]
@@ -167,6 +196,7 @@ impl Adapter {
             pool,
             assets,
             filter: None,
+            ambient,
             worker: Some(worker),
             size,
             samples,
@@ -355,7 +385,12 @@ impl State {
         let frame =
             self.cache
                 .prepare(batch, &self.assets, self.size, &self.pool, &mut self.totals)?;
-        worker.submit(frame)?;
+        let projection = if self.ambient {
+            batch.projection(self.size)
+        } else {
+            None
+        };
+        worker.submit_with_projection(frame, projection)?;
         Ok(())
     }
 }

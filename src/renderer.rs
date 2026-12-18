@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod d3d9;
 pub mod device9;
 mod display;
+mod horizon;
 mod lighting;
 pub use lighting::Lighting;
 mod occlusion;
@@ -54,6 +55,7 @@ pub struct FrameStats {
     pub occlusion_tests: usize,
     /// Completed, non-blocking sample of an earlier automatic pass.
     pub occlusion_sample: Option<OcclusionCounts>,
+    pub ambient_occlusion: bool,
     pub draws: usize,
 }
 
@@ -67,6 +69,7 @@ pub struct Renderer {
     stream: Stream,
     lights: lighting::LightStream,
     occlusion: occlusion::Filter,
+    ambient: Option<horizon::Pass>,
     display: Option<display::Display>,
     publisher: Option<sharing::Publisher>,
 }
@@ -89,6 +92,7 @@ impl Renderer {
             stream: Stream::default(),
             lights: Default::default(),
             occlusion: Default::default(),
+            ambient: None,
             display: None,
             publisher: None,
         })
@@ -105,6 +109,21 @@ impl Renderer {
     pub fn set_occlusion(&mut self, mode: Occlusion) {
         self.occlusion.reset();
         self.occlusion.mode = mode;
+    }
+
+    /// Horizon-based ambient occlusion strength, in percent. Zero disables it.
+    /// Submit the isolated projection with draw_with_projection for this pass.
+    pub fn set_ambient_occlusion(&mut self, percent: u32) -> Result<()> {
+        self.ambient = if percent == 0 {
+            None
+        } else {
+            Some(horizon::Pass::new(
+                &self.assets.device,
+                self.samples(),
+                percent,
+            )?)
+        };
+        Ok(())
     }
 
     /// Read indirect draw counts for the last frame. This explicit diagnostic
@@ -131,6 +150,17 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, frame: &Frame, pool: &Executor) -> Result<FrameStats> {
+        self.draw_with_projection(frame, pool, None)
+    }
+
+    /// The optional matrix must describe the perspective projection shared
+    /// by all depth writers. Omit it for screen-space or mixed-camera frames.
+    pub fn draw_with_projection(
+        &mut self,
+        frame: &Frame,
+        pool: &Executor,
+        projection: Option<&Matrix>,
+    ) -> Result<FrameStats> {
         if frame.draws.len() > 262_144
             || frame
                 .draws
@@ -168,6 +198,7 @@ impl Renderer {
             instances,
             occlusion_tests: 0,
             occlusion_sample: None,
+            ambient_occlusion: false,
             draws: self.commands.groups.len(),
         };
         let extent = self.size();
@@ -212,6 +243,16 @@ impl Renderer {
             let offsets = [0u32; 3];
             let mut last = None;
             let mut last_raster = None;
+            let horizon =
+                self.ambient
+                    .as_ref()
+                    .zip(projection)
+                    .and_then(|(pass, camera)| {
+                        let last_writer = self.commands.groups.iter().rposition(|group| {
+                            occlusion::depth(frame.draws[group.state].blend).1
+                        })?;
+                        Some((last_writer, pass, camera))
+                    });
             for (index, batch) in self.commands.groups.iter().enumerate() {
                 let indirect = self.occlusion.draw(ctx, &self.target, index);
                 let item = &frame.draws[batch.state];
@@ -248,6 +289,14 @@ impl Renderer {
                     } else {
                         ctx.DrawIndexedInstanced(mesh.count, batch.count, 0, 0, batch.base);
                     }
+                }
+                if let Some((at, pass, camera)) = horizon
+                    && index == at
+                    && pass.apply(ctx, &self.target, &self.pipeline, camera)
+                {
+                    stats.ambient_occlusion = true;
+                    last = None;
+                    last_raster = None;
                 }
             }
         }

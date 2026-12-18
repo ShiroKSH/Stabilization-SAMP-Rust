@@ -3,8 +3,8 @@
 //! interface during a vector calculation or from the bootstrap thread.
 use crate::executor::{Executor, Report};
 use crate::renderer::{
-    Occlusion, bridge,
-    device9::{Adapter, Totals},
+    bridge,
+    device9::{Adapter, Totals, WindowOptions},
 };
 use crate::startup::{lookup, page_contains};
 use std::ffi::c_void;
@@ -32,8 +32,7 @@ const WRITABLE: &[u32] = &[PAGE_READWRITE, PAGE_EXECUTE_READWRITE];
 struct Plan {
     table: usize,
     window: usize,
-    adaptive_filtering: bool,
-    occlusion: Occlusion,
+    options: WindowOptions,
 }
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -131,7 +130,7 @@ fn window() -> Option<(usize, u32)> {
         (thread != 0 && process == GetCurrentProcessId()).then_some((hwnd, thread))
     }
 }
-pub(crate) fn arm(table: usize, adaptive_filtering: bool, occlusion: Occlusion) {
+pub(crate) fn arm(table: usize, options: WindowOptions) {
     let Some((window, owner)) = window() else {
         set(Status::Info("no_window"));
         return;
@@ -140,8 +139,7 @@ pub(crate) fn arm(table: usize, adaptive_filtering: bool, occlusion: Occlusion) 
         .set(Plan {
             table,
             window,
-            adaptive_filtering,
-            occlusion,
+            options,
         })
         .is_ok()
     {
@@ -190,16 +188,7 @@ unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
     // SAFETY: the supported edition owns one IDirect3DDevice9 reference in
     // this aligned SDK field. Only its window thread can update it.
     let slot = unsafe { AtomicPtr::from_ptr(DEVICE as *mut *mut c_void) };
-    let outcome = unsafe {
-        connect(
-            slot,
-            plan.window,
-            runtime.pool.clone(),
-            plan.adaptive_filtering,
-            plan.occlusion,
-            same,
-        )
-    };
+    let outcome = unsafe { connect(slot, plan.window, runtime.pool.clone(), plan.options, same) };
     set(match outcome {
         Ok(report) => Status::Running(report),
         Err(reason) => Status::Info(reason),
@@ -281,8 +270,7 @@ unsafe fn connect(
     slot: &AtomicPtr<c_void>,
     expected: usize,
     pool: Arc<Executor>,
-    adaptive_filtering: bool,
-    occlusion: Occlusion,
+    options: WindowOptions,
     same: impl FnOnce() -> bool,
 ) -> Result<Weak<Metrics>, &'static str> {
     let raw = slot.load(Acquire);
@@ -317,13 +305,8 @@ unsafe fn connect(
         return Err("renderer_busy");
     }
     let report = Arc::downgrade(&metrics);
-    let adapter = Adapter::windowed_with_occlusion(&native, pool, occlusion)
+    let adapter = Adapter::windowed_with_options(&native, pool, options)
         .map_err(|_| "unsupported_display")?;
-    if adaptive_filtering {
-        adapter
-            .adaptive_filtering(true)
-            .map_err(|_| "device_busy")?;
-    }
     let interface = adapter.for_game(metrics).map_err(|_| "device_busy")?;
     if !same() {
         return Err("host_changed");
@@ -415,20 +398,32 @@ fn hardware_owner_thread_transfer() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
-            connect(&slot, 0, pool.clone(), false, Occlusion::Off, || true).unwrap_err(),
+            connect(&slot, 0, pool.clone(), WindowOptions::default(), || true).unwrap_err(),
             "unsupported_device"
         );
         let window = host.0.0.addr();
         assert_eq!(
-            connect(&slot, window, pool.clone(), false, Occlusion::Off, || false).unwrap_err(),
+            connect(
+                &slot,
+                window,
+                pool.clone(),
+                WindowOptions::default(),
+                || false
+            )
+            .unwrap_err(),
             "host_changed"
         );
         assert_eq!(slot.load(Acquire), ptr);
-        let info = connect(&slot, window, pool.clone(), true, Occlusion::Auto, || true).unwrap();
+        let options = WindowOptions {
+            adaptive_filtering: true,
+            ambient: 65,
+            ..Default::default()
+        };
+        let info = connect(&slot, window, pool.clone(), options, || true).unwrap();
         set(Status::Running(info.clone()));
         assert_ne!(slot.load(Acquire), ptr);
         assert_eq!(
-            connect(&slot, window, pool, false, Occlusion::Auto, || true).unwrap_err(),
+            connect(&slot, window, pool, WindowOptions::default(), || true).unwrap_err(),
             "nonstandard_device"
         );
         let d = IDirect3DDevice9::from_raw(slot.swap(null_mut(), AcqRel));
@@ -450,13 +445,32 @@ fn hardware_owner_thread_transfer() {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(bridge::session_status().contains("hbao_frames_total=0"));
+        fixture::horizon_scene(&d, false, false);
+        d.Present(null(), null(), Default::default(), null())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !bridge::session_status().contains("hbao_frames_total=1") {
+            assert!(
+                Instant::now() < deadline,
+                "{} {}",
+                status(),
+                bridge::session_status()
+            );
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("automatic horizon {}", bridge::session_status());
         for _ in 0..120 {
             d.Present(null(), null(), Default::default(), null())
                 .unwrap();
         }
         assert!(metrics.0.lock().unwrap().stopped);
-        assert!(status().contains("d3d9=native translated_total=1 native_total=120 "));
-        assert!(status().contains(" lookups_total=512 "));
+        assert!(status().contains("d3d9=native translated_total=2 native_total=120 "));
+        assert!(status().contains(" lookups_total=515 "));
         drop(metrics);
         drop(d);
         assert!(info.upgrade().is_none());

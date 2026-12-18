@@ -948,6 +948,156 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_horizon() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let pool = std::sync::Arc::new(Executor::new(7).unwrap());
+    for (mixed, screen) in [(false, false), (true, false), (false, true)] {
+        let native = common::device9(host.0).unwrap();
+        common::horizon_scene(&native, mixed, screen);
+        let reference = read_back_buffer(&native).unwrap();
+        let mut gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        gpu.set_ambient_occlusion(80).unwrap();
+        let api = device9::Adapter::new(&native, gpu, pool.clone()).unwrap();
+        common::horizon_scene(api.device(), mixed, screen);
+        unsafe {
+            api.device()
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let totals = api.totals();
+        assert_eq!(
+            (totals.frames, totals.accepted_draws),
+            (1, 3),
+            "{:?}",
+            api.last_error()
+        );
+        let mut r = finish_offscreen(&api);
+        let actual = r.pixels().unwrap();
+        assert_eq!(reference[10 * 128 + 65], [22, 192, 96, 255]);
+        let mut changed = 0;
+        for (i, (a, b)) in actual.iter().zip(&reference).enumerate() {
+            if a != b {
+                let (x, y) = (i % 128, i / 128);
+                assert!(
+                    !mixed && !screen,
+                    "mixed={mixed} screen={screen} x={x} y={y} {a:?} {b:?}"
+                );
+                assert!((64..83).contains(&x) && !(x < 74 && (5..20).contains(&y)));
+                assert!(a[0] <= b[0] && a[1] <= b[1] && a[2] <= b[2] && a[3] == b[3]);
+                changed += 1;
+            }
+        }
+        assert_eq!(changed > 0, !mixed && !screen);
+        println!(
+            "D3D9 horizon mixed={mixed} screen_depth={screen} pixels={} shaded={changed}",
+            actual.len()
+        );
+    }
+}
+
+fn check_horizon(driver: Driver, samples: u32) -> [u8; 4] {
+    let mut r = Renderer::with_samples(driver, 192, 96, samples).unwrap();
+    let pool = Executor::new(1).unwrap();
+    let assets = r.assets();
+    let mesh = quad(&assets);
+    let p = [
+        [0.5, 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 1.],
+        [0., 0., -0.1, 0.],
+    ];
+    let surface = |left: f32, right: f32, z: f32| {
+        let mut d = sample(&mesh, z, [160, 142, 106, 91], Blend::Opaque);
+        d.world[0][0] = z * (right - left);
+        d.world[1][1] = z;
+        d.world[3][0] = z * (left + right);
+        d.world = compose(&d.world, &p);
+        d
+    };
+    let mut frame = Frame::default();
+    frame.draws.push(surface(-1., 1., 3.));
+    let render = |r: &mut Renderer, f: &Frame, m: Option<&Matrix>, applied| {
+        let stats = r.draw_with_projection(f, &pool, m).unwrap();
+        assert_eq!(stats.ambient_occlusion, applied);
+        r.pixels().unwrap()
+    };
+    let flat = render(&mut r, &frame, Some(&p), false);
+    assert_eq!(flat[48 * 192 + 96][3], 91);
+    r.set_ambient_occlusion(80).unwrap();
+    assert!(r.set_ambient_occlusion(101).is_err());
+    assert!(flat == render(&mut r, &frame, Some(&p), true));
+    frame.draws.push(surface(-1., 0., 2.5));
+    let plain = render(&mut r, &frame, None, false);
+    assert!(plain == render(&mut r, &frame, Some(&IDENTITY), false));
+    let mut invalid = p;
+    invalid[1][1] = f32::NAN;
+    assert!(plain == render(&mut r, &frame, Some(&invalid), false));
+    let result = render(&mut r, &frame, Some(&p), true);
+    let index = 48 * 192 + 97;
+    assert!(result[index][0] + 8 < plain[index][0]);
+    assert!(result.iter().zip(&plain).enumerate().all(|(i, (a, b))| {
+        a[3] == b[3]
+            && if (96..125).contains(&(i % 192)) {
+                a[0] <= b[0] && a[1] <= b[1] && a[2] <= b[2]
+            } else {
+                a == b
+            }
+    }));
+    let mut hud = sample(&mesh, 0.99, [18, 211, 76, 201], Blend::Copy);
+    hud.world[0][0] = 0.12;
+    hud.world[1][1] = 0.25;
+    hud.raster.scissor = Some([95, 37, 106, 60]);
+    frame.draws.push(hud);
+    let with_hud = render(&mut r, &frame, Some(&p), true);
+    let expected_hud = render(&mut r, &frame, None, false);
+    assert_ne!(expected_hud[index], plain[index]);
+    assert_eq!(with_hud[index], expected_hud[index]);
+    for y in 0..96 {
+        for x in 0..192 {
+            let at = y * 192 + x;
+            let expected = if (95..106).contains(&x) && (37..60).contains(&y) {
+                expected_hud[at]
+            } else {
+                result[at]
+            };
+            assert_eq!(with_hud[at], expected, "x={x} y={y}");
+        }
+    }
+    r.set_ambient_occlusion(0).unwrap();
+    assert!(render(&mut r, &frame, Some(&p), false) == expected_hud);
+    println!(
+        "horizon {driver:?} samples={samples} contact={:?} shaded={:?} hud={:?} pixels={}",
+        plain[index],
+        result[index],
+        with_hud[index],
+        result.len()
+    );
+    result[index]
+}
+
+#[test]
+fn ambient_occlusion_preserves_foreground_alpha_and_hud() {
+    check_horizon(Driver::Warp, 1);
+}
+
+#[test]
+#[ignore = "requires hardware D3D11 and MSAA"]
+fn hardware_horizon() {
+    let expected = check_horizon(Driver::Hardware, 1);
+    for samples in [2, 4] {
+        let actual = check_horizon(Driver::Hardware, samples);
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_hierarchical_depth() {
     use std::ptr::null;
     let host = hidden_window();
