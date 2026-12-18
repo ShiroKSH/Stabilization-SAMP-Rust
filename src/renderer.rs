@@ -22,7 +22,7 @@ pub use pipeline::FixedBlend;
 use pipeline::Pipeline;
 pub use scene::{
     Anisotropy, Blend, Cull, Draw, Fog, FogCurve, FogDepth, Frame, IDENTITY, Matrix, MipFilter,
-    RasterState, Sampling, TextureLayer, TextureStage, Vertex, compose,
+    RasterState, Sampling, TextureLayer, TextureStage, TextureTransform, Vertex, compose,
 };
 use scene::{Commands, Instance};
 use target::{Stream, Target};
@@ -69,7 +69,7 @@ pub struct Renderer {
     white: Texture,
     commands: Commands,
     stream: Stream,
-    lights: lighting::LightStream,
+    parameters: lighting::ParameterStream,
     occlusion: occlusion::Filter,
     ambient: Option<horizon::Pass>,
     display: Option<display::Display>,
@@ -92,7 +92,7 @@ impl Renderer {
             white,
             commands: Commands::default(),
             stream: Stream::default(),
-            lights: Default::default(),
+            parameters: Default::default(),
             occlusion: Default::default(),
             ambient: None,
             display: None,
@@ -176,13 +176,7 @@ impl Renderer {
         sample: Option<&camera::Sample>,
     ) -> Result<FrameStats> {
         if frame.draws.len() > 262_144
-            || frame
-                .draws
-                .iter()
-                .filter_map(|d| d.lighting.as_ref())
-                .map(|l| l.rows.len())
-                .sum::<usize>()
-                > 1 << 22
+            || frame.draws.iter().map(Draw::parameter_rows).sum::<usize>() > 1 << 22
             || !frame
                 .clear
                 .iter()
@@ -236,9 +230,9 @@ impl Renderer {
         } else {
             None
         };
-        let lights = self
-            .lights
-            .fill(&self.assets.device, ctx, &self.commands.lights)?;
+        let parameters =
+            self.parameters
+                .fill(&self.assets.device, ctx, &self.commands.parameters)?;
         if let Some(src) = stream {
             self.occlusion.prepare(
                 &self.assets.device,
@@ -256,9 +250,9 @@ impl Renderer {
         self.target.bind(ctx, &frame.clear);
         if let Some(stream) = stream {
             self.pipeline.bind(ctx);
-            // SAFETY: the light table and normal buffers belong to this device.
+            // SAFETY: the parameter table and normal buffers belong to this device.
             unsafe {
-                ctx.VSSetShaderResources(0, Some(&[lights]));
+                ctx.VSSetShaderResources(0, Some(&[parameters]));
             }
             let strides = [
                 size_of::<Vertex>() as u32,

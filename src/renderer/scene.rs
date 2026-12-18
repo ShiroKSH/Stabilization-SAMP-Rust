@@ -182,12 +182,32 @@ pub struct TextureStage {
     pub(super) factor: [u8; 4],
 }
 
+/// Row-vector mapping from (u, v, 1) to (s, t, q). The pixel shader
+/// divides by q after interpolation, independently for each texture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextureTransform([[f32; 3]; 3]);
+impl TextureTransform {
+    pub fn new(rows: [[f32; 3]; 3]) -> windows::core::Result<Self> {
+        if !rows.iter().flatten().all(|v| v.is_finite()) || rows.iter().all(|row| row[2] == 0.) {
+            return Err(super::invalid("invalid texture transform"));
+        }
+        Ok(Self(rows))
+    }
+
+    fn append(self, parameters: &mut Vec<[f32; 4]>) {
+        for col in 0..3 {
+            parameters.push([self.0[0][col], self.0[1][col], self.0[2][col], 0.]);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TextureLayer {
     pub texture: Option<Texture>,
     pub stage: TextureStage,
     pub sampling: Sampling,
     pub uv1: bool,
+    pub uv_transform: Option<TextureTransform>,
 }
 
 fn same_texture(left: &Option<Texture>, right: &Option<Texture>) -> bool {
@@ -204,6 +224,7 @@ pub struct Draw {
     pub texture: Option<Texture>,
     pub stage: TextureStage,
     pub uv1: bool,
+    pub uv_transform: Option<TextureTransform>,
     pub detail: Option<TextureLayer>,
     pub world: Matrix,
     pub tint: [u8; 4],
@@ -220,6 +241,7 @@ impl Draw {
             texture: None,
             stage: TextureStage::default(),
             uv1: false,
+            uv_transform: None,
             detail: None,
             world: IDENTITY,
             tint: [255; 4],
@@ -229,6 +251,14 @@ impl Draw {
             fog: Fog::default(),
             lighting: None,
         }
+    }
+    fn detail_transform(&self) -> Option<TextureTransform> {
+        self.detail.as_ref().and_then(|d| d.uv_transform)
+    }
+    pub(super) fn parameter_rows(&self) -> usize {
+        self.lighting.as_ref().map_or(0, |light| light.rows.len())
+            + 3 * (usize::from(self.uv_transform.is_some())
+                + usize::from(self.detail_transform().is_some()))
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
         self.mesh.matches(&next.mesh)
@@ -392,7 +422,7 @@ pub(super) struct Group {
 pub(super) struct Commands {
     slots: Vec<Option<Instance>>,
     pub instances: Vec<Instance>,
-    pub lights: Vec<[f32; 4]>,
+    pub parameters: Vec<[f32; 4]>,
     pub groups: Vec<Group>,
 }
 impl Commands {
@@ -412,19 +442,34 @@ impl Commands {
         // SAFETY: all ranges fit both slices and project cannot unwind.
         let result = unsafe { pool.dispatch(n, 1024, project, std::ptr::from_ref(&job).cast()) };
         self.instances.clear();
-        self.lights.clear();
+        self.parameters.clear();
         self.groups.clear();
         for (index, slot) in self.slots.iter().enumerate() {
             let Some(instance) = slot else { continue };
             let base = self.instances.len() as u32;
             let mut item = *instance;
-            if let Some(light) = &frame.draws[index].lighting {
+            let draw = &frame.draws[index];
+            if let Some(light) = &draw.lighting {
                 // Row count is capped at 2^22. Reserve the high bits for
                 // calculated lighting and unlit vertex highlights.
-                item.light_base = self.lights.len() as u32
+                item.light_base = self.parameters.len() as u32
                     | (u32::from(light.shaded) << 31)
                     | (u32::from(light.vertex_specular) << 30);
-                self.lights.extend_from_slice(&light.rows);
+                self.parameters.extend_from_slice(&light.rows);
+            }
+            // Bits 0 and 1 choose the UV set. Bits 2 and 3 select matrices.
+            // Keep the row offset in the instance so compaction preserves it.
+            let detail = draw.detail_transform();
+            if draw.uv_transform.is_some() || detail.is_some() {
+                item.coords |= (self.parameters.len() as u32) << 4;
+                if let Some(matrix) = draw.uv_transform {
+                    item.coords |= 4;
+                    matrix.append(&mut self.parameters);
+                }
+                if let Some(matrix) = detail {
+                    item.coords |= 8;
+                    matrix.append(&mut self.parameters);
+                }
             }
             self.instances.push(item);
             // Only merge adjacent compatible draws. Preserve equal-depth ordering,

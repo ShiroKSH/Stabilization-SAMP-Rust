@@ -23,6 +23,7 @@ struct Pixel {
     float4 position : SV_Position;
     float4 color : COLOR0;
     float4 uv : TEXCOORD0;
+    float2 divisor : TEXCOORD1;
     nointerpolation float threshold : THRESHOLD;
     nointerpolation uint4 fogColor : HAZE0;
     nointerpolation uint depthType : HAZE1;
@@ -43,13 +44,13 @@ float visibility(uint mode, float2 curve, float depth) {
     return exp(mode == 2 ? -t : -t * t);
 }
 
-// One immutable block per lit instance. The first eleven rows provide eye
-// transforms and material values, followed by six rows per active light.
-Buffer<float4> lights : register(t0);
+// A shared vertex table stores eye transforms, material and lights, and
+// optional texture matrices. Each texture matrix occupies three rows.
+Buffer<float4> parameters : register(t0);
 
-float3 intoView(uint base, float4 value) {
-    return float3(dot(value, lights[base]), dot(value, lights[base + 1]),
-                  dot(value, lights[base + 2]));
+float3 applyRows(uint base, float4 value) {
+    return float3(dot(value, parameters[base]), dot(value, parameters[base + 1]),
+                  dot(value, parameters[base + 2]));
 }
 
 float4 sourceColor(uint sources, uint channel, float4 primary, float4 secondary, float4 fixedColor) {
@@ -63,16 +64,16 @@ float3 unitVector(float3 value) {
 }
 
 float4 illuminate(Input v, uint base, float4 secondary, out float3 shine) {
-    float3 pos = intoView(base, float4(v.position, 1));
-    float3 n = intoView(base + 3, float4(asfloat(v.normalColor.xyz), 0));
-    float4 global = lights[base + 6];
-    float4 ambient = lights[base + 8];
-    float4 emission = lights[base + 9];
+    float3 pos = applyRows(base, float4(v.position, 1));
+    float3 n = applyRows(base + 3, float4(asfloat(v.normalColor.xyz), 0));
+    float4 global = parameters[base + 6];
+    float4 ambient = parameters[base + 8];
+    float4 emission = parameters[base + 9];
     uint sources = (uint)ambient.a;
-    float4 body = sourceColor(sources, 1, v.color, secondary, lights[base + 7]);
+    float4 body = sourceColor(sources, 1, v.color, secondary, parameters[base + 7]);
     float3 environment = sourceColor(sources, 2, v.color, secondary, ambient).rgb;
     float3 sum = sourceColor(sources, 4, v.color, secondary, emission).rgb;
-    float4 gloss = lights[base + 10];
+    float4 gloss = parameters[base + 10];
     float3 reflectance = sourceColor(sources, 8, v.color, secondary, gloss).rgb;
     float3 viewer = (sources & 512) ? unitVector(-pos) : float3(0, 0, -1);
     shine = 0;
@@ -83,10 +84,10 @@ float4 illuminate(Input v, uint base, float4 secondary, out float3 shine) {
     [loop]
     for (uint i = 0; i < (uint)global.a; ++i) {
         uint at = base + 11 + i * 6;
-        float4 location = lights[at];
-        float4 axis = lights[at + 1];
-        float4 direct = lights[at + 2];
-        float4 indirect = lights[at + 3];
+        float4 location = parameters[at];
+        float4 axis = parameters[at + 1];
+        float4 direct = parameters[at + 2];
+        float4 indirect = parameters[at + 3];
         float3 toLight = -axis.xyz;
         float strength = 1;
         if (location.w > 0) {
@@ -94,7 +95,7 @@ float4 illuminate(Input v, uint base, float4 secondary, out float3 shine) {
             float d = length(delta);
             if (d > axis.w) continue;
             toLight = delta / max(d, 1e-15);
-            float4 falloff = lights[at + 4];
+            float4 falloff = parameters[at + 4];
             strength = rcp(max(dot(falloff.xyz, float3(1, d, d * d)), 1e-15));
             if (location.w > 1) {
                 float cosine = dot(-toLight, axis.xyz);
@@ -110,7 +111,7 @@ float4 illuminate(Input v, uint base, float4 secondary, out float3 shine) {
         if ((sources & 256) && lambert > 0) {
             float cosine = max(0, dot(n, unitVector(viewer + toLight)));
             float weight = gloss.w == 0 ? 1 : pow(cosine, gloss.w);
-            shine += strength * lights[at + 5].rgb * weight;
+            shine += strength * parameters[at + 5].rgb * weight;
         }
     }
     shine = saturate(shine * reflectance);
@@ -133,6 +134,19 @@ Pixel project(Input v) {
     p.color *= v.tint;
     p.uv.xy = (v.layer.z & 1) ? v.extraUV : v.uv;
     p.uv.zw = (v.layer.z & 2) ? v.extraUV : v.uv;
+    p.divisor = 1;
+    uint row = v.layer.z >> 4;
+    if (v.layer.z & 4) {
+        float3 mapped = applyRows(row, float4(p.uv.xy, 1, 0));
+        p.uv.xy = mapped.xy;
+        p.divisor.x = mapped.z;
+        row += 3;
+    }
+    if (v.layer.z & 8) {
+        float3 mapped = applyRows(row, float4(p.uv.zw, 1, 0));
+        p.uv.zw = mapped.xy;
+        p.divisor.y = mapped.z;
+    }
     p.detail = v.layer.xy;
     p.threshold = v.threshold;
     p.fogColor = v.fogColor;
@@ -144,7 +158,7 @@ Pixel project(Input v) {
         p.fogTerm = visibility(v.fogColor.w, v.curve, abs(dot(float4(v.position, 1), v.viewZ)));
     } else if (v.depthType == 5) {
         p.depthType = 3;
-        p.fogTerm = visibility(v.fogColor.w, v.curve, length(intoView(base, float4(v.position, 1))));
+        p.fogTerm = visibility(v.fogColor.w, v.curve, length(applyRows(base, float4(v.position, 1))));
     } else if (v.depthType == 6) {
         p.depthType = 3;
         p.fogTerm = secondary.a;
@@ -198,9 +212,9 @@ float4 evaluate(uint2 stage, float4 texel, float4 current, float4 vertex) {
 }
 
 float4 surface(Pixel p) : SV_Target {
-    float4 albedo = evaluate(p.stage, diffuse.Sample(linearWrap, p.uv.xy), p.color, p.color);
+    float4 albedo = evaluate(p.stage, diffuse.Sample(linearWrap, p.uv.xy / p.divisor.x), p.color, p.color);
 #ifdef TWO_STAGES
-    albedo = evaluate(p.detail, detailMap.Sample(detailSampler, p.uv.zw), albedo, p.color);
+    albedo = evaluate(p.detail, detailMap.Sample(detailSampler, p.uv.zw / p.divisor.y), albedo, p.color);
 #endif
     albedo.rgb = saturate(albedo.rgb + p.highlight);
     clip(albedo.a - p.threshold);

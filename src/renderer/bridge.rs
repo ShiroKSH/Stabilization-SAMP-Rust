@@ -483,6 +483,7 @@ unsafe extern "C" fn submit(input: *const Snapshot) -> i32 {
                 lighting: None,
                 stage: Default::default(),
                 uv1: false,
+                uv_transform: None,
                 detail: None,
             });
         }

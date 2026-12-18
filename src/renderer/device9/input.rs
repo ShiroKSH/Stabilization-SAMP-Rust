@@ -367,6 +367,7 @@ impl Packet {
         draw.texture = texture;
         draw.stage = self.material.base.stage;
         draw.uv1 = self.material.base.uv1;
+        draw.uv_transform = self.material.base.uv_transform;
         draw.detail = self
             .material
             .detail
@@ -376,6 +377,7 @@ impl Packet {
                 sampling: layer.sampling,
                 stage: layer.stage,
                 uv1: layer.uv1,
+                uv_transform: layer.uv_transform,
             });
         draw
     }

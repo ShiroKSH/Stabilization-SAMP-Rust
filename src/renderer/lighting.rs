@@ -62,8 +62,8 @@ struct Buffer {
     capacity: usize,
 }
 #[derive(Default)]
-pub(super) struct LightStream(Option<Buffer>);
-impl LightStream {
+pub(super) struct ParameterStream(Option<Buffer>);
+impl ParameterStream {
     pub fn fill(
         &mut self,
         device: &ID3D11Device,
@@ -74,7 +74,7 @@ impl LightStream {
             return Ok(None);
         }
         if rows.len() > 1 << 22 {
-            return Err(invalid("oversized light data"));
+            return Err(invalid("oversized vertex parameter table"));
         }
         if self.0.as_ref().is_none_or(|b| b.capacity < rows.len()) {
             let capacity = rows.len().next_power_of_two().max(64);
@@ -113,7 +113,7 @@ impl LightStream {
         let buffer = self
             .0
             .as_ref()
-            .ok_or_else(|| invalid("missing light buffer"))?;
+            .ok_or_else(|| invalid("missing vertex parameter buffer"))?;
         let mut dest = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: the current frame owns this discard mapping through Unmap.
         unsafe {

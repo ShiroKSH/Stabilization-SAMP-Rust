@@ -1,6 +1,6 @@
 use super::super::{
     Anisotropy, Blend, Cull, Fog, FogCurve, FogDepth, IDENTITY, Matrix, MipFilter, RasterState,
-    Sampling, TextureStage, compose, invalid,
+    Sampling, TextureStage, TextureTransform, compose, invalid,
 };
 use super::Batch;
 use super::textures::{Surface, capture};
@@ -34,12 +34,14 @@ pub(super) struct Layer {
     pub sampling: Sampling,
     pub stage: TextureStage,
     pub uv1: bool,
+    pub uv_transform: Option<TextureTransform>,
 }
 impl Layer {
     fn matches(&self, other: &Self) -> bool {
         self.sampling == other.sampling
             && self.stage == other.stage
             && self.uv1 == other.uv1
+            && self.uv_transform == other.uv_transform
             && match (&self.image, &other.image) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -214,6 +216,39 @@ fn texture(d: &IDirect3DDevice9, stage: u32) -> Result<Option<IDirect3DBaseTextu
     }
 }
 
+fn texture_transform(
+    d: &IDirect3DDevice9,
+    index: u32,
+    flags: u32,
+    world: bool,
+) -> Result<Option<TextureTransform>> {
+    if flags == D3DTTFF_DISABLE.0 as u32 {
+        return Ok(None);
+    }
+    let projected = flags & D3DTTFF_PROJECTED.0 as u32 != 0;
+    let components = flags & !(D3DTTFF_PROJECTED.0 as u32);
+    if !(2..=4).contains(&components) || (projected && (components == 2 || !world)) {
+        return Err(invalid("native texture coordinate transform"));
+    }
+    // Pretransformed XYZRHW vertices bypass the D3D9 transform stage.
+    if !world {
+        return Ok(None);
+    }
+    let m = transform(d, D3DTRANSFORMSTATETYPE(D3DTS_TEXTURE0.0 + index as i32))?;
+    // The FVF decoder admits two-component UVs. D3D9 supplies (u,v,1,0).
+    let matrix = std::array::from_fn(|r| {
+        let q = if projected {
+            m[r][components as usize - 1]
+        } else if r == 2 {
+            1.
+        } else {
+            0.
+        };
+        [m[r][0], m[r][1], q]
+    });
+    TextureTransform::new(matrix).map(Some)
+}
+
 fn stage_texture(
     d: &IDirect3DDevice9,
     batch: &mut Batch,
@@ -258,7 +293,6 @@ fn stage_texture(
     };
     let uv = stage(D3DTSS_TEXCOORDINDEX)?;
     if uv >= coords
-        || stage(D3DTSS_TEXTURETRANSFORMFLAGS)? != 0
         || sampler(D3DSAMP_MAXMIPLEVEL)? != 0
         || sampler(D3DSAMP_MIPMAPLODBIAS)? != 0
         || sampler(D3DSAMP_SRGBTEXTURE)? != 0
@@ -309,11 +343,13 @@ fn stage_texture(
     {
         sampling.anisotropy = batch.filtering;
     }
+    let uv_transform = texture_transform(d, index, stage(D3DTSS_TEXTURETRANSFORMFLAGS)?, world)?;
     Ok(Some(Layer {
         image: Some(capture(&base.cast()?, sampling.mip, batch)?),
         sampling,
         stage: operations,
         uv1: uv == 1,
+        uv_transform,
     }))
 }
 

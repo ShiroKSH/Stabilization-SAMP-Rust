@@ -842,6 +842,144 @@ pub fn last_texel(d: &IDirect3DDevice9, measure: bool) {
     }
 }
 
+pub fn texture_matrices(d: &IDirect3DDevice9, screen: bool) {
+    use std::ptr::{null, null_mut};
+    use windows::Win32::Foundation::RECT;
+    use windows_numerics::Matrix4x4;
+    let fan = [[-1f32, 1f32], [1., 1.], [1., -1.], [-1., -1.]].map(|[x, y]| {
+        let u = x * 0.5 + 0.5;
+        let v = 0.5 - y * 0.5;
+        let mut vertex = [x, y, 0.5, 1., u, v, 1. - v, u];
+        if screen {
+            vertex[0] = u * 128. - 0.5;
+            vertex[1] = v * 64. - 0.5;
+        } else {
+            vertex.copy_within(4..8, 3);
+        }
+        vertex
+    });
+    // Both layers use distinct channels so a wrong coordinate or divisor in
+    // either one can be detected independently in the final pixels.
+    unsafe {
+        let make = |shift: u32| {
+            let mut slot = None;
+            d.CreateTexture(
+                8,
+                8,
+                1,
+                0,
+                D3DFMT_A8R8G8B8,
+                D3DPOOL_MANAGED,
+                &mut slot,
+                null_mut(),
+            )
+            .unwrap();
+            let texture = slot.unwrap();
+            let mut map = D3DLOCKED_RECT::default();
+            texture.LockRect(0, &mut map, null(), 0).unwrap();
+            assert!(!map.pBits.is_null() && (32..=65536).contains(&map.Pitch));
+            for i in 0..64usize {
+                let color = 0xff000000 | (((1 + i as u32) * 3) << shift);
+                map.pBits
+                    .byte_add((i / 8) * map.Pitch as usize + 4 * (i % 8))
+                    .cast::<u32>()
+                    .write_unaligned(color);
+            }
+            texture.UnlockRect(0).unwrap();
+            texture
+        };
+        let a = make(16);
+        let b = make(8);
+        begin_native(d);
+        let pos = if screen { D3DFVF_XYZRHW } else { D3DFVF_XYZ };
+        d.SetFVF(pos | D3DFVF_TEX2).unwrap();
+        d.SetTexture(0, &a).unwrap();
+        d.SetTexture(1, &b).unwrap();
+        for stage in [0, 1] {
+            for state in [D3DTSS_COLORARG1, D3DTSS_ALPHAARG1] {
+                d.SetTextureStageState(stage, state, D3DTA_TEXTURE).unwrap();
+            }
+        }
+        d.SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADD.0 as u32)
+            .unwrap();
+        d.SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_CURRENT)
+            .unwrap();
+        d.SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)
+            .unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        let packed: Vec<_> = fan.iter().flat_map(|v| &v[..7]).copied().collect();
+        let (input, stride) = if screen {
+            (fan.as_ptr().cast(), 32)
+        } else {
+            (packed.as_ptr().cast(), 28)
+        };
+        for i in 0..8 {
+            for stage in [0, 1] {
+                let count = match (i, stage) {
+                    (0, _) | (1, 1) | (2, 0) => 0,
+                    (4, 0) | (6, 1) | (7, 0) if !screen => D3DTTFF_COUNT3.0 | D3DTTFF_PROJECTED.0,
+                    (5, 0) | (7, 1) if !screen => D3DTTFF_COUNT4.0 | D3DTTFF_PROJECTED.0,
+                    (6, 0) if !screen => D3DTTFF_COUNT3.0,
+                    _ => D3DTTFF_COUNT2.0,
+                };
+                let mut m = Matrix4x4 {
+                    M11: 0.75,
+                    M12: 0.25,
+                    M13: 0.38,
+                    M14: 0.33,
+                    M21: -0.125,
+                    M22: 0.875,
+                    M23: 0.27,
+                    M24: 0.16,
+                    M31: 0.03 + i as f32 * 0.13,
+                    M32: 0.21,
+                    M33: 0.86,
+                    M34: 0.72,
+                    M41: 0.35,
+                    M42: 0.15,
+                    M43: 0.42,
+                    M44: 1.,
+                };
+                if stage == 1 {
+                    m.M11 = 0.;
+                    m.M12 = 1.;
+                    m.M21 = -1.;
+                    m.M22 = 0.;
+                    m.M32 = 0.33;
+                }
+                d.SetTransform(
+                    if stage == 0 {
+                        D3DTS_TEXTURE0
+                    } else {
+                        D3DTS_TEXTURE1
+                    },
+                    &m,
+                )
+                .unwrap();
+                d.SetTextureStageState(
+                    stage,
+                    D3DTSS_TEXCOORDINDEX,
+                    if i == 3 { 1 - stage } else { stage },
+                )
+                .unwrap();
+                d.SetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, count as u32)
+                    .unwrap();
+            }
+            d.SetScissorRect(&RECT {
+                left: i * 16,
+                top: 0,
+                right: (i + 1) * 16,
+                bottom: 64,
+            })
+            .unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, input, stride)
+                .unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    }
+}
+
 pub fn layered_materials(d: &IDirect3DDevice9) {
     use windows::Win32::Foundation::RECT;
     let fan = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
