@@ -4,14 +4,29 @@ mod callers;
 pub(crate) mod threads;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+const SOURCES: usize = 16;
+static NEXT_SOURCE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static SOURCE: usize = NEXT_SOURCE.fetch_add(1, Relaxed) % SOURCES;
+}
+
+// Keep frequent short transforms on separate cache lines. After wraparound
+// two threads may share a line, so the counters always remain atomic.
+#[repr(align(64))]
 #[derive(Default)]
-pub struct Counters {
+pub(crate) struct Traffic {
     points: AtomicU32,
     directions: AtomicU32,
     largest: AtomicU32,
-    short: AtomicU64,
+    short: [[AtomicU32; 32]; 2],
+    carried: AtomicU64,
     native: AtomicU32,
     local: AtomicU64,
+}
+
+#[derive(Default)]
+pub struct Counters {
+    traffic: [Traffic; SOURCES],
     parallel: AtomicU32,
     bursts: AtomicU32,
     elements: AtomicU64,
@@ -36,35 +51,49 @@ pub struct Sample {
     pub peak: u32,
 }
 impl Counters {
+    #[inline]
+    fn current(&self) -> &Traffic {
+        &self.traffic[SOURCE.with(|s| *s)]
+    }
+
     pub fn call(&self, count: u32, position: bool) {
+        self.begin(count, position);
+    }
+
+    // One increment accounts for the call, length and transform type.
+    // Derive element counts and maxima when sampling, outside the hot path.
+    #[cfg(any(test, target_arch = "x86"))]
+    #[inline]
+    pub(crate) fn tiny(&self, count: usize, position: bool) {
+        let line = self.current();
+        if line.short[usize::from(!position)][count].fetch_add(1, Relaxed) == u32::MAX {
+            // A long sampling interval can contain more than 2^32 calls.
+            // Keep the 64-bit element count even when the call count wraps.
+            line.carried.fetch_add((count as u64) << 32, Relaxed);
+            line.largest.fetch_max(count as u32, Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn begin(&self, count: u32, position: bool) -> &Traffic {
+        let line = self.current();
         let key = if position {
-            &self.points
+            &line.points
         } else {
-            &self.directions
+            &line.directions
         };
         key.fetch_add(1, Relaxed);
-        if count > self.largest.load(Relaxed) {
-            self.largest.fetch_max(count, Relaxed);
+        if count > line.largest.load(Relaxed) {
+            line.largest.fetch_max(count, Relaxed);
         }
+        line
     }
     pub(crate) fn burst(&self) {
         self.bursts.fetch_add(1, Relaxed);
     }
-    #[cfg(any(test, target_arch = "x86"))]
-    pub(crate) fn local(&self, n: u32) {
-        if n < 32 {
-            self.short.fetch_add(u64::from(n), Relaxed);
-        } else {
-            self.local.fetch_add(u64::from(n), Relaxed);
-        }
-    }
-    #[cfg(any(test, target_arch = "x86"))]
-    pub(crate) fn native(&self) {
-        self.native.fetch_add(1, Relaxed);
-    }
     pub fn record(&self, r: Report) {
         if !r.scheduled {
-            self.local.fetch_add(r.items as u64, Relaxed);
+            self.current().local.fetch_add(r.items as u64, Relaxed);
             return;
         }
         self.parallel.fetch_add(1, Relaxed);
@@ -78,24 +107,116 @@ impl Counters {
     }
     pub(crate) fn sample_by_caller(&self) -> (Sample, callers::Breakdown) {
         let by_caller = self.helpers.drain();
-        let short = self.short.swap(0, Relaxed);
-        let sample = Sample {
-            points: self.points.swap(0, Relaxed),
-            directions: self.directions.swap(0, Relaxed),
-            largest: self.largest.swap(0, Relaxed),
-            short,
-            native: self.native.swap(0, Relaxed),
-            local: self.local.swap(0, Relaxed) + short,
+        let mut sample = Sample {
             parallel: self.parallel.swap(0, Relaxed),
             bursts: self.bursts.swap(0, Relaxed),
             elements: self.elements.swap(0, Relaxed),
             helpers: by_caller.total(),
             mask: self.cpu.swap(0, Relaxed),
             peak: self.peak.swap(0, Relaxed),
+            ..Default::default()
         };
+        for line in &self.traffic {
+            sample.points = sample.points.wrapping_add(line.points.swap(0, Relaxed));
+            sample.directions = sample
+                .directions
+                .wrapping_add(line.directions.swap(0, Relaxed));
+            sample.largest = sample.largest.max(line.largest.swap(0, Relaxed));
+            sample.native = sample.native.wrapping_add(line.native.swap(0, Relaxed));
+            sample.short += line.carried.swap(0, Relaxed);
+            for (bins, calls) in line
+                .short
+                .iter()
+                .zip([&mut sample.points, &mut sample.directions])
+            {
+                for (n, bin) in bins.iter().enumerate() {
+                    let value = bin.swap(0, Relaxed);
+                    if value != 0 {
+                        *calls = calls.wrapping_add(value);
+                        sample.short += u64::from(value) * n as u64;
+                        sample.largest = sample.largest.max(n as u32);
+                    }
+                }
+            }
+            sample.local += line.local.swap(0, Relaxed);
+        }
+        sample.local += sample.short;
         (sample, by_caller)
     }
 }
+#[cfg(any(test, target_arch = "x86"))]
+impl Traffic {
+    #[inline]
+    pub(crate) fn local(&self, n: u32) {
+        self.local.fetch_add(u64::from(n), Relaxed);
+    }
+
+    pub(crate) fn native(&self) {
+        self.native.fetch_add(1, Relaxed);
+    }
+}
+
+#[test]
+fn short_totals_survive_a_full_bin() {
+    let stats = Counters::default();
+    stats.current().short[0][31].store(u32::MAX, Relaxed);
+    stats.tiny(31, true);
+    stats.tiny(3, false);
+    let sample = stats.sample();
+    assert_eq!(
+        (sample.points, sample.directions, sample.largest),
+        (0, 1, 31)
+    );
+    assert_eq!(sample.short, (31u64 << 32) + 3);
+    assert_eq!(sample.local, sample.short);
+    assert_eq!(stats.sample().short, 0);
+}
+
+#[test]
+fn shared_lines_and_concurrent_sampling_preserve_totals() {
+    let counters = Counters::default();
+    let mut total = Sample::default();
+    let mut drain = || {
+        let part = counters.sample();
+        total.points += part.points;
+        total.directions += part.directions;
+        total.native += part.native;
+        total.short += part.short;
+        total.local += part.local;
+        total.largest = total.largest.max(part.largest);
+    };
+    const WRITERS: usize = SOURCES + 3;
+    const RUNS: u32 = 4096;
+    let start = std::sync::Barrier::new(WRITERS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..RUNS {
+                        counters.tiny(7, true);
+                        counters.begin(129, false).local(129);
+                        counters.begin(0, true).native();
+                    }
+                })
+            })
+            .collect();
+        while workers.iter().any(|w| !w.is_finished()) {
+            drain();
+            std::thread::yield_now();
+        }
+    });
+    drain();
+    let batches = WRITERS as u32 * RUNS;
+    assert_eq!(total.points, 2 * batches);
+    assert_eq!(total.directions, batches);
+    assert_eq!(total.native, batches);
+    assert_eq!(total.short, u64::from(batches) * 7);
+    assert_eq!(total.local, u64::from(batches) * 136);
+    assert_eq!(total.largest, 129);
+    assert_eq!(counters.sample().local, 0);
+}
+
 impl std::fmt::Display for Sample {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(

@@ -352,8 +352,7 @@ fn active_samples_keep_separate_process_and_helper_counters() {
         stats: Default::default(),
     };
     let mut read = intervals(Ok(&engine));
-    engine.stats.call(3, true);
-    engine.stats.local(3);
+    engine.stats.tiny(3, true);
     let first = read();
     assert!(first.starts_with("points=1 directions=0 max_batch=3 local_elements=3"));
     for field in [

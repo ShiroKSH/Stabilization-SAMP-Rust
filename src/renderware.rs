@@ -62,9 +62,8 @@ impl Engine {
         let is_point = which == Kind::Position;
         #[cfg(target_arch = "x86")]
         crate::game_device::defer_on_owner();
-        self.stats.call(n.max(0) as u32, is_point);
         if n <= 0 || !compatible(dst.addr(), src.addr(), mat.addr(), n as usize) {
-            self.stats.native();
+            self.stats.begin(n.max(0) as u32, is_point).native();
             // SAFETY: delegate unchanged to the original ABI, including unusual aliasing.
             return unsafe { (self.fallback[usize::from(!is_point)])(dst, src, n, mat) };
         }
@@ -80,11 +79,18 @@ impl Engine {
             }))
         };
         let count = n as usize;
+        if count < 32 && count < self.cutoff {
+            self.stats.tiny(count, is_point);
+            // SAFETY: compatibility and matrix bounds were checked above.
+            unsafe { crate::geometry::local(frame, which, src, dst, count) };
+            return dst;
+        }
+        let traffic = self.stats.begin(count as u32, is_point);
         let calculate = |threshold| {
             // SAFETY: both paths complete before the engine reuses either buffer.
             if count < threshold {
                 unsafe { crate::geometry::local(frame, which, src, dst, count) };
-                self.stats.local(count as u32);
+                traffic.local(count as u32);
                 false
             } else {
                 let report = unsafe {
@@ -235,6 +241,85 @@ mod tests {
         assert_eq!(snapshot.elements, 200006);
         assert_eq!(LIVE.get().unwrap().stats.sample().parallel, 0);
     }
+    #[test]
+    #[ignore = "throughput of short callbacks from one and three simultaneous producers"]
+    fn short_renderware_sources() {
+        use std::{hint::black_box, sync::Barrier, time::Instant};
+        let engine = Engine {
+            pool: Executor::new(7).unwrap().into(),
+            cutoff: 65536,
+            burst: 8192,
+            fallback: [original as Native; 2],
+            stats: Default::default(),
+        };
+        let matrix = [
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 1., 2., 3., 0.,
+        ];
+        for sources in [1, 3] {
+            for sizes in [[1, 3, 7, 31], [32, 63, 128, 191]] {
+                let calls = 240_000;
+                let start = Barrier::new(sources);
+                let elapsed = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..sources)
+                        .map(|id| {
+                            let (start, engine) = (&start, &engine);
+                            scope.spawn(move || {
+                                let input = [[4., 7., 8.]; 191];
+                                let mut output = [[0.; 3]; 191];
+                                let kind = if id == 1 {
+                                    Kind::Direction
+                                } else {
+                                    Kind::Position
+                                };
+                                start.wait();
+                                let now = Instant::now();
+                                for i in 0..calls {
+                                    let size = sizes[i % 4];
+                                    // SAFETY: disjoint arrays are private to each producer.
+                                    unsafe {
+                                        engine.process(
+                                            kind,
+                                            black_box(output.as_mut_ptr()),
+                                            black_box(input.as_ptr()),
+                                            size,
+                                            black_box(matrix.as_ptr()),
+                                        );
+                                    }
+                                }
+                                let duration = now.elapsed();
+                                let expected = if id == 1 { [4., 7., 8.] } else { [5., 9., 11.] };
+                                assert!(output[..sizes[3] as usize].iter().all(|v| *v == expected));
+                                duration
+                            })
+                        })
+                        .collect();
+                    workers
+                        .into_iter()
+                        .map(|w| w.join().unwrap())
+                        .max()
+                        .unwrap()
+                });
+                let stats = engine.stats.sample();
+                let total = sources * calls;
+                let count = sizes.into_iter().sum::<i32>() as u64 * (total / 4) as u64;
+                assert_eq!(stats.points + stats.directions, total as u32);
+                assert_eq!(
+                    stats.directions,
+                    if sources == 1 { 0 } else { calls as u32 }
+                );
+                assert_eq!(stats.largest, sizes[3] as u32);
+                assert_eq!(stats.local, count);
+                assert_eq!(stats.short, if sizes[0] < 32 { count } else { 0 });
+                assert_eq!((stats.parallel, stats.native), (0, 0));
+                println!(
+                    "short sources={sources} max={} calls={total} us={}",
+                    sizes[3],
+                    elapsed.as_micros()
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "throughput and accounting under concurrent in-place and disjoint transforms"]
     fn three_renderware_sources_share_helpers() {
