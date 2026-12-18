@@ -1,7 +1,7 @@
 //! An owned Direct3D 9 front end. All dispatch slots use the SDK types. The
 //! host chooses this interface explicitly. The original device is never edited.
 #![allow(non_snake_case)]
-use super::{Device, RawDraw};
+use super::{Device, RawDraw, buffers};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -102,8 +102,6 @@ plain {
     CreateTexture(a: u32, b: u32, c: u32, d: u32, e: D3DFORMAT, f: D3DPOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
     CreateVolumeTexture(a: u32, b: u32, c: u32, d: u32, e: u32, f: D3DFORMAT, g: D3DPOOL, h: *mut *mut c_void, i: *mut HANDLE) -> HRESULT;
     CreateCubeTexture(a: u32, b: u32, c: u32, d: D3DFORMAT, e: D3DPOOL, f: *mut *mut c_void, g: *mut HANDLE) -> HRESULT;
-    CreateVertexBuffer(a: u32, b: u32, c: u32, d: D3DPOOL, e: *mut *mut c_void, f: *mut HANDLE) -> HRESULT;
-    CreateIndexBuffer(a: u32, b: u32, c: D3DFORMAT, d: D3DPOOL, e: *mut *mut c_void, f: *mut HANDLE) -> HRESULT;
     CreateRenderTarget(a: u32, b: u32, c: D3DFORMAT, d: D3DMULTISAMPLE_TYPE, e: u32, f: BOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
     CreateDepthStencilSurface(a: u32, b: u32, c: D3DFORMAT, d: D3DMULTISAMPLE_TYPE, e: u32, f: BOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
     CreateOffscreenPlainSurface(a: u32, b: u32, c: D3DFORMAT, d: D3DPOOL, e: *mut *mut c_void, f: *mut HANDLE) -> HRESULT;
@@ -156,12 +154,8 @@ plain {
     GetVertexShaderConstantI(a: u32, b: *mut i32, c: u32) -> HRESULT;
     SetVertexShaderConstantB(a: u32, b: *const BOOL, c: u32) -> HRESULT;
     GetVertexShaderConstantB(a: u32, b: *mut BOOL, c: u32) -> HRESULT;
-    SetStreamSource(a: u32, b: *mut c_void, c: u32, d: u32) -> HRESULT;
-    GetStreamSource(a: u32, b: *mut *mut c_void, c: *mut u32, d: *mut u32) -> HRESULT;
     SetStreamSourceFreq(a: u32, b: u32) -> HRESULT;
     GetStreamSourceFreq(a: u32, b: *mut u32) -> HRESULT;
-    SetIndices(a: *mut c_void) -> HRESULT;
-    GetIndices(a: *mut *mut c_void) -> HRESULT;
     CreatePixelShader(a: *const u32, b: *mut *mut c_void) -> HRESULT;
     SetPixelShader(a: *mut c_void) -> HRESULT;
     GetPixelShader(a: *mut *mut c_void) -> HRESULT;
@@ -189,12 +183,18 @@ barrier {
     GetDepthStencilSurface(a: *mut *mut c_void) -> HRESULT;
     BeginStateBlock() -> HRESULT;
     SetSoftwareVertexProcessing(a: BOOL) -> HRESULT;
-    ProcessVertices(a: u32, b: u32, c: u32, d: *mut c_void, e: *mut c_void, f: u32) -> HRESULT;
     DrawRectPatch(a: u32, b: *const f32, c: *const D3DRECTPATCH_INFO) -> HRESULT;
     DrawTriPatch(a: u32, b: *const f32, c: *const D3DTRIPATCH_INFO) -> HRESULT;
     CreateQuery(a: D3DQUERYTYPE, b: *mut *mut c_void) -> HRESULT;
 }
 special {
+    CreateVertexBuffer;
+    CreateIndexBuffer;
+    SetStreamSource;
+    GetStreamSource;
+    SetIndices;
+    GetIndices;
+    ProcessVertices;
     BeginScene;
     EndScene;
     Clear;
@@ -340,6 +340,114 @@ unsafe extern "system" fn DrawIndexedPrimitiveUP(
                 )
             }
         }
+    }
+}
+
+macro_rules! create_buffer {
+    ($name:ident,$arg:ty,$wrap:ident) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            len: u32,
+            usage: u32,
+            fmt: $arg,
+            pool: D3DPOOL,
+            out: *mut *mut c_void,
+            shared: *mut HANDLE,
+        ) -> HRESULT {
+            // SAFETY: the original factory owns parameter validation. Only replace
+            // successful local results, leaving shared or external buffers native.
+            unsafe {
+                let native = &(*this.cast::<Device>()).native;
+                let hr =
+                    (native.vtable().$name)(native.as_raw(), len, usage, fmt, pool, out, shared);
+                if hr.is_ok() && usage & D3DUSAGE_WRITEONLY as u32 != 0 && shared.is_null() {
+                    buffers::$wrap(this, len, out);
+                }
+                hr
+            }
+        }
+    };
+}
+create_buffer!(CreateVertexBuffer, u32, vertex_buffer);
+create_buffer!(CreateIndexBuffer, D3DFORMAT, index_buffer);
+
+unsafe extern "system" fn SetStreamSource(
+    this: *mut c_void,
+    stream: u32,
+    source: *mut c_void,
+    offset: u32,
+    stride: u32,
+) -> HRESULT {
+    unsafe {
+        let d = &(*this.cast::<Device>()).native;
+        let source = match buffers::vertex_native(source, false) {
+            Ok(p) => p,
+            Err(e) => return e.code(),
+        };
+        (d.vtable().SetStreamSource)(d.as_raw(), stream, source, offset, stride)
+    }
+}
+unsafe extern "system" fn GetStreamSource(
+    this: *mut c_void,
+    stream: u32,
+    out: *mut *mut c_void,
+    offset: *mut u32,
+    stride: *mut u32,
+) -> HRESULT {
+    unsafe {
+        let device = &*this.cast::<Device>();
+        let d = &device.native;
+        let hr = (d.vtable().GetStreamSource)(d.as_raw(), stream, out, offset, stride);
+        if hr.is_ok() {
+            device.buffers.wrap_result::<IDirect3DVertexBuffer9>(out)
+        }
+        hr
+    }
+}
+unsafe extern "system" fn SetIndices(this: *mut c_void, source: *mut c_void) -> HRESULT {
+    unsafe {
+        let d = &(*this.cast::<Device>()).native;
+        let source = match buffers::index_native(source, false) {
+            Ok(p) => p,
+            Err(e) => return e.code(),
+        };
+        (d.vtable().SetIndices)(d.as_raw(), source)
+    }
+}
+unsafe extern "system" fn GetIndices(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        let device = &*this.cast::<Device>();
+        let d = &device.native;
+        let hr = (d.vtable().GetIndices)(d.as_raw(), out);
+        if hr.is_ok() {
+            device.buffers.wrap_result::<IDirect3DIndexBuffer9>(out)
+        }
+        hr
+    }
+}
+
+unsafe extern "system" fn ProcessVertices(
+    this: *mut c_void,
+    source: u32,
+    start: u32,
+    count: u32,
+    buffer: *mut c_void,
+    declaration: *mut c_void,
+    flags: u32,
+) -> HRESULT {
+    // SAFETY: the device can overwrite vertices without a CPU Lock, so the
+    // old staging bytes must no longer be used to prepare a future frame.
+    unsafe {
+        let device = &*this.cast::<Device>();
+        if let Err(e) = device.fallback() {
+            return e.code();
+        }
+        let d = &device.native;
+        let dest = match buffers::vertex_native(buffer, true) {
+            Ok(p) => p,
+            Err(e) => return e.code(),
+        };
+        (d.vtable().ProcessVertices)(d.as_raw(), source, start, count, dest, declaration, flags)
     }
 }
 unsafe extern "system" fn DrawPrimitive(

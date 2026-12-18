@@ -1,12 +1,12 @@
-use super::super::d3d9::{Indices, Stream};
+use super::super::d3d9::{Channels, Indices, Stream};
 use super::super::{Assets, Draw, Mesh, Texture};
 use super::state::{Bone, Material};
-use super::{Executor, invalid};
+use super::{Device, Executor, invalid};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D9::*;
-use windows::core::Result;
+use windows::core::{Interface, Result};
 
 pub(super) enum RawDraw {
     Immediate {
@@ -32,6 +32,7 @@ pub(super) struct Packet {
 
 #[derive(Hash, Eq, PartialEq)]
 pub(super) struct Geometry {
+    channels: Channels,
     palette: Vec<Bone>,
     kind: i32,
     fvf: u32,
@@ -109,28 +110,19 @@ unsafe fn copy_input(ptr: *const c_void, offset: u32, bytes: u32) -> Result<Vec<
     )
 }
 
-fn readable(usage: u32) -> Result<()> {
-    if usage & (D3DUSAGE_WRITEONLY as u32) != 0 {
-        return Err(invalid("write-only D3D9 buffer"));
-    }
-    Ok(())
-}
-fn bound_indices(
-    device: &IDirect3DDevice9,
-    start: u32,
-    n: u32,
-    min: u32,
-    count: u32,
-) -> Result<Vec<u32>> {
+fn bound_indices(device: &Device, start: u32, n: u32, min: u32, count: u32) -> Result<Vec<u32>> {
     // SAFETY: verify the exact byte range and usage before a read-only lock.
     // Always unlock, including on invalid input.
     unsafe {
-        let ib = device.GetIndices()?;
+        let ib = device.native.GetIndices()?;
         let mut desc = D3DINDEXBUFFER_DESC::default();
         ib.GetDesc(&mut desc)?;
-        readable(desc.Usage)?;
         let width = index_size(desc.Format)?;
         let (offset, size) = checked_range(start, n, width, 0, desc.Size)?;
+        if desc.Usage & D3DUSAGE_WRITEONLY as u32 != 0 {
+            let data = device.buffers.snapshot(ib.as_raw(), offset, size)?;
+            return unpack_indices(&data, width, min, count);
+        }
         let mut buffer = null_mut();
         ib.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
         let data = copy_input(buffer, 0, size);
@@ -139,25 +131,24 @@ fn bound_indices(
     }
 }
 
-fn bound_vertices(
-    device: &IDirect3DDevice9,
-    start: u32,
-    count: u32,
-    expected: u32,
-) -> Result<Vec<u8>> {
+fn bound_vertices(device: &Device, start: u32, count: u32, expected: u32) -> Result<Vec<u8>> {
     // SAFETY: never request data from an instanced, write-only or partial stream.
     unsafe {
         let (mut vertex, mut base, mut stride, mut frequency) = (None, 0, 0, 0);
-        device.GetStreamSourceFreq(0, &mut frequency)?;
-        device.GetStreamSource(0, &mut vertex, &mut base, &mut stride)?;
+        device.native.GetStreamSourceFreq(0, &mut frequency)?;
+        device
+            .native
+            .GetStreamSource(0, &mut vertex, &mut base, &mut stride)?;
         if stride != expected || frequency != 1 {
             return Err(invalid("nonstandard vertex stream"));
         }
         let vb = vertex.ok_or_else(|| invalid("missing vertex buffer"))?;
         let mut desc = D3DVERTEXBUFFER_DESC::default();
         vb.GetDesc(&mut desc)?;
-        readable(desc.Usage)?;
         let (offset, size) = checked_range(start, count, stride, base, desc.Size)?;
+        if desc.Usage & D3DUSAGE_WRITEONLY as u32 != 0 {
+            return device.buffers.snapshot(vb.as_raw(), offset, size);
+        }
         let mut buffer = null_mut();
         vb.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
         let data = copy_input(buffer, 0, size);
@@ -173,7 +164,7 @@ impl RawDraw {
             Self::Bound { .. } => None,
         }
     }
-    pub unsafe fn capture(self, device: &IDirect3DDevice9, material: Material) -> Result<Packet> {
+    pub unsafe fn capture(self, device: &Device, material: Material) -> Result<Packet> {
         let stride = material.stride;
         let (kind, n, data, indices) = match self {
             Self::Immediate {
@@ -231,10 +222,11 @@ impl RawDraw {
         };
         // SAFETY: this snapshot stays on the owning device thread. If a later
         // unsupported command occurs, restore it before replaying this packet.
-        let state = unsafe { device.CreateStateBlock(D3DSBT_ALL)? };
+        let state = unsafe { device.native.CreateStateBlock(D3DSBT_ALL)? };
         Ok(Packet {
             geometry: Arc::new(Geometry {
-                palette: material.palette(device, &data)?,
+                channels: material.channels,
+                palette: material.palette(&device.native, &data)?,
                 kind: kind.0,
                 fvf: material.fvf,
                 n,
@@ -267,7 +259,9 @@ impl Geometry {
                 Indices::Long(&self.indices)
             },
         };
-        stream.upload(assets, pool).map(|(mesh, _)| mesh)
+        stream
+            .upload_fields(assets, pool, Some(self.channels))
+            .map(|(mesh, _)| mesh)
     }
 }
 impl Packet {

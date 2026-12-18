@@ -7,6 +7,7 @@ use windows::core::{IUnknown, Interface, Result};
 use windows_numerics::Matrix4x4;
 
 pub(super) struct Material {
+    pub channels: super::super::d3d9::Channels,
     skin: Option<Skin>,
     pub fvf: u32,
     pub stride: u32,
@@ -324,15 +325,13 @@ impl Material {
 
     pub fn read(
         d: &IDirect3DDevice9,
+        input: super::declaration::Input,
         extent: [u32; 2],
         count: u32,
         available: usize,
         cleared_depth: bool,
     ) -> Result<Self> {
-        let mut fvf = 0;
-        unsafe {
-            d.GetFVF(&mut fvf)?;
-        }
+        let fvf = input.fvf;
         let position = fvf & D3DFVF_POSITION_MASK;
         let screen = position == D3DFVF_XYZRHW;
         let slots = match position {
@@ -351,16 +350,10 @@ impl Material {
                 | D3DFVF_NORMAL
                 | D3DFVF_LASTBETA_UBYTE4)
             != 0
-            || fvf & D3DFVF_DIFFUSE == 0
             || (screen && fvf & D3DFVF_NORMAL != 0)
         {
             return Err(invalid("unsupported vertex declaration"));
         }
-        let stride = 16
-            + 4 * slots
-            + 4 * u32::from(screen)
-            + 12 * u32::from(fvf & D3DFVF_NORMAL != 0)
-            + 8 * u32::from(coords);
         no_shaders(d)?;
         let get = |p| -> Result<u32> {
             let mut value = 0;
@@ -444,8 +437,9 @@ impl Material {
         };
         Ok(Self {
             skin,
+            channels: input.channels,
             fvf,
-            stride,
+            stride: input.stride,
             world,
             blend,
             cutoff,

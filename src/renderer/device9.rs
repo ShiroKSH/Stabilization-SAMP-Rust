@@ -1,6 +1,8 @@
 //! A host-owned IDirect3DDevice9 interface for applications submitting ordinary
 //! D3D9 calls. Supported frames feed the Rust renderer at Present. A native
 //! barrier replays earlier packets on the original device before forwarding.
+mod buffers;
+mod declaration;
 pub mod host;
 mod input;
 mod interface;
@@ -46,6 +48,7 @@ struct State {
     #[cfg(target_arch = "x86")]
     game: Option<Arc<crate::game_device::Metrics>>,
     cache: resources::Cache,
+    layout: declaration::Cache,
     pool: Arc<Executor>,
     assets: Assets,
     worker: Option<RenderWorker>,
@@ -65,6 +68,7 @@ struct Device {
     owner: u32,
     state: RefCell<State>,
     native: IDirect3DDevice9,
+    buffers: buffers::Registry,
 }
 
 /// Pass device() to the owner of the drawing commands instead of passing the
@@ -137,6 +141,7 @@ impl Adapter {
             #[cfg(target_arch = "x86")]
             game: None,
             cache: Default::default(),
+            layout: Default::default(),
             pool,
             assets,
             worker: Some(worker),
@@ -154,6 +159,7 @@ impl Adapter {
             owner: unsafe { GetCurrentThreadId() },
             state: RefCell::new(state),
             native: native.clone(),
+            buffers: Default::default(),
         });
         // SAFETY: Device begins with a static SDK-typed vtable. Its single initial
         // COM reference is transferred into the wrapper and reclaimed by Release.
@@ -228,6 +234,7 @@ impl State {
         }
     }
     fn stop(&mut self) {
+        self.layout = Default::default();
         self.closing = true;
         if let Some(worker) = &self.worker {
             worker.close();
@@ -356,21 +363,28 @@ impl Device {
         }
         let immediate = raw.immediate();
         let available = CAPTURE_BYTES - batch.bytes;
-        let result = Material::read(
-            &self.native,
-            state.size,
-            state.samples,
-            available,
-            batch.depth,
-        )
-        .and_then(|material| unsafe { raw.capture(&self.native, material) })
-        .and_then(|packet| {
-            if packet.bytes() > available {
-                Err(invalid("draw exceeds frame budget"))
-            } else {
-                Ok(packet)
-            }
-        });
+        let depth = batch.depth;
+        let result = state
+            .layout
+            .read(&self.native)
+            .and_then(|input| {
+                Material::read(
+                    &self.native,
+                    input,
+                    state.size,
+                    state.samples,
+                    available,
+                    depth,
+                )
+            })
+            .and_then(|material| unsafe { raw.capture(self, material) })
+            .and_then(|packet| {
+                if packet.bytes() > available {
+                    Err(invalid("draw exceeds frame budget"))
+                } else {
+                    Ok(packet)
+                }
+            });
         let packet = match result {
             Ok(packet) => packet,
             Err(error) => {

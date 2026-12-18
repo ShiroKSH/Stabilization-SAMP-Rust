@@ -69,10 +69,15 @@ enum Position {
     Screen([f32; 2]),
     Skin { weights: usize, indexed: bool },
 }
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(super) struct Channels {
+    pub position: usize,
+    pub diffuse: Option<usize>,
+    pub uv: Option<usize>,
+}
 struct Layout {
     position: Position,
-    diffuse: Option<usize>,
-    uv: Option<usize>,
+    fields: Channels,
 }
 impl Layout {
     fn parse(source: &Stream<'_>) -> Result<Self> {
@@ -139,15 +144,19 @@ impl Layout {
         }
         Ok(Self {
             position,
-            diffuse,
-            uv,
+            fields: Channels {
+                position: 0,
+                diffuse,
+                uv,
+            },
         })
     }
 
     fn unpack(&self, data: &[u8], palette: &[Matrix]) -> Option<Vertex> {
         let word = |i: usize| [data[i], data[i + 1], data[i + 2], data[i + 3]];
         let scalar = |i| f32::from_le_bytes(word(i));
-        let p = [scalar(0), scalar(4), scalar(8)];
+        let at = self.fields.position;
+        let p = [scalar(at), scalar(at + 4), scalar(at + 8)];
         let mut v = Vertex {
             position: p,
             ..Vertex::default()
@@ -156,7 +165,7 @@ impl Layout {
             Position::Object => (),
             Position::Screen([x, y]) => {
                 v.position = [(p[0] + 0.5) * x - 1., (p[1] + 0.5) * y + 1., p[2]];
-                v.rhw = scalar(12);
+                v.rhw = scalar(at + 12);
             }
             Position::Skin { weights, indexed } => {
                 let bones = if indexed {
@@ -190,11 +199,11 @@ impl Layout {
                 }
             }
         }
-        if let Some(i) = self.diffuse {
+        if let Some(i) = self.fields.diffuse {
             let [b, g, r, a] = word(i);
             v.rgba = [r, g, b, a];
         }
-        if let Some(i) = self.uv {
+        if let Some(i) = self.fields.uv {
             v.uv = [scalar(i), scalar(i + 4)];
         }
         Some(v)
@@ -226,7 +235,31 @@ unsafe fn decode(context: *const c_void, range: Range<usize>) {
 
 impl Stream<'_> {
     pub fn upload(&self, assets: &Assets, pool: &Executor) -> Result<(Mesh, Report)> {
-        let layout = Layout::parse(self)?;
+        self.upload_fields(assets, pool, None)
+    }
+
+    pub(super) fn upload_fields(
+        &self,
+        assets: &Assets,
+        pool: &Executor,
+        channels: Option<Channels>,
+    ) -> Result<(Mesh, Report)> {
+        let mut layout = Layout::parse(self)?;
+        if let Some(fields) = channels {
+            let size = if matches!(layout.position, Position::Screen(_)) {
+                16
+            } else {
+                12
+            };
+            if (matches!(layout.position, Position::Skin { .. }) && fields.position != 0)
+                || fields.position > self.stride - size
+                || fields.diffuse.is_some_and(|i| i > self.stride - 4)
+                || fields.uv.is_some_and(|i| i > self.stride - 8)
+            {
+                return Err(invalid("invalid vertex channel offset"));
+            }
+            layout.fields = fields;
+        }
         let n = self.vertices.len() / self.stride;
         if !(1..=4_194_304).contains(&n) {
             return Err(invalid("invalid vertex count"));

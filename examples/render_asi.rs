@@ -189,6 +189,7 @@ enum Scene {
     Gradient,
     Tiles,
     Skin,
+    Dynamic,
 }
 fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
     use windows::Win32::Graphics::Direct3D9::IDirect3DDevice9;
@@ -211,6 +212,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Dynamic => {
+            common::dynamic_geometry(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Skin => {
             common::skin_groups(&native);
             common::read_back_buffer(&native).unwrap()
@@ -241,7 +246,17 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         std::thread::scope(|s| {
             s.spawn(|| assert!((device_api.stop)() < 0)).join().unwrap();
         });
-        if matches!(scene, Scene::Skin) {
+        if matches!(scene, Scene::Dynamic) {
+            common::dynamic_geometry(&d);
+            d.Present(null(), null(), Default::default(), null())
+                .unwrap();
+            ok((device_api.poll)(&mut record));
+            println!("D3D9 dynamic {record:?}");
+            assert_eq!(
+                (record.frames, record.uploads, record.accepted_draws),
+                (1, 2, 2)
+            );
+        } else if matches!(scene, Scene::Skin) {
             common::skin_groups(&d);
             d.Present(null(), null(), Default::default(), null())
                 .unwrap();
@@ -345,7 +360,7 @@ fn main() -> std::io::Result<()> {
             let entry: DeviceEntry = std::mem::transmute(raw);
             let device_api = &*entry();
             assert_eq!(device_api.bytes as usize, size_of::<DeviceApi>());
-            for scene in [Scene::Gradient, Scene::Tiles, Scene::Skin] {
+            for scene in [Scene::Gradient, Scene::Tiles, Scene::Skin, Scene::Dynamic] {
                 exercise_device(api, device_api, scene);
             }
         }

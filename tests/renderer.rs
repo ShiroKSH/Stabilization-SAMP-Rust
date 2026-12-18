@@ -618,6 +618,9 @@ fn hardware_ordinary_fallback_preserves_state() {
 }
 
 fn buffered_scene(d: &IDirect3DDevice9, usage: u32) {
+    buffered_with(d, d, usage)
+}
+fn buffered_with(owner: &IDirect3DDevice9, d: &IDirect3DDevice9, usage: u32) {
     use std::ptr::{null, null_mut};
     let format = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
     let mut bytes = vec![0u8; 2 * 24];
@@ -644,30 +647,32 @@ fn buffered_scene(d: &IDirect3DDevice9, usage: u32) {
     // The test uses a real nonzero stream offset, first vertex and start index.
     unsafe {
         let mut vb = None;
-        d.CreateVertexBuffer(
-            bytes.len() as u32,
-            usage,
-            format,
-            D3DPOOL_MANAGED,
-            &mut vb,
-            null_mut(),
-        )
-        .unwrap();
+        owner
+            .CreateVertexBuffer(
+                bytes.len() as u32,
+                usage,
+                format,
+                D3DPOOL_MANAGED,
+                &mut vb,
+                null_mut(),
+            )
+            .unwrap();
         let vb = vb.unwrap();
         let mut dst = null_mut();
         vb.Lock(0, 0, &mut dst, 0).unwrap();
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast(), bytes.len());
         vb.Unlock().unwrap();
         let mut ib = None;
-        d.CreateIndexBuffer(
-            size_of_val(&indices) as u32,
-            0,
-            D3DFMT_INDEX16,
-            D3DPOOL_MANAGED,
-            &mut ib,
-            null_mut(),
-        )
-        .unwrap();
+        owner
+            .CreateIndexBuffer(
+                size_of_val(&indices) as u32,
+                0,
+                D3DFMT_INDEX16,
+                D3DPOOL_MANAGED,
+                &mut ib,
+                null_mut(),
+            )
+            .unwrap();
         let ib = ib.unwrap();
         ib.Lock(0, 0, &mut dst, 0).unwrap();
         std::ptr::copy_nonoverlapping(indices.as_ptr(), dst.cast(), indices.len());
@@ -703,6 +708,15 @@ fn buffered_scene(d: &IDirect3DDevice9, usage: u32) {
         d.SetFVF(format).unwrap();
         d.SetStreamSource(0, &vb, 24, 24).unwrap();
         d.SetIndices(&ib).unwrap();
+        let (mut current, mut offset, mut stride) = (None, 0, 0);
+        d.GetStreamSource(0, &mut current, &mut offset, &mut stride)
+            .unwrap();
+        assert_eq!(current.unwrap(), vb);
+        assert_eq!((offset, stride), (24, 24));
+        assert_eq!(d.GetIndices().unwrap(), ib);
+        if usage & D3DUSAGE_WRITEONLY as u32 != 0 {
+            assert_eq!(vb.GetDevice().unwrap(), *owner);
+        }
         d.SetTexture(0, &tex).unwrap();
         d.SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR.0 as u32)
             .unwrap();
@@ -779,19 +793,56 @@ fn hardware_ordinary_buffers_and_texture() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
-fn hardware_ordinary_write_only_stays_native() {
+fn hardware_ordinary_write_only_external_stays_native() {
     let host = hidden_window();
     let device = common::device9(host.0).unwrap();
     buffered_scene(&device, D3DUSAGE_WRITEONLY as u32);
     let reference = read_back_buffer(&device).unwrap();
     let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
     let proxy = device9::Adapter::new(&device, gpu, Executor::new(2).unwrap().into()).unwrap();
-    buffered_scene(proxy.device(), D3DUSAGE_WRITEONLY as u32);
+    buffered_with(&device, proxy.device(), D3DUSAGE_WRITEONLY as u32);
     let actual = read_back_buffer(proxy.device()).unwrap();
     assert_eq!(proxy.totals().rejected_draws, 1);
     assert_eq!(proxy.totals().accepted_draws, 0);
     assert_eq!(actual, reference);
     proxy.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_write_only_staged() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    buffered_scene(&native, D3DUSAGE_WRITEONLY as u32);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let adapter = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let d = adapter.device();
+    buffered_scene(d, D3DUSAGE_WRITEONLY as u32);
+    unsafe {
+        d.Present(
+            std::ptr::null(),
+            std::ptr::null(),
+            HWND::default(),
+            std::ptr::null(),
+        )
+        .unwrap();
+    }
+    let t = adapter.totals();
+    assert_eq!(
+        (t.accepted_draws, t.rejected_draws, t.frames),
+        (2, 0, 1),
+        "{:?}",
+        adapter.last_error()
+    );
+    let actual = finish_offscreen(&adapter).pixels().unwrap();
+    let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!(
+        "staged commands={} pixels={} diff={diff}",
+        t.accepted_draws,
+        actual.len()
+    );
+    assert_eq!(diff, 0);
 }
 
 #[test]
@@ -886,6 +937,166 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
         assert!(start.elapsed() < std::time::Duration::from_secs(8));
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_unlit_no_color() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let quad = [
+        [-0.5f32, 0.5, 0.25],
+        [0.5, 0.5, 0.25],
+        [0.5, -0.5, 0.25],
+        [-0.5, -0.5, 0.25],
+    ];
+    let render = |d: &IDirect3DDevice9| unsafe {
+        begin_native(d);
+        d.SetFVF(D3DFVF_XYZ).unwrap();
+        d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, quad.as_ptr().cast(), 12)
+            .unwrap();
+        d.EndScene().unwrap();
+    };
+    render(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(expected.iter().filter(|&&p| p == [255; 4]).count(), 2048);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+    render(a.device());
+    unsafe {
+        a.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let actual = finish_offscreen(&a).pixels().unwrap();
+    assert_eq!(
+        actual.iter().zip(&expected).filter(|(p, q)| p != q).count(),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_declarations() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let field = |offset, ty: D3DDECLTYPE, usage: D3DDECLUSAGE, index| D3DVERTEXELEMENT9 {
+        Stream: 0,
+        Offset: offset,
+        Type: ty.0 as u8,
+        Method: 0,
+        Usage: usage.0 as u8,
+        UsageIndex: index,
+    };
+    let end = D3DVERTEXELEMENT9 {
+        Stream: 255,
+        Type: D3DDECLTYPE_UNUSED.0 as u8,
+        ..Default::default()
+    };
+    let layout = [
+        field(0, D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_POSITION, 0),
+        field(12, D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_NORMAL, 0),
+        field(24, D3DDECLTYPE_FLOAT2, D3DDECLUSAGE_TEXCOORD, 0),
+        field(32, D3DDECLTYPE_D3DCOLOR, D3DDECLUSAGE_COLOR, 0),
+        field(36, D3DDECLTYPE_FLOAT2, D3DDECLUSAGE_TEXCOORD, 1),
+        end,
+    ];
+    let points = [[-0.5f32, 0.5], [0.5, 0.5], [0.5, -0.5], [-0.5, -0.5]];
+    let data = points.map(|[x, y]| {
+        [
+            x.to_bits(),
+            y.to_bits(),
+            0.25f32.to_bits(),
+            0,
+            0,
+            1f32.to_bits(),
+            0.125f32.to_bits(),
+            0.25f32.to_bits(),
+            0xff4a728fu32,
+            0,
+            0,
+        ]
+    });
+    // SAFETY: a single interleaved stream, four records with a packed color
+    // after TEXCOORD0. The second UV set is unused by the single active stage.
+    let draw = |d: &IDirect3DDevice9| unsafe {
+        begin_native(d);
+        let decl = d.CreateVertexDeclaration(layout.as_ptr()).unwrap();
+        d.SetVertexDeclaration(&decl).unwrap();
+        let mut fvf = 0;
+        d.GetFVF(&mut fvf).unwrap();
+        println!("explicit declaration driver fvf={fvf:#X}");
+        d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, data.as_ptr().cast(), 44)
+            .unwrap();
+        d.EndScene().unwrap();
+    };
+    draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(
+        expected
+            .iter()
+            .filter(|&&p| p == [74, 114, 143, 255])
+            .count(),
+        2048
+    );
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(3).unwrap().into()).unwrap();
+    draw(a.device());
+    unsafe {
+        a.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    assert_eq!(a.totals().frames, 1, "{:?}", a.last_error());
+    let actual = finish_offscreen(&a).pixels().unwrap();
+    assert_eq!(
+        actual.iter().zip(&expected).filter(|(p, q)| p != q).count(),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_write_only_dynamic() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::dynamic_geometry(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert!(
+        expected
+            .chunks_exact(128)
+            .all(|row| row[..64].iter().all(|&p| p == [136, 33, 68, 255])
+                && row[64..].iter().all(|&p| p == [20, 201, 56, 255]))
+    );
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let d = a.device();
+    common::dynamic_geometry(d);
+    let replayed = read_back_buffer(d).unwrap();
+    assert_eq!(a.totals().replayed_draws, 2, "{:?}", a.last_error());
+    assert_eq!(
+        replayed
+            .iter()
+            .zip(&expected)
+            .filter(|(p, q)| p != q)
+            .count(),
+        0
+    );
+    common::dynamic_geometry(d);
+    unsafe {
+        d.Present(null(), null(), HWND::default(), null()).unwrap();
+    }
+    let actual = finish_offscreen(&a).pixels().unwrap();
+    let t = a.totals();
+    println!("dynamic geometry {t:?}");
+    assert_eq!((t.frames, t.accepted_draws, t.rejected_draws), (1, 4, 0));
+    assert_eq!(
+        actual.iter().zip(&expected).filter(|(p, q)| p != q).count(),
+        0
+    );
 }
 
 #[test]

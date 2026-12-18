@@ -352,3 +352,77 @@ pub fn skin_groups(device: &IDirect3DDevice9) {
         device.EndScene().unwrap();
     }
 }
+
+/// Two indexed draws reuse the same dynamic default-pool buffers. Split the
+/// first upload so it also exercises nonzero lock offsets and NOOVERWRITE.
+pub fn dynamic_geometry(device: &IDirect3DDevice9) {
+    use std::ptr::null_mut;
+    use windows::core::Interface;
+    let flags = (D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC) as u32;
+    // SAFETY: all byte counts are bounded by the fixed buffer extents and each
+    // successful lock is paired with Unlock before binding or drawing.
+    unsafe {
+        let (mut vertex, mut index) = (None, None);
+        device
+            .CreateVertexBuffer(112, flags, SCREEN, D3DPOOL_DEFAULT, &mut vertex, null_mut())
+            .unwrap();
+        device
+            .CreateIndexBuffer(
+                12,
+                flags,
+                D3DFMT_INDEX16,
+                D3DPOOL_DEFAULT,
+                &mut index,
+                null_mut(),
+            )
+            .unwrap();
+        let vb = vertex.unwrap();
+        let ib = index.unwrap();
+        assert_eq!(
+            vb.cast::<IDirect3DResource9>()
+                .unwrap()
+                .cast::<IDirect3DVertexBuffer9>()
+                .unwrap(),
+            vb
+        );
+        assert_eq!(vb.GetDevice().unwrap(), *device);
+        assert_eq!(ib.GetDevice().unwrap(), *device);
+        let mut dest = null_mut();
+        let ids = [0u16, 1, 2, 2, 3, 0];
+        ib.Lock(0, 0, &mut dest, D3DLOCK_DISCARD as u32).unwrap();
+        std::ptr::copy_nonoverlapping(ids.as_ptr().cast::<u8>(), dest.cast(), 12);
+        ib.Unlock().unwrap();
+        begin_native(device);
+        for (x, color) in [(0f32, 0xff882144u32), (64., 0xff14c938)] {
+            let square = [[0., 0.], [64., 0.], [64., 64.], [0., 64.]].map(|[dx, dy]: [f32; 2]| {
+                [
+                    (x + dx - 0.5).to_bits(),
+                    (dy - 0.5).to_bits(),
+                    0.25f32.to_bits(),
+                    1f32.to_bits(),
+                    color,
+                    0,
+                    0,
+                ]
+            });
+            for (offset, how) in [(0, D3DLOCK_DISCARD), (56, D3DLOCK_NOOVERWRITE)] {
+                vb.Lock(offset, 56, &mut dest, how as u32).unwrap();
+                std::ptr::copy_nonoverlapping(
+                    square.as_ptr().cast::<u8>().add(offset as usize),
+                    dest.cast(),
+                    56,
+                );
+                vb.Unlock().unwrap();
+            }
+            device.SetStreamSource(0, &vb, 0, 28).unwrap();
+            device.SetIndices(&ib).unwrap();
+            assert_eq!(device.GetIndices().unwrap(), ib);
+            device
+                .DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2)
+                .unwrap();
+        }
+        device.SetStreamSource(0, None, 0, 0).unwrap();
+        device.SetIndices(None).unwrap();
+        device.EndScene().unwrap();
+    }
+}
