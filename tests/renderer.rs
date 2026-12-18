@@ -158,6 +158,8 @@ fn worker_owns_the_newest_frame() {
 
 use windows::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+#[path = "renderer/buffers.rs"]
+mod buffer_tests;
 #[path = "../examples/common/mod.rs"]
 mod common;
 #[path = "renderer/output.rs"]

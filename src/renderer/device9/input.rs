@@ -1,3 +1,4 @@
+mod indices;
 use super::super::d3d9::{Channels, Indices, Skinning, Stream};
 use super::super::{Assets, Draw, Mesh, Texture};
 use super::state::{Bone, Material, palette};
@@ -76,24 +77,53 @@ pub(super) struct Geometry {
 #[derive(Clone, Hash, Eq, PartialEq)]
 enum IndexList {
     Sequential,
-    Short(Arc<[u16]>),
-    Long(Arc<[u32]>),
+    Short(Arc<Values<u16>>),
+    Long(Arc<Values<u32>>),
+}
+struct Values<T> {
+    data: Vec<T>,
+    digest: OnceLock<u64>,
+}
+impl<T> Values<T> {
+    fn new(data: Vec<T>) -> Arc<Self> {
+        Arc::new(Self {
+            data,
+            digest: OnceLock::new(),
+        })
+    }
+}
+impl<T: Eq> PartialEq for Values<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+impl<T: Eq> Eq for Values<T> {}
+impl<T: Hash> Hash for Values<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.digest
+            .get_or_init(|| {
+                let mut h = DefaultHasher::new();
+                self.data.hash(&mut h);
+                h.finish()
+            })
+            .hash(state);
+    }
 }
 
 impl IndexList {
     fn view(&self) -> Indices<'_> {
         match self {
             Self::Sequential => Indices::Sequential,
-            Self::Short(data) => Indices::Short(data),
-            Self::Long(data) => Indices::Long(data),
+            Self::Short(data) => Indices::Short(&data.data),
+            Self::Long(data) => Indices::Long(&data.data),
         }
     }
 
     fn bytes(&self) -> &[u8] {
         let (ptr, len) = match self {
             Self::Sequential => return &[],
-            Self::Short(data) => (data.as_ptr().cast(), size_of_val(data.as_ref())),
-            Self::Long(data) => (data.as_ptr().cast(), size_of_val(data.as_ref())),
+            Self::Short(data) => (data.data.as_ptr().cast(), size_of_val(data.data.as_slice())),
+            Self::Long(data) => (data.data.as_ptr().cast(), size_of_val(data.data.as_slice())),
         };
         // SAFETY: u16 and u32 contain no padding. Windows uses little-endian
         // storage and the byte slice borrows the immutable array.
@@ -142,6 +172,7 @@ fn unpack_indices(
     min: u32,
     count: u32,
     previous: Option<&Geometry>,
+    pool: &Executor,
 ) -> Result<IndexList> {
     // A previous validation still applies only if the range has not shrunk.
     // The buffer address alone is insufficient for dynamic or immediate data.
@@ -156,26 +187,13 @@ fn unpack_indices(
     {
         return Ok(old.indices.clone());
     }
-    let rebase = |i: u32| {
-        i.checked_sub(min)
-            .filter(|&v| v < count)
-            .ok_or_else(|| invalid("out of range index"))
-    };
     match width {
-        2 if input.len().is_multiple_of(2) => {
-            let list = input
-                .chunks_exact(2)
-                .map(|p| rebase(u16::from_le_bytes([p[0], p[1]]) as u32).map(|i| i as u16))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(IndexList::Short(list.into()))
-        }
-        4 if input.len().is_multiple_of(4) => {
-            let list = input
-                .chunks_exact(4)
-                .map(|p| rebase(u32::from_le_bytes([p[0], p[1], p[2], p[3]])))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(IndexList::Long(list.into()))
-        }
+        2 => Ok(IndexList::Short(Values::new(
+            indices::decode(input, min, count, pool)?.0,
+        ))),
+        4 => Ok(IndexList::Long(Values::new(
+            indices::decode(input, min, count, pool)?.0,
+        ))),
         _ => Err(invalid("invalid index representation")),
     }
 }
@@ -203,6 +221,7 @@ unsafe fn read_input<T>(
 
 fn bound_indices(
     device: &Device,
+    pool: &Executor,
     start: u32,
     n: u32,
     min: u32,
@@ -219,12 +238,12 @@ fn bound_indices(
         let (offset, size) = checked_range(start, n, width, 0, desc.Size)?;
         if desc.Usage & D3DUSAGE_WRITEONLY as u32 != 0 {
             let data = device.buffers.snapshot(ib.as_raw(), offset, size)?;
-            return unpack_indices(&data, width, min, count, previous);
+            return unpack_indices(&data, width, min, count, previous, pool);
         }
         let mut buffer = null_mut();
         ib.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
         let data = read_input(buffer, 0, size, |data| {
-            unpack_indices(data, width, min, count, previous)
+            unpack_indices(data, width, min, count, previous, pool)
         });
         ib.Unlock()?;
         data
@@ -328,6 +347,7 @@ impl RawDraw {
         device: &Device,
         material: Material,
         samples: u32,
+        pool: &Executor,
         previous: Option<&Packet>,
         pose_only: bool,
     ) -> Result<Packet> {
@@ -373,7 +393,7 @@ impl RawDraw {
                     // SAFETY: DrawIndexedPrimitiveUP promises a complete index list.
                     let indices = unsafe {
                         read_input(ptr, 0, len, |data| {
-                            unpack_indices(data, width, min, count, prior)
+                            unpack_indices(data, width, min, count, prior, pool)
                         })?
                     };
                     (min, count, indices)
@@ -398,7 +418,7 @@ impl RawDraw {
                     (
                         first,
                         count,
-                        bound_indices(device, start, elements, min, count, prior)?,
+                        bound_indices(device, pool, start, elements, min, count, prior)?,
                     )
                 } else {
                     (start, elements, IndexList::Sequential)
@@ -626,6 +646,7 @@ impl Packet {
 
 #[test]
 fn index_snapshots_validate_format_range_and_mutations() {
+    let pool = Executor::new(0).unwrap();
     let source = [0u8, 0, 1, 0, 2, 0];
     let geometry = Geometry {
         channels: Channels {
@@ -646,21 +667,22 @@ fn index_snapshots_validate_format_range_and_mutations() {
             joints: vec![],
             digest: Default::default(),
         }),
-        indices: unpack_indices(&source, 2, 0, 3, None).unwrap(),
+        indices: unpack_indices(&source, 2, 0, 3, None, &pool).unwrap(),
     };
     let old = Some(&geometry);
-    let same = unpack_indices(&source, 2, 0, 3, old).unwrap();
+    let same = unpack_indices(&source, 2, 0, 3, old, &pool).unwrap();
     assert_eq!(same.bytes().as_ptr(), geometry.indices.bytes().as_ptr());
-    assert!(unpack_indices(&source, 2, 0, 2, old).is_err());
-    assert!(unpack_indices(&source, 4, 0, 3, old).is_err());
-    assert!(unpack_indices(&source, 2, 1, 3, old).is_err());
+    assert!(unpack_indices(&source, 2, 0, 2, old, &pool).is_err());
+    assert!(unpack_indices(&source, 4, 0, 3, old, &pool).is_err());
+    assert!(unpack_indices(&source, 2, 1, 3, old, &pool).is_err());
     let mut changed = source;
     changed[4] = 0;
-    let new = unpack_indices(&changed, 2, 0, 3, old).unwrap();
+    let new = unpack_indices(&changed, 2, 0, 3, old, &pool).unwrap();
     assert_eq!(new.bytes(), changed);
     changed[4] = 3;
-    assert!(unpack_indices(&changed, 2, 0, 3, old).is_err());
+    assert!(unpack_indices(&changed, 2, 0, 3, old, &pool).is_err());
     assert_eq!(geometry.indices.bytes(), source);
-    let rebased = unpack_indices(&[4, 0, 0, 0, 6, 0, 0, 0, 5, 0, 0, 0], 4, 4, 3, old).unwrap();
+    let rebased =
+        unpack_indices(&[4, 0, 0, 0, 6, 0, 0, 0, 5, 0, 0, 0], 4, 4, 3, old, &pool).unwrap();
     assert!(matches!(rebased.view(), Indices::Long(&[0, 2, 1])));
 }

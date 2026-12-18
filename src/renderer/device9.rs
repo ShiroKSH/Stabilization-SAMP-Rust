@@ -897,6 +897,7 @@ impl Device {
                     self,
                     material,
                     state.samples,
+                    &batch.pool,
                     batch.packets.last(),
                     !self.replay_changed.swap(false, Relaxed),
                 )
