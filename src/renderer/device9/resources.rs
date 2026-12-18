@@ -176,11 +176,9 @@ impl Cache {
         let mut entries = Vec::new();
         let mut bytes = 0;
         let mut poses = 0;
-        let mut eligible = 0;
         for group in groups() {
             let packet = &group[0];
             bytes += packet.geometry_bytes();
-            eligible += usize::from(packet.geometry.can_quad());
             if !packet.pose.is_empty() {
                 poses += group.len();
             }
@@ -226,19 +224,15 @@ impl Cache {
                 .collect(),
             ..Default::default()
         };
-        // Avoid allocating a template for an isolated pair of triangles.
-        // Once active, promote cached screen meshes to the same template.
-        if next.template.is_none() && eligible >= 32 {
-            next.template = Some(super::super::d3d9::Quad::template(assets)?);
-            totals.uploads += 1;
-        }
+        let mut eligible = 0;
         for (group, entry) in groups().zip(&mut entries) {
-            let mesh = next.meshes.entry(entry.key.clone()).or_default();
-            if let Some(retained) = entry.retained.take()
-                && (retained.quad().is_some()
-                    || next.template.is_none()
-                    || !entry.key.geometry.can_quad())
-            {
+            let mesh = next.meshes.entry(entry.key.clone()).or_insert_with(|| {
+                if next.template.is_none() && entry.key.geometry.can_quad() {
+                    eligible += 1;
+                }
+                Slot::new()
+            });
+            if let Some(retained) = entry.retained.take() {
                 let cached_quad = retained.quad().is_some();
                 if mesh.set(Ok(retained)).is_ok() && cached_quad {
                     next.work.reused_quads += 1;
@@ -248,6 +242,17 @@ impl Cache {
                 next.textures
                     .entry(texture.clone())
                     .or_insert_with(|| self.textures.remove(texture).unwrap_or_default());
+            }
+        }
+        // Alternating a few cached meshes does not justify a template. On
+        // the first dense frame, convert previously cached corners as well.
+        if eligible >= 32 {
+            next.template = Some(super::super::d3d9::Quad::template(assets)?);
+            totals.uploads += 1;
+            for (key, slot) in &mut next.meshes {
+                if key.geometry.can_quad() {
+                    slot.take();
+                }
             }
         }
         let mut tasks = Vec::new();

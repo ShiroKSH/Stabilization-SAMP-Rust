@@ -152,3 +152,70 @@ fn hardware_screen_layers_and_replay() {
         assert_eq!(diff, 0);
     }
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_screen_cache_transition() {
+    use windows::Win32::Graphics::Direct3D9::*;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let draw = |d: &IDirect3DDevice9, count: usize| {
+        common::begin_native(d);
+        for id in 0..count {
+            let vertices = [[0., 0.], [4., 0.], [4., 64.], [0., 64.]].map(|[dx, dy]: [f32; 2]| {
+                [
+                    (4. * id as f32 + dx - 0.5).to_bits(),
+                    (dy - 0.5).to_bits(),
+                    0.25f32.to_bits(),
+                    1f32.to_bits(),
+                    0xff245300 | id as u32,
+                    0,
+                    0,
+                ]
+            });
+            // SAFETY: the four complete vertices live through the immediate call.
+            unsafe {
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices.as_ptr().cast(), 28)
+                    .unwrap();
+            }
+        }
+        unsafe {
+            d.EndScene().unwrap();
+        }
+    };
+    draw(&native, 32);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    for (count, uploads, decoded, reused, draws) in [
+        (31, 31, 0, 0, 31),
+        (32, 32, 32, 0, 1),
+        (31, 32, 0, 31, 1),
+        (32, 32, 1, 31, 1),
+    ] {
+        draw(api.device(), count);
+        unsafe {
+            api.device()
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let t = api.totals();
+        assert_eq!(
+            (t.native_frames, t.rejected_draws, t.uploads),
+            (0, 0, uploads),
+            "{t:?}"
+        );
+        assert_eq!(
+            (api.last_quad_work().items, api.last_reused_quads()),
+            (decoded, reused)
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while api.progress().unwrap().completed != t.frames {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stats = api.progress().unwrap().latest.unwrap().unwrap();
+        assert_eq!((stats.instances, stats.draws), (count, draws));
+    }
+    assert!(finish_offscreen(&api).pixels().unwrap() == expected);
+}
