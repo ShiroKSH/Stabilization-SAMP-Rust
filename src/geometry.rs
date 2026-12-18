@@ -2,6 +2,8 @@
 use crate::executor::{Executor, Report};
 use std::ffi::c_void;
 use std::ops::Range;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod packed;
 
 pub type Triple = [f32; 3];
 
@@ -42,7 +44,15 @@ unsafe fn tile(ptr: *const c_void, range: Range<usize>) {
     // Read each triple before overwriting it. No slice covers a neighboring tile.
     unsafe {
         let job = &*ptr.cast::<Buffer>();
-        for i in range {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let start = if range.len() >= 32 && is_x86_feature_detected!("avx2") {
+            packed::eight(job, range.clone())
+        } else {
+            range.start
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let start = range.start;
+        for i in start..range.end {
             let v = job.input.add(i).read();
             job.output.add(i).write(job.transform.map(v, job.kind));
         }

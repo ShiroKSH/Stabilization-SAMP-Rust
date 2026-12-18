@@ -1,10 +1,12 @@
-//! A private Windows thread pool. One outstanding range at a time, no per-frame
+//! Dedicated helpers with a revocable ticket per thread. One outstanding range at a time, no per-frame
 //! task allocations. The submitting thread consumes unclaimed tiles as well.
 use std::ffi::c_void;
 use std::io;
 use std::ops::Range;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
+use std::thread::{Builder, JoinHandle};
 use windows_sys::Win32::System::Threading::*;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -66,65 +68,122 @@ impl Batch {
     }
 }
 
-unsafe extern "system" fn service(_: PTP_CALLBACK_INSTANCE, context: *mut c_void, _: PTP_WORK) {
-    // SAFETY: the work object owns a stable pointer into the executor's box.
-    // The publisher waits for every callback before releasing the batch.
+const FREE: u32 = 0;
+const OFFERED: u32 = 1;
+const TAKEN: u32 = 2;
+const WAITED: u32 = 3;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct Ticket(AtomicU32);
+struct Team {
+    entry: AtomicPtr<Batch>,
+    round: AtomicU32,
+    closing: AtomicBool,
+    tickets: Box<[Ticket]>,
+}
+
+fn sleep_while(word: &AtomicU32, value: u32) {
+    // SAFETY: Windows compares four bytes atomically. Both addresses stay
+    // valid until the wait returns, including during executor shutdown.
     unsafe {
-        let entry = &*context.cast::<AtomicPtr<Batch>>();
-        if let Some(batch) = entry.load(Acquire).as_ref() {
-            batch.drain(true);
+        WaitOnAddress(
+            word.as_ptr().cast(),
+            std::ptr::from_ref(&value).cast(),
+            size_of::<u32>(),
+            u32::MAX,
+        );
+    }
+}
+impl Team {
+    fn notify(&self) {
+        self.round.fetch_add(1, Release);
+        // SAFETY: the shared team owns the counter for every worker's lifetime.
+        unsafe {
+            WakeByAddressAll(self.round.as_ptr().cast());
+        }
+    }
+    fn serve(&self, index: usize) {
+        let door = &self.tickets[index].0;
+        loop {
+            let generation = self.round.load(Acquire);
+            if self.closing.load(Acquire) {
+                break;
+            }
+            if door
+                .compare_exchange(OFFERED, TAKEN, Acquire, Relaxed)
+                .is_ok()
+            {
+                let current = self.entry.load(Acquire);
+                // SAFETY: a taken ticket forces the submitter to wait for this
+                // exact worker. It cannot revoke the batch while a ticket is held.
+                unsafe {
+                    (*current).drain(true);
+                }
+                if door.swap(FREE, AcqRel) == WAITED {
+                    // SAFETY: the submitter shares this ticket until completion.
+                    unsafe {
+                        WakeByAddressSingle(door.as_ptr().cast());
+                    }
+                }
+            } else {
+                sleep_while(&self.round, generation);
+            }
+        }
+    }
+    fn reclaim(&self, count: usize) {
+        for ticket in &self.tickets[..count] {
+            let door = &ticket.0;
+            if door.compare_exchange(OFFERED, FREE, AcqRel, Acquire) != Err(TAKEN) {
+                continue;
+            }
+            for _ in 0..48 {
+                if door.load(Acquire) == FREE {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if door
+                .compare_exchange(TAKEN, WAITED, AcqRel, Acquire)
+                .is_ok()
+            {
+                while door.load(Acquire) == WAITED {
+                    sleep_while(door, WAITED);
+                }
+            }
         }
     }
 }
 
 pub struct Executor {
-    pool: PTP_POOL,
-    work: PTP_WORK,
-    parallelism: usize,
-    entry: Box<AtomicPtr<Batch>>,
+    team: Arc<Team>,
+    threads: Vec<JoinHandle<()>>,
 }
-
 impl Executor {
     pub fn new(helpers: u32) -> io::Result<Self> {
-        let helpers = helpers.min(usize::BITS - 1);
-        let mut this = Self {
-            pool: 0,
-            work: 0,
-            parallelism: helpers as usize + 1,
-            entry: Box::default(),
+        let helpers = helpers.min(usize::BITS - 1) as usize;
+        let team = Arc::new(Team {
+            entry: AtomicPtr::new(ptr::null_mut()),
+            round: AtomicU32::new(0),
+            closing: AtomicBool::new(false),
+            tickets: (0..helpers).map(|_| Ticket::default()).collect(),
+        });
+        let mut pool = Self {
+            team,
+            threads: Vec::with_capacity(helpers),
         };
-        if helpers == 0 {
-            return Ok(this);
+        for lane in 0..helpers {
+            let worker = Arc::clone(&pool.team);
+            let thread = Builder::new()
+                .name(format!("samp-geometry-{lane}"))
+                .stack_size(256 * 1024)
+                .spawn(move || worker.serve(lane))?;
+            pool.threads.push(thread);
         }
-        // SAFETY: only this object owns the pool and work. No callback can run
-        // before publication. Partial construction is cleaned up by Drop.
-        unsafe {
-            this.pool = CreateThreadpool(ptr::null());
-            if this.pool == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            SetThreadpoolThreadMaximum(this.pool, helpers);
-            if SetThreadpoolThreadMinimum(this.pool, helpers) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let environment = TP_CALLBACK_ENVIRON_V3 {
-                Version: 3,
-                Pool: this.pool,
-                CallbackPriority: TP_CALLBACK_PRIORITY_NORMAL,
-                Size: size_of::<TP_CALLBACK_ENVIRON_V3>() as u32,
-                ..Default::default()
-            };
-            let ctx = ptr::from_ref(&*this.entry).cast_mut().cast();
-            this.work = CreateThreadpoolWork(Some(service), ctx, &environment);
-            if this.work == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(this)
+        Ok(pool)
     }
-
     pub fn lanes(&self) -> usize {
-        self.parallelism
+        1 + self.threads.len()
     }
 
     /// The kernel must accept disjoint concurrent ranges, must never unwind, and
@@ -143,17 +202,18 @@ impl Executor {
             function,
             argument,
             size: n,
-            step: n.div_ceil(self.parallelism * 4).max(128),
+            step: n.div_ceil(self.lanes() * 4).max(128),
             next: AtomicUsize::new(0),
             helpers: AtomicUsize::new(0),
             processors: AtomicUsize::new(0),
             running: AtomicU32::new(0),
             peak: AtomicU32::new(0),
         };
-        let count = (n.div_ceil(batch.step)).min(self.parallelism);
+        let count = (n.div_ceil(batch.step)).min(self.lanes());
         if count <= 1
             || n < threshold
             || self
+                .team
                 .entry
                 .compare_exchange(
                     ptr::null_mut(),
@@ -172,16 +232,14 @@ impl Executor {
                 ..Default::default()
             };
         }
-        // SAFETY: exclusive publication, no fallible operation between submit and wait.
-        // Queued callbacks can be cancelled once the caller finds no unclaimed tiles.
-        unsafe {
-            for _ in 1..count {
-                SubmitThreadpoolWork(self.work);
-            }
-            batch.drain(false);
-            WaitForThreadpoolWorkCallbacks(self.work, 1);
+        let requested = count - 1;
+        for ticket in &self.team.tickets[..requested] {
+            ticket.0.store(OFFERED, Release);
         }
-        self.entry.store(ptr::null_mut(), Release);
+        self.team.notify();
+        batch.drain(false);
+        self.team.reclaim(requested);
+        self.team.entry.store(ptr::null_mut(), Release);
         Report {
             items: n,
             offloaded: batch.helpers.load(Acquire),
@@ -193,14 +251,10 @@ impl Executor {
 }
 impl Drop for Executor {
     fn drop(&mut self) {
-        // SAFETY: exclusive ownership precludes a remaining dispatch.
-        unsafe {
-            if self.work != 0 {
-                CloseThreadpoolWork(self.work);
-            }
-            if self.pool != 0 {
-                CloseThreadpool(self.pool);
-            }
+        self.team.closing.store(true, Release);
+        self.team.notify();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
         }
     }
 }

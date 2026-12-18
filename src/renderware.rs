@@ -56,8 +56,8 @@ impl Engine {
     ) -> *mut Triple {
         let is_point = which == Kind::Position;
         self.stats.call(n.max(0) as u32, is_point);
-        if n < 1
-            || (n as usize) < self.cutoff
+        if n < 32
+            || ((n as usize) < self.cutoff && !is_x86_feature_detected!("avx2"))
             || !compatible(dst.addr(), src.addr(), mat.addr(), n as usize)
         {
             // SAFETY: delegate unchanged to the original ABI, including unusual aliasing.
@@ -180,16 +180,19 @@ mod tests {
         unsafe {
             p(buf, buf, 1, a.as_ptr());
             d(buf.add(1), buf, 65536, a.as_ptr());
+            d(buf, buf, 193, a.as_ptr());
             assert_eq!(p(buf, buf, 100003, a.as_ptr()), buf);
             assert_eq!(d(buf, buf, 100003, a.as_ptr()), buf);
         }
-        assert_eq!(FALLBACK.load(Relaxed), 2);
+        let simd = is_x86_feature_detected!("avx2");
+        assert_eq!(FALLBACK.load(Relaxed), if simd { 2 } else { 3 });
         assert!(data.iter().all(|v| *v == [6., 8., 10.]));
         let snapshot = LIVE.get().unwrap().stats.sample();
         assert_eq!(
             (snapshot.points, snapshot.directions, snapshot.parallel),
-            (2, 2, 2)
+            (2, 3, 2)
         );
+        assert_eq!(snapshot.local, if simd { 193 } else { 0 });
         assert_eq!(snapshot.elements, 200006);
         assert_eq!(LIVE.get().unwrap().stats.sample().parallel, 0);
     }

@@ -16,7 +16,7 @@ impl Default for Settings {
             enabled: true,
             threads: 0,
             expand: true,
-            batch: 32768,
+            batch: 65536,
             log_seconds: 5,
         }
     }

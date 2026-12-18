@@ -47,3 +47,51 @@ fn in_place_and_two_buffer_transforms() {
         }
     }
 }
+
+#[test]
+fn irregular_tiles_match_scalar_bit_for_bit() {
+    let pool = Executor::new(7).unwrap();
+    let mut bits = 0xde2f67u32;
+    let mut number = || {
+        bits = bits.wrapping_mul(22695477).wrapping_add(1);
+        (bits as i32 as f32) * 0.00000007
+    };
+    for count in (1..=35).chain([127, 129, 2023, 32769, 209719]) {
+        let matrix = Axes::new(std::array::from_fn(|_| std::array::from_fn(|_| number())));
+        let rows: Vec<_> = (0..count + 2)
+            .map(|_| std::array::from_fn(|_| number()))
+            .collect();
+        for kind in [Kind::Position, Kind::Direction] {
+            let input = &rows[1..=count];
+            let mut work = rows.clone();
+            pool.apply(&matrix, kind, &mut work[1..=count], 256);
+            for (v, result) in input.iter().zip(&work[1..=count]) {
+                assert_eq!(
+                    matrix.map(*v, kind).map(f32::to_bits),
+                    result.map(f32::to_bits)
+                );
+            }
+            assert_eq!(work[0], rows[0]);
+            assert_eq!(work[count + 1], rows[count + 1]);
+        }
+    }
+}
+
+#[test]
+fn concurrent_publishers_finish_their_own_buffers() {
+    let pool = Executor::new(5).unwrap();
+    let m = Axes::new([[0., 0., 1.], [1., 0., 0.], [0., 1., 0.], [3., 1., 2.]]);
+    std::thread::scope(|scope| {
+        for id in 0..4 {
+            let runner = &pool;
+            scope.spawn(move || {
+                let base = id as f32;
+                let mut dataset = vec![[base, 0., 0.]; 33001 + id];
+                for _ in 0..24 {
+                    runner.apply(&m, Kind::Position, &mut dataset, 512);
+                }
+                assert!(dataset.iter().all(|v| *v == [48. + base, 48., 48.]));
+            });
+        }
+    });
+}

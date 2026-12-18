@@ -6,6 +6,7 @@ pub struct Counters {
     points: AtomicU32,
     directions: AtomicU32,
     largest: AtomicU32,
+    local: AtomicU64,
     parallel: AtomicU32,
     elements: AtomicU64,
     helpers: AtomicU64,
@@ -18,6 +19,7 @@ pub struct Sample {
     pub points: u32,
     pub directions: u32,
     pub largest: u32,
+    pub local: u64,
     pub parallel: u32,
     pub elements: u64,
     pub helpers: u64,
@@ -38,6 +40,7 @@ impl Counters {
     }
     pub fn record(&self, r: Report) {
         if !r.scheduled {
+            self.local.fetch_add(r.items as u64, Relaxed);
             return;
         }
         self.parallel.fetch_add(1, Relaxed);
@@ -51,6 +54,7 @@ impl Counters {
             points: self.points.swap(0, Relaxed),
             directions: self.directions.swap(0, Relaxed),
             largest: self.largest.swap(0, Relaxed),
+            local: self.local.swap(0, Relaxed),
             parallel: self.parallel.swap(0, Relaxed),
             elements: self.elements.swap(0, Relaxed),
             helpers: self.helpers.swap(0, Relaxed),
@@ -63,10 +67,11 @@ impl std::fmt::Display for Sample {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "points={} directions={} max_batch={} dispatched={} elements={} helper_elements={} observed_cpus={} mask={:08X} peak_tasks={}",
+            "points={} directions={} max_batch={} local_elements={} dispatched={} elements={} helper_elements={} observed_cpus={} mask={:08X} peak_tasks={}",
             self.points,
             self.directions,
             self.largest,
+            self.local,
             self.parallel,
             self.elements,
             self.helpers,
