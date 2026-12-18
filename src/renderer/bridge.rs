@@ -216,8 +216,15 @@ pub(crate) fn session_status() -> String {
         "attached"
     };
     format!(
-        "renderer={mode} frames_total={} replaced_total={} output_busy_total={}",
-        state.rendered, state.replaced, state.output_busy
+        "renderer={mode} frames_total={} replaced_total={} output_busy_total={} hiz_frames_total={} hiz_tests_total={} hiz_sampled_total={} hiz_hidden_sampled_total={} hiz_error={:08X}",
+        state.rendered,
+        state.replaced,
+        state.output_busy,
+        state.hierarchical_frames,
+        state.depth_candidates,
+        state.sampled_candidates,
+        state.sampled_hidden,
+        state.depth_error.unwrap_or_default()
     )
 }
 

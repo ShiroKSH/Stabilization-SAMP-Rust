@@ -192,6 +192,7 @@ enum Scene {
     Dynamic,
     Lights,
     TextureStages,
+    Depth,
 }
 fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
     use windows::Win32::Graphics::Direct3D9::IDirect3DDevice9;
@@ -214,6 +215,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Depth => {
+            common::depth_scene(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::TextureStages => {
             common::texture_stages(&native);
             common::read_back_buffer(&native).unwrap()
@@ -256,13 +261,16 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         std::thread::scope(|s| {
             s.spawn(|| assert!((device_api.stop)() < 0)).join().unwrap();
         });
-        if matches!(scene, Scene::Lights | Scene::TextureStages) {
-            let (name, uploads) = if matches!(scene, Scene::Lights) {
+        if matches!(scene, Scene::Lights | Scene::TextureStages | Scene::Depth) {
+            let (name, uploads, draws) = if matches!(scene, Scene::Lights) {
                 common::lights(&d, 0.63);
-                ("lights", 1)
+                ("lights", 1, 16)
+            } else if matches!(scene, Scene::Depth) {
+                common::depth_scene(&d);
+                ("depth", 2, 1025)
             } else {
                 common::texture_stages(&d);
-                ("texture_stages", 2)
+                ("texture_stages", 2, 16)
             };
             d.Present(null(), null(), Default::default(), null())
                 .unwrap();
@@ -270,7 +278,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             println!("D3D9 {name} {record:?}");
             assert_eq!(
                 (record.frames, record.uploads, record.accepted_draws),
-                (1, uploads, 16)
+                (1, uploads, draws)
             );
         } else if matches!(scene, Scene::Dynamic) {
             common::dynamic_geometry(&d);
@@ -395,6 +403,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Dynamic,
                 Scene::Lights,
                 Scene::TextureStages,
+                Scene::Depth,
             ] {
                 exercise_device(api, device_api, scene);
             }

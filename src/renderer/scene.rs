@@ -240,8 +240,8 @@ impl Default for Frame {
 
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
-    low: [f32; 3],
-    high: [f32; 3],
+    pub low: [f32; 3],
+    pub high: [f32; 3],
 }
 impl Bounds {
     pub fn from_vertices(input: &[Vertex]) -> Option<Self> {

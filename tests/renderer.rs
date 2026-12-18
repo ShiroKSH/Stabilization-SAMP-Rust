@@ -946,6 +946,195 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
     }
 }
 
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_hierarchical_depth() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::depth_scene(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let count = expected.iter().filter(|p| p[0] == 0x36).count();
+    assert!((128..512).contains(&count), "{count}");
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    common::depth_scene(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = api.totals();
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.uploads),
+        (1, 1025, 2),
+        "{:?}",
+        api.last_error()
+    );
+    let mut rendered = finish_offscreen(&api);
+    let c = rendered.occlusion_counts().unwrap().unwrap();
+    let actual = rendered.pixels().unwrap();
+    let differences = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!(
+        "D3D9 hierarchy {c:?} pixels={} differences={differences}",
+        actual.len()
+    );
+    assert_eq!(
+        c,
+        OcclusionCounts {
+            tested: 1024,
+            visible: 128,
+            indirect_draws: 1
+        }
+    );
+    assert_eq!(differences, 0);
+}
+
+fn check_hierarchy(driver: Driver, samples: u32) {
+    let mut r = Renderer::with_samples(driver, 257, 129, samples).unwrap();
+    let pool = Executor::new(7).unwrap();
+    let wall = quad(&r.assets());
+    let objects = quad(&r.assets());
+    let mut frame = Frame::default();
+    let mut block = sample(&wall, 0.3, [80, 31, 42, 255], Blend::Opaque);
+    block.world[0][0] = 0.5;
+    block.world[3][0] = -0.5;
+    frame.draws.push(block);
+    for i in 0..195 {
+        let color = [(i * 53) as u8, (i * 17) as u8, (i * 23) as u8, 93];
+        let mut d = sample(
+            &objects,
+            if i % 3 == 2 { 0.25 } else { 0.75 },
+            color,
+            Blend::Alpha,
+        );
+        d.world[0][0] = 0.03;
+        d.world[1][1] = 0.08;
+        d.world[3][0] = if i % 3 == 1 { 0.75 } else { -0.75 };
+        frame.draws.push(d);
+    }
+    for _ in 0..65 {
+        let mut d = sample(&objects, 0.7, [5, 240, 83, 255], Blend::Opaque);
+        d.world[0][0] = 0.05;
+        d.world[1][1] = 0.06;
+        d.world[3][0] = -0.5;
+        frame.draws.push(d);
+    }
+    // A screen overlay must never be rejected against world depth.
+    let mut hud = sample(&objects, 0.95, [71, 3, 200, 255], Blend::Copy);
+    hud.world[3][0] = -0.82;
+    hud.world[3][1] = -0.7;
+    hud.world[0][0] = 0.08;
+    hud.world[1][1] = 0.1;
+    frame.draws.push(hud);
+    for (x, z) in [(-0.25, 0.3), (-0.75, 0.), (0., 0.9), (-0.5, 0.98)] {
+        let mut d = sample(&objects, z, [34, 101, 63, 255], Blend::Opaque);
+        d.world[0][0] = 0.04;
+        d.world[1][1] = 0.08;
+        d.world[3][0] = x;
+        d.world[3][1] = 0.5;
+        frame.draws.push(d);
+    }
+    for (dims, move_wall, hidden) in [
+        ([257, 129], false, 131),
+        ([257, 129], true, 0),
+        ([411, 223], false, 131),
+    ] {
+        if move_wall {
+            frame.draws[0].alpha_test = 255;
+            frame.draws[0].tint[3] = 0;
+        } else {
+            frame.draws[0].alpha_test = 0;
+            frame.draws[0].tint[3] = 255;
+        }
+        r.resize(dims[0], dims[1]).unwrap();
+        r.set_occlusion(Occlusion::Off);
+        let baseline = r.draw(&frame, &pool).unwrap();
+        assert_eq!(baseline.occlusion_tests, 0);
+        let reference = r.pixels().unwrap();
+        r.set_occlusion(Occlusion::On);
+        let stats = r.draw(&frame, &pool).unwrap();
+        let counts = r.occlusion_counts().unwrap().unwrap();
+        let actual = r.pixels().unwrap();
+        let diff = actual
+            .iter()
+            .zip(&reference)
+            .filter(|(p, q)| p != q)
+            .count();
+        println!(
+            "hierarchy {driver:?} samples={samples} size={dims:?} {counts:?} compared={} differences={diff}",
+            actual.len()
+        );
+        assert_eq!(stats.occlusion_tests, 264);
+        assert_eq!(
+            counts,
+            OcclusionCounts {
+                tested: 264,
+                visible: 264 - hidden,
+                indirect_draws: 3
+            }
+        );
+        assert_eq!(diff, 0);
+        assert_eq!(stats.draws, baseline.draws);
+    }
+    r.draw(&Frame::default(), &pool).unwrap();
+    assert!(r.occlusion_counts().unwrap().is_none());
+}
+
+#[test]
+fn hierarchical_depth_preserves_order() {
+    check_hierarchy(Driver::Warp, 1);
+}
+
+fn check_depth_slit(driver: Driver, samples: u32) {
+    let mut r = Renderer::with_samples(driver, 129, 65, samples).unwrap();
+    let pool = Executor::new(1).unwrap();
+    let wall = quad(&r.assets());
+    let behind = quad(&r.assets());
+    let mut frame = Frame::default();
+    // Sample 0 at the pixel centre misses this narrow vertical gap when
+    // sampling once. At 2x and 4x at least one subsample sees the rear face.
+    let lo = 64.15 * 2. / 129. - 1.;
+    let hi = 64.45 * 2. / 129. - 1.;
+    for (a, b) in [(-1., lo), (hi, 1.)] {
+        let mut part = sample(&wall, 0.2, [0, 0, 0, 255], Blend::Opaque);
+        part.world[0][0] = (b - a) * 0.5;
+        part.world[3][0] = (a + b) * 0.5;
+        frame.draws.push(part);
+    }
+    let mut rear = sample(&behind, 0.7, [255, 0, 0, 255], Blend::Opaque);
+    rear.world[0][0] = 0.1;
+    rear.world[1][1] = 0.1;
+    frame.draws.push(rear);
+    r.set_occlusion(Occlusion::Off);
+    r.draw(&frame, &pool).unwrap();
+    let reference = r.pixels().unwrap();
+    let red = reference[32 * 129 + 64][0];
+    assert_eq!(red > 0, samples > 1, "samples={samples} red={red}");
+    r.set_occlusion(Occlusion::On);
+    r.draw(&frame, &pool).unwrap();
+    let totals = r.occlusion_counts().unwrap().unwrap();
+    assert_eq!((totals.tested, totals.visible), (1, u32::from(samples > 1)));
+    assert!(r.pixels().unwrap() == reference);
+    println!("hierarchy slit {driver:?} samples={samples} red={red} {totals:?}");
+}
+
+#[test]
+fn subpixel_gaps_preserve_depth_samples() {
+    for samples in [1, 4] {
+        check_depth_slit(Driver::Warp, samples);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D11 and MSAA"]
+fn hardware_hierarchical_depth() {
+    for samples in [1, 2, 4] {
+        check_hierarchy(Driver::Hardware, samples);
+        check_depth_slit(Driver::Hardware, samples);
+    }
+}
+
 fn fixed_blends(d: &IDirect3DDevice9) {
     use windows::Win32::Foundation::RECT;
     let pairs = [

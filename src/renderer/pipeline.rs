@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Error, PCSTR, Result, s};
 
-fn bytes(blob: &ID3DBlob) -> &[u8] {
+pub(super) fn bytes(blob: &ID3DBlob) -> &[u8] {
     // SAFETY: shader bytecode and diagnostics are valid while the blob is alive.
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
 }
@@ -121,8 +121,8 @@ const EQUATIONS: &[(D3DBLEND, D3DBLEND)] = &[
 /// Fixed-function blending with independent depth testing and writing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FixedBlend {
-    test: bool,
-    write: bool,
+    pub(super) test: bool,
+    pub(super) write: bool,
     equation: Option<usize>,
 }
 

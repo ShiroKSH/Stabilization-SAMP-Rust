@@ -592,6 +592,93 @@ pub fn lights(d: &IDirect3DDevice9, brightness: f32) {
     }
 }
 
+pub fn depth_scene(d: &IDirect3DDevice9) {
+    use windows_numerics::Matrix4x4;
+    let world = |x, y, z| Matrix4x4 {
+        M11: 1.,
+        M22: 1.,
+        M33: 1.,
+        M44: 1.,
+        M41: x,
+        M42: y,
+        M43: z,
+        ..Default::default()
+    };
+    let wall = [[-1f32, 1f32], [1., 1.], [1., -1.], [-1., -1.]]
+        .map(|[x, y]| [x.to_bits(), y.to_bits(), 0, 0xff603a17]);
+    let mut surface = Vec::new();
+    let mut indices = Vec::new();
+    for y in 0..=16u16 {
+        for x in 0..=16u16 {
+            surface.push([
+                ((x as f32 - 8.) / 512.).to_bits(),
+                ((y as f32 - 8.) / 512.).to_bits(),
+                0,
+                0xff369482,
+            ]);
+            if x < 16 && y < 16 {
+                let v = y * 17 + x;
+                indices.extend([v, v + 1, v + 17, v + 17, v + 1, v + 18]);
+            }
+        }
+    }
+    // SAFETY: the target has a matching 128x64 depth surface. All index
+    // values refer to this immutable 17x17 vertex grid.
+    unsafe {
+        let mut depth = None;
+        d.CreateDepthStencilSurface(
+            128,
+            64,
+            D3DFMT_D24S8,
+            D3DMULTISAMPLE_NONE,
+            0,
+            true,
+            &mut depth,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        d.SetDepthStencilSurface(depth.as_ref().unwrap()).unwrap();
+        begin_native(d);
+        d.SetRenderState(D3DRS_ZENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_ZWRITEENABLE, 1).unwrap();
+        d.SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE).unwrap();
+        d.Clear(
+            0,
+            std::ptr::null(),
+            (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) as u32,
+            0xff000000,
+            1.,
+            0,
+        )
+        .unwrap();
+        d.SetTransform(D3DTRANSFORMSTATETYPE(256), &world(0., 0., 0.5))
+            .unwrap();
+        d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, wall.as_ptr().cast(), 16)
+            .unwrap();
+        for row in 0..16 {
+            for col in 0..64 {
+                let x = (col as f32 * 2. + 0.5) / 64. - 1.;
+                let y = 1. - (row as f32 * 4. + 2.) / 32.;
+                let z = if row % 8 == 0 { 0.25 } else { 0.8 };
+                d.SetTransform(D3DTRANSFORMSTATETYPE(256), &world(x, y, z))
+                    .unwrap();
+                d.DrawIndexedPrimitiveUP(
+                    D3DPT_TRIANGLELIST,
+                    0,
+                    289,
+                    512,
+                    indices.as_ptr().cast(),
+                    D3DFMT_INDEX16,
+                    surface.as_ptr().cast(),
+                    16,
+                )
+                .unwrap();
+            }
+        }
+        d.EndScene().unwrap();
+    }
+}
+
 pub fn texture_stages(d: &IDirect3DDevice9) {
     use windows::Win32::Foundation::RECT;
     let tex = D3DTA_TEXTURE;

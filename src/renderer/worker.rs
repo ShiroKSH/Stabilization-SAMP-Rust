@@ -10,6 +10,11 @@ pub struct Progress {
     pub submitted: u64,
     pub replaced: u64,
     pub rendered: u64,
+    pub hierarchical_frames: u64,
+    pub depth_candidates: u64,
+    pub sampled_candidates: u64,
+    pub sampled_hidden: u64,
+    pub depth_error: Option<i32>,
     pub output_busy: u64,
     pub completed: u64,
     pub latest: Option<Result<FrameStats>>,
@@ -95,8 +100,18 @@ impl RenderWorker {
                 });
                 let mut queue = receiver.queue.lock().unwrap();
                 queue.progress.completed = id;
+                queue.progress.depth_error = renderer.occlusion_error().map(|e| e.code().0);
                 queue.progress.output_busy += u64::from(busy);
                 queue.progress.rendered += u64::from(result.is_ok());
+                if let Ok(stats) = &result {
+                    queue.progress.hierarchical_frames += u64::from(stats.occlusion_tests != 0);
+                    queue.progress.depth_candidates += stats.occlusion_tests as u64;
+                    if let Some(sample) = stats.occlusion_sample {
+                        queue.progress.sampled_candidates += u64::from(sample.tested);
+                        queue.progress.sampled_hidden +=
+                            u64::from(sample.tested.saturating_sub(sample.visible));
+                    }
+                }
                 if result.is_err() {
                     queue.stop = true;
                     let stale = queue.pending.take();

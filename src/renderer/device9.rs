@@ -93,6 +93,14 @@ impl Adapter {
     /// Alternate D3D9 and D3D11 presentation on the window's owning thread.
     /// Use a fresh adapter after a device reset or change of display mode.
     pub fn windowed(native: &IDirect3DDevice9, pool: Arc<Executor>) -> Result<Self> {
+        Self::windowed_with_occlusion(native, pool, super::Occlusion::Auto)
+    }
+
+    pub fn windowed_with_occlusion(
+        native: &IDirect3DDevice9,
+        pool: Arc<Executor>,
+        mode: super::Occlusion,
+    ) -> Result<Self> {
         let mut p = D3DPRESENT_PARAMETERS::default();
         // SAFETY: query only the application's own device and its primary HWND.
         unsafe {
@@ -122,6 +130,7 @@ impl Adapter {
             p.BackBufferHeight,
             samples,
         )?;
+        gpu.set_occlusion(mode);
         gpu.attach_display(
             p.hDeviceWindow,
             p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,

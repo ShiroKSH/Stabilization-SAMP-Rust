@@ -3,7 +3,7 @@
 //! interface during a vector calculation or from the bootstrap thread.
 use crate::executor::{Executor, Report};
 use crate::renderer::{
-    bridge,
+    Occlusion, bridge,
     device9::{Adapter, Totals},
 };
 use crate::startup::{lookup, page_contains};
@@ -33,6 +33,7 @@ struct Plan {
     table: usize,
     window: usize,
     adaptive_filtering: bool,
+    occlusion: Occlusion,
 }
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -130,7 +131,7 @@ fn window() -> Option<(usize, u32)> {
         (thread != 0 && process == GetCurrentProcessId()).then_some((hwnd, thread))
     }
 }
-pub(crate) fn arm(table: usize, adaptive_filtering: bool) {
+pub(crate) fn arm(table: usize, adaptive_filtering: bool, occlusion: Occlusion) {
     let Some((window, owner)) = window() else {
         set(Status::Info("no_window"));
         return;
@@ -140,6 +141,7 @@ pub(crate) fn arm(table: usize, adaptive_filtering: bool) {
             table,
             window,
             adaptive_filtering,
+            occlusion,
         })
         .is_ok()
     {
@@ -194,6 +196,7 @@ unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
             plan.window,
             runtime.pool.clone(),
             plan.adaptive_filtering,
+            plan.occlusion,
             same,
         )
     };
@@ -279,6 +282,7 @@ unsafe fn connect(
     expected: usize,
     pool: Arc<Executor>,
     adaptive_filtering: bool,
+    occlusion: Occlusion,
     same: impl FnOnce() -> bool,
 ) -> Result<Weak<Metrics>, &'static str> {
     let raw = slot.load(Acquire);
@@ -313,7 +317,8 @@ unsafe fn connect(
         return Err("renderer_busy");
     }
     let report = Arc::downgrade(&metrics);
-    let adapter = Adapter::windowed(&native, pool).map_err(|_| "unsupported_display")?;
+    let adapter = Adapter::windowed_with_occlusion(&native, pool, occlusion)
+        .map_err(|_| "unsupported_display")?;
     if adaptive_filtering {
         adapter
             .adaptive_filtering(true)
@@ -410,20 +415,20 @@ fn hardware_owner_thread_transfer() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
-            connect(&slot, 0, pool.clone(), false, || true).unwrap_err(),
+            connect(&slot, 0, pool.clone(), false, Occlusion::Off, || true).unwrap_err(),
             "unsupported_device"
         );
         let window = host.0.0.addr();
         assert_eq!(
-            connect(&slot, window, pool.clone(), false, || false).unwrap_err(),
+            connect(&slot, window, pool.clone(), false, Occlusion::Off, || false).unwrap_err(),
             "host_changed"
         );
         assert_eq!(slot.load(Acquire), ptr);
-        let info = connect(&slot, window, pool.clone(), true, || true).unwrap();
+        let info = connect(&slot, window, pool.clone(), true, Occlusion::Auto, || true).unwrap();
         set(Status::Running(info.clone()));
         assert_ne!(slot.load(Acquire), ptr);
         assert_eq!(
-            connect(&slot, window, pool, false, || true).unwrap_err(),
+            connect(&slot, window, pool, false, Occlusion::Auto, || true).unwrap_err(),
             "nonstandard_device"
         );
         let d = IDirect3DDevice9::from_raw(slot.swap(null_mut(), AcqRel));

@@ -1,3 +1,4 @@
+use crate::renderer::Occlusion;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -11,6 +12,7 @@ pub struct Settings {
     pub log_seconds: u32,
     pub windowed_d3d9: bool,
     pub adaptive_filtering: bool,
+    pub occlusion: Occlusion,
 }
 
 impl Default for Settings {
@@ -24,6 +26,7 @@ impl Default for Settings {
             log_seconds: 5,
             windowed_d3d9: false,
             adaptive_filtering: false,
+            occlusion: Occlusion::Auto,
         }
     }
 }
@@ -73,6 +76,8 @@ impl Settings {
                 "logseconds" if n <= 600 => result.log_seconds = n,
                 "windowedd3d9" if n <= 1 => result.windowed_d3d9 = n == 1,
                 "adaptivefiltering" if n <= 1 => result.adaptive_filtering = n == 1,
+                "hiz" if n == 0 => result.occlusion = Occlusion::Off,
+                "hiz" if n == 1 => result.occlusion = Occlusion::Auto,
                 _ => return Err(invalid()),
             }
         }
@@ -92,6 +97,11 @@ fn factory_settings_and_bounds() {
     assert!(!v.enabled && !v.expand && v.threads == 4);
     assert!(!v.windowed_d3d9);
     assert!(!v.adaptive_filtering);
+    assert_eq!(v.occlusion, Occlusion::Auto);
+    assert_eq!(
+        Settings::parse("[Runtime]\nHiZ=0").unwrap().occlusion,
+        Occlusion::Off
+    );
     assert!(
         Settings::parse("[Runtime]\nAdaptiveFiltering=1")
             .unwrap()
@@ -117,6 +127,7 @@ fn factory_settings_and_bounds() {
     for line in [
         "WindowedD3D9=2",
         "AdaptiveFiltering=2",
+        "HiZ=2",
         "Enabled=-1",
         "MinBatch=0",
         "BurstBatch=16383",

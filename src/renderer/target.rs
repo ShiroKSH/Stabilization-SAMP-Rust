@@ -1,5 +1,8 @@
 use super::scene::Instance;
 use super::{invalid, output};
+use windows::Win32::Graphics::Direct3D::{
+    D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_SRV_DIMENSION_TEXTURE2DMS,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Result;
@@ -12,6 +15,7 @@ pub(super) struct Target {
     multisampled: Option<ID3D11Texture2D>,
     pub view: ID3D11RenderTargetView,
     pub depth: ID3D11DepthStencilView,
+    pub depth_samples: ID3D11ShaderResourceView,
     readback: Option<ID3D11Texture2D>,
 }
 pub(super) fn spec(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
@@ -56,8 +60,8 @@ impl Target {
             ..rgba
         };
         let z = D3D11_TEXTURE2D_DESC {
-            Format: DXGI_FORMAT_D32_FLOAT,
-            BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             ..raster
         };
         // SAFETY: the two bound attachments share one sample pattern and size.
@@ -66,7 +70,7 @@ impl Target {
             if samples > 1
                 && (device.CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, samples)? == 0
                     || device.CheckMultisampleQualityLevels(rgba.Format, samples)? == 0
-                    || device.CheckMultisampleQualityLevels(z.Format, samples)? == 0)
+                    || device.CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, samples)? == 0)
             {
                 return Err(invalid("multisampling unavailable on this device"));
             }
@@ -90,7 +94,34 @@ impl Target {
                 device.CreateRenderTargetView(source, (samples > 1).then_some(&desc), Some(out))
             })?;
             let buffer = output(|out| device.CreateTexture2D(&z, None, Some(out)))?;
-            let depth = output(|out| device.CreateDepthStencilView(&buffer, None, Some(out)))?;
+            let write = D3D11_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D32_FLOAT,
+                ViewDimension: if samples == 1 {
+                    D3D11_DSV_DIMENSION_TEXTURE2D
+                } else {
+                    D3D11_DSV_DIMENSION_TEXTURE2DMS
+                },
+                ..Default::default()
+            };
+            let mut read = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: if samples == 1 {
+                    D3D11_SRV_DIMENSION_TEXTURE2D
+                } else {
+                    D3D11_SRV_DIMENSION_TEXTURE2DMS
+                },
+                ..Default::default()
+            };
+            if samples == 1 {
+                read.Anonymous.Texture2D = D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                };
+            }
+            let depth =
+                output(|out| device.CreateDepthStencilView(&buffer, Some(&write), Some(out)))?;
+            let depth_samples =
+                output(|out| device.CreateShaderResourceView(&buffer, Some(&read), Some(out)))?;
             Ok(Self {
                 width,
                 height,
@@ -99,6 +130,7 @@ impl Target {
                 multisampled,
                 view,
                 depth,
+                depth_samples,
                 readback: None,
             })
         }
@@ -199,7 +231,7 @@ impl Stream {
             let desc = D3D11_BUFFER_DESC {
                 ByteWidth: (capacity * size_of::<Instance>()) as u32,
                 Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                BindFlags: (D3D11_BIND_VERTEX_BUFFER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                 ..Default::default()
             };

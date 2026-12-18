@@ -6,6 +6,8 @@ pub mod device9;
 mod display;
 mod lighting;
 pub use lighting::Lighting;
+mod occlusion;
+pub use occlusion::{Occlusion, OcclusionCounts};
 mod pipeline;
 mod scene;
 mod sharing;
@@ -48,6 +50,10 @@ pub struct FrameStats {
     pub preparation: Report,
     pub culled: usize,
     pub instances: usize,
+    /// Depth candidates, not a readback of the GPU survivor count.
+    pub occlusion_tests: usize,
+    /// Completed, non-blocking sample of an earlier automatic pass.
+    pub occlusion_sample: Option<OcclusionCounts>,
     pub draws: usize,
 }
 
@@ -60,6 +66,7 @@ pub struct Renderer {
     commands: Commands,
     stream: Stream,
     lights: lighting::LightStream,
+    occlusion: occlusion::Filter,
     display: Option<display::Display>,
     publisher: Option<sharing::Publisher>,
 }
@@ -81,6 +88,7 @@ impl Renderer {
             commands: Commands::default(),
             stream: Stream::default(),
             lights: Default::default(),
+            occlusion: Default::default(),
             display: None,
             publisher: None,
         })
@@ -94,6 +102,19 @@ impl Renderer {
     pub fn samples(&self) -> u32 {
         self.target.samples
     }
+    pub fn set_occlusion(&mut self, mode: Occlusion) {
+        self.occlusion.reset();
+        self.occlusion.mode = mode;
+    }
+
+    /// Read indirect draw counts for the last frame. This explicit diagnostic
+    /// waits for the GPU. Ordinary draw and presentation never call it.
+    pub fn occlusion_counts(&self) -> Result<Option<OcclusionCounts>> {
+        self.occlusion.counts(&self.assets.device, &self.context)
+    }
+    pub fn occlusion_error(&self) -> Option<&Error> {
+        self.occlusion.error.as_ref()
+    }
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if self.size() != [width, height] {
             if self.publisher.is_some() {
@@ -104,6 +125,7 @@ impl Renderer {
                 display.resize(width, height)?;
             }
             self.target = next;
+            self.occlusion.reset();
         }
         Ok(())
     }
@@ -140,10 +162,12 @@ impl Renderer {
         }
         let preparation = self.commands.prepare(frame, pool);
         let instances = self.commands.instances.len();
-        let stats = FrameStats {
+        let mut stats = FrameStats {
             preparation,
             culled: frame.draws.len() - instances,
             instances,
+            occlusion_tests: 0,
+            occlusion_sample: None,
             draws: self.commands.groups.len(),
         };
         let extent = self.size();
@@ -159,6 +183,20 @@ impl Renderer {
         let lights = self
             .lights
             .fill(&self.assets.device, ctx, &self.commands.lights)?;
+        if let Some(src) = stream {
+            self.occlusion.prepare(
+                &self.assets.device,
+                ctx,
+                &self.target,
+                src,
+                &self.commands,
+                frame,
+            )?;
+            stats.occlusion_tests = self.occlusion.tests();
+            stats.occlusion_sample = self.occlusion.sample;
+        } else {
+            self.occlusion.empty();
+        }
         self.target.bind(ctx, &frame.clear);
         if let Some(stream) = stream {
             self.pipeline.bind(ctx);
@@ -174,7 +212,8 @@ impl Renderer {
             let offsets = [0u32; 3];
             let mut last = None;
             let mut last_raster = None;
-            for batch in &self.commands.groups {
+            for (index, batch) in self.commands.groups.iter().enumerate() {
+                let indirect = self.occlusion.draw(ctx, &self.target, index);
                 let item = &frame.draws[batch.state];
                 let mesh = &item.mesh.0;
                 let image = &item.texture.as_ref().unwrap_or(&self.white).0.view;
@@ -188,7 +227,7 @@ impl Renderer {
                 }
                 let buffers = [
                     Some(mesh.vertices.clone()),
-                    Some(stream.clone()),
+                    Some(indirect.map_or(stream, |(visible, _, _)| visible).clone()),
                     mesh.light_vertices.clone(),
                 ];
                 // SAFETY: instances needing a secondary stream were checked above. Batch ranges are
@@ -204,7 +243,11 @@ impl Renderer {
                     ctx.IASetIndexBuffer(&mesh.indices, DXGI_FORMAT_R32_UINT, 0);
                     ctx.IASetPrimitiveTopology(mesh.topology);
                     ctx.PSSetShaderResources(0, Some(&[Some(image.clone())]));
-                    ctx.DrawIndexedInstanced(mesh.count, batch.count, 0, 0, batch.base);
+                    if let Some((_, args, offset)) = indirect {
+                        ctx.DrawIndexedInstancedIndirect(args, offset);
+                    } else {
+                        ctx.DrawIndexedInstanced(mesh.count, batch.count, 0, 0, batch.base);
+                    }
                 }
             }
         }
@@ -215,6 +258,7 @@ impl Renderer {
             ctx.PSSetShaderResources(0, Some(&[None]));
         }
         self.target.resolve(ctx);
+        self.occlusion.finish(&self.assets.device, ctx);
         Ok(stats)
     }
 
