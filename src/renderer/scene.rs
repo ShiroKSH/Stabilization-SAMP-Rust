@@ -540,6 +540,8 @@ pub(super) struct Group {
 #[derive(Default)]
 pub(super) struct Commands {
     slots: Vec<Option<Instance>>,
+    animation: super::motion::Animation,
+    pub joint_work: Report,
     pub instances: Vec<Instance>,
     pub parameters: Vec<[f32; 4]>,
     pub groups: Vec<Group>,
@@ -582,6 +584,7 @@ impl Commands {
         self.instances.clear();
         self.parameters.clear();
         self.groups.clear();
+        self.animation.clear();
         for (index, slot) in self.slots.iter().enumerate() {
             let Some(instance) = slot else { continue };
             let base = self.instances.len() as u32;
@@ -603,6 +606,10 @@ impl Commands {
                 self.parameters.extend_from_slice(&quad.rows);
             } else if let Some(rows) = &draw.pose {
                 item.light_base = self.parameters.len() as u32;
+                if let Some(step) = motion {
+                    self.animation
+                        .append(step, index, self.parameters.len(), rows.len());
+                }
                 self.parameters.extend_from_slice(rows);
             } else if let Some(light) = &draw.lighting {
                 // Row count is capped at 2^22. Reserve the high bits for
@@ -647,6 +654,9 @@ impl Commands {
                 });
             }
         }
+        self.joint_work = motion.map_or_else(Report::default, |step| {
+            self.animation.apply(step, pool, &mut self.parameters)
+        });
         Ok(result)
     }
 }

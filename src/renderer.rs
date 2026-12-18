@@ -54,6 +54,7 @@ fn output<T>(create: impl FnOnce(*mut Option<T>) -> Result<()>) -> Result<T> {
 #[derive(Clone, Copy, Debug)]
 pub struct FrameStats {
     pub preparation: Report,
+    pub joint_work: Report,
     pub culled: usize,
     pub instances: usize,
     /// Depth candidates, not a readback of the GPU survivor count.
@@ -230,6 +231,7 @@ impl Renderer {
         let instances = self.commands.instances.len();
         let mut stats = FrameStats {
             preparation,
+            joint_work: self.commands.joint_work,
             culled: frame.draws.len() - instances,
             instances,
             occlusion_tests: 0,

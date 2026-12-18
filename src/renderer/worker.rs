@@ -18,6 +18,7 @@ pub struct Progress {
     pub texture_passes: u64,
     pub texture_draws: u64,
     pub preparation: WorkTotals,
+    pub joints: WorkTotals,
     pub hierarchical_frames: u64,
     pub depth_candidates: u64,
     pub sampled_candidates: u64,
@@ -387,6 +388,7 @@ impl RenderWorker {
                     queue.progress.camera_redraws += u64::from(camera_redraw);
                     queue.progress.motion_redraws += u64::from(motion_redraw);
                     queue.progress.preparation.add(stats.preparation);
+                    queue.progress.joints.add(stats.joint_work);
                     queue.progress.ambient_frames += u64::from(stats.ambient_occlusion);
                     queue.progress.late_frames += u64::from(stats.late_camera);
                     queue.progress.hierarchical_frames += u64::from(stats.occlusion_tests != 0);

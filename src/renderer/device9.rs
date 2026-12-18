@@ -655,8 +655,13 @@ impl State {
                 .iter()
                 .zip(&frame.draws)
                 .map(|(packet, draw)| {
+                    use super::motion::Transform;
                     let model = if super::occlusion::depth(draw.blend).0 {
-                        packet.material.model
+                        packet
+                            .material
+                            .model
+                            .map(Transform::Rigid)
+                            .or_else(|| draw.pose.clone().map(Transform::Skeleton))
                     } else {
                         None
                     };

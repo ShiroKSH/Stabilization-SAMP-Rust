@@ -1,9 +1,12 @@
-//! Interpolate two observed rigid poses. Work in the latest model's local
+//! Interpolate observed rigid and skeletal poses. Work in the latest model's local
 //! coordinates so projection, culling, lighting and fog agree at every sample.
 use super::{Matrix, Mesh};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod bones;
+pub(super) use bones::Animation;
 
 fn dot(a: [f32; 4], b: [f32; 4]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -94,10 +97,34 @@ impl Change {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) enum Transform {
+    Rigid(Matrix),
+    Skeleton(Arc<[[f32; 4]]>),
+}
+
+#[derive(Clone)]
+enum Transition {
+    Rigid(Change),
+    Skeleton(Arc<[bones::Joint]>),
+}
+
+impl Transform {
+    fn between(&self, current: &Self) -> Option<Transition> {
+        match (self, current) {
+            (Self::Rigid(a), Self::Rigid(b)) => Change::between(a, b).map(Transition::Rigid),
+            (Self::Skeleton(a), Self::Skeleton(b)) => {
+                bones::between(a, b).map(Transition::Skeleton)
+            }
+            _ => None,
+        }
+    }
+}
+
 struct Pose {
     mesh: Mesh,
-    model: Matrix,
-    change: Option<Change>,
+    model: Transform,
+    change: Option<Transition>,
 }
 
 #[derive(Default)]
@@ -110,13 +137,13 @@ pub(super) struct Motion {
     start: Instant,
     span: Duration,
     pub interval: Duration,
-    changes: Vec<Option<Change>>,
+    changes: Vec<Option<Transition>>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Step<'a> {
     remaining: f32,
-    changes: &'a [Option<Change>],
+    changes: &'a [Option<Transition>],
 }
 
 impl History {
@@ -124,7 +151,7 @@ impl History {
         &mut self,
         now: Instant,
         interval: Duration,
-        draws: impl Iterator<Item = (&'a Mesh, Option<Matrix>)> + Clone,
+        draws: impl Iterator<Item = (&'a Mesh, Option<Transform>)> + Clone,
     ) -> Option<Motion> {
         let span = self
             .time
@@ -147,7 +174,7 @@ impl History {
                     let change = span
                         .and_then(|_| self.poses.get(&key(mesh))?.as_ref())
                         .filter(|old| mesh.matches(&old.mesh))
-                        .and_then(|old| Change::between(&old.model, &model));
+                        .and_then(|old| old.model.between(&model));
                     Some(Pose {
                         mesh: mesh.clone(),
                         model,
@@ -168,7 +195,7 @@ impl History {
         let changes = draws
             .map(|(mesh, model)| {
                 model?;
-                self.poses.get(&key(mesh))?.as_ref()?.change
+                self.poses.get(&key(mesh))?.as_ref()?.change.clone()
             })
             .collect();
         Some(Motion {
@@ -194,11 +221,10 @@ impl Motion {
 }
 impl Step<'_> {
     pub fn local(self, index: usize) -> Option<Matrix> {
-        self.changes
-            .get(index)
-            .copied()
-            .flatten()
-            .map(|c| c.local(self.remaining))
+        let Transition::Rigid(change) = self.changes.get(index)?.as_ref()? else {
+            return None;
+        };
+        Some(change.local(self.remaining))
     }
 }
 pub(super) fn column(local: &Matrix, values: [f32; 4], normal: bool) -> [f32; 4] {

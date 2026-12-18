@@ -164,6 +164,8 @@ mod buffer_tests;
 mod common;
 #[path = "renderer/output.rs"]
 mod output_tests;
+#[path = "renderer/skeleton.rs"]
+mod skeleton_tests;
 #[path = "renderer/sprites.rs"]
 mod sprite_tests;
 #[path = "renderer/targets.rs"]
