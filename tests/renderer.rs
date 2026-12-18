@@ -3,6 +3,7 @@ fn quad(assets: &Assets) -> Mesh {
     let corners = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
     let vertices = corners.map(|position| Vertex {
         position,
+        rhw: 1.,
         rgba: [255; 4],
         uv: [0.5; 2],
     });
@@ -101,6 +102,7 @@ fn rejects_stale_device_and_malformed_resources() {
     let gpu = renderer.assets();
     let foreign = Renderer::new(Driver::Warp, 30, 30).unwrap().assets();
     let v = Vertex {
+        rhw: 1.,
         position: [0.; 3],
         rgba: [255; 4],
         uv: [0.; 2],
@@ -154,16 +156,19 @@ fn worker_owns_the_newest_frame() {
     );
 }
 
-#[test]
-#[ignore = "requires a desktop session and physical D3D11 hardware"]
-fn hardware_swap_chain() {
-    use std::{
-        ptr::null_mut,
-        time::{Duration, Instant},
-    };
-    use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+struct Window(HWND);
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0.0);
+        }
+    }
+}
+fn hidden_window() -> Window {
+    use std::ptr::null_mut;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
     // SAFETY: this test owns a hidden static window and dispatches its messages
     // on this thread until after DXGI releases the swap chain.
     let window = unsafe {
@@ -183,15 +188,15 @@ fn hardware_swap_chain() {
         )
     };
     assert!(!window.is_null());
-    struct Window(HWND);
-    impl Drop for Window {
-        fn drop(&mut self) {
-            unsafe {
-                DestroyWindow(self.0.0);
-            }
-        }
-    }
-    let host = Window(HWND(window));
+    Window(HWND(window))
+}
+
+#[test]
+#[ignore = "requires a desktop session and physical D3D11 hardware"]
+fn hardware_swap_chain() {
+    use std::time::{Duration, Instant};
+    let host = hidden_window();
+    let window = host.0.0;
     let mut renderer = Renderer::new(Driver::Hardware, 128, 64).unwrap();
     let pool = std::sync::Arc::new(Executor::new(7).unwrap());
     assert!(renderer.present().is_err());
@@ -240,4 +245,291 @@ fn hardware_swap_chain() {
         vec![[141, 55, 18, 255]; 128 * 96]
     );
     renderer.detach_window();
+}
+
+use samp_stabilizer::renderer::d3d9::{Indices, Stream};
+use windows::Win32::Graphics::Direct3D9::*;
+
+const SCREEN: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+fn screen_vertices() -> Vec<u8> {
+    let mut out = Vec::new();
+    for (x, y, color) in [
+        (12.5f32, 8.5f32, 0xffff0000u32),
+        (109.5, 8.5, 0xff00ff00),
+        (109.5, 47.5, 0xff0000ff),
+        (12.5, 47.5, 0xffe6d5bd),
+    ] {
+        for value in [
+            x.to_bits(),
+            y.to_bits(),
+            0.25f32.to_bits(),
+            1f32.to_bits(),
+            color,
+            0,
+            0,
+        ] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn reference_image(window: HWND, vertices: &[u8]) -> windows::core::Result<Vec<[u8; 4]>> {
+    use std::ptr::{null, null_mut};
+    assert_eq!(vertices.len(), 4 * 28);
+    // SAFETY: the hardware test owns the hidden window, device and complete FVF
+    // records. All D3D9 operations run on the window thread.
+    unsafe {
+        let d3d = Direct3DCreate9(D3D_SDK_VERSION).expect("D3D9 runtime");
+        let mut settings = D3DPRESENT_PARAMETERS {
+            BackBufferWidth: 128,
+            BackBufferHeight: 64,
+            BackBufferFormat: D3DFMT_A8R8G8B8,
+            BackBufferCount: 1,
+            hDeviceWindow: window,
+            Windowed: true.into(),
+            SwapEffect: D3DSWAPEFFECT_DISCARD,
+            PresentationInterval: D3DPRESENT_INTERVAL_IMMEDIATE as u32,
+            ..Default::default()
+        };
+        let mut device = None;
+        d3d.CreateDevice(
+            0,
+            D3DDEVTYPE_HAL,
+            window,
+            D3DCREATE_HARDWARE_VERTEXPROCESSING as u32,
+            &mut settings,
+            &mut device,
+        )?;
+        let device = device.unwrap();
+        device.SetFVF(SCREEN)?;
+        device.SetRenderState(D3DRS_LIGHTING, 0)?;
+        device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32)?;
+        device.SetRenderState(D3DRS_ZENABLE, 0)?;
+        device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32)?;
+        device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE)?;
+        device.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)?;
+        device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE)?;
+        device.Clear(0, null(), D3DCLEAR_TARGET as u32, 0xff000000, 1., 0)?;
+        device.BeginScene()?;
+        device.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices.as_ptr().cast(), 28)?;
+        device.EndScene()?;
+        let source = device.GetRenderTarget(0)?;
+        let mut copy = None;
+        device.CreateOffscreenPlainSurface(
+            128,
+            64,
+            D3DFMT_A8R8G8B8,
+            D3DPOOL_SYSTEMMEM,
+            &mut copy,
+            null_mut(),
+        )?;
+        let copy = copy.unwrap();
+        device.GetRenderTargetData(&source, &copy)?;
+        let mut pixels = vec![[0u8; 4]; 128 * 64];
+        let mut map = D3DLOCKED_RECT::default();
+        copy.LockRect(&mut map, null(), D3DLOCK_READONLY as u32)?;
+        assert!(map.Pitch >= 512 && !map.pBits.is_null());
+        for (y, row) in pixels.chunks_exact_mut(128).enumerate() {
+            let line = map.pBits.cast::<u8>().add(y * map.Pitch as usize);
+            for (x, dest) in row.iter_mut().enumerate() {
+                let [b, g, r, a] = line.cast::<[u8; 4]>().add(x).read_unaligned();
+                *dest = [r, g, b, a];
+            }
+        }
+        copy.UnlockRect()?;
+        Ok(pixels)
+    }
+}
+
+#[test]
+#[ignore = "requires physical D3D9 and D3D11 devices"]
+fn hardware_d3d9_comparison() {
+    let host = hidden_window();
+    let data = screen_vertices();
+    let expected = reference_image(host.0, &data).unwrap();
+    let mut renderer = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let pool = Executor::new(7).unwrap();
+    let source = Stream {
+        fvf: SCREEN,
+        stride: 28,
+        vertices: &data,
+        primitive: D3DPT_TRIANGLEFAN,
+        indices: Indices::Sequential,
+        extent: renderer.size(),
+        palette: &[],
+    };
+    let (mesh, _) = source.upload(&renderer.assets(), &pool).unwrap();
+    let mut draw = Draw::new(mesh);
+    draw.blend = Blend::Overlay;
+    let frame = Frame {
+        draws: vec![draw],
+        ..Default::default()
+    };
+    renderer.draw(&frame, &pool).unwrap();
+    let actual = renderer.pixels().unwrap();
+    let colored = expected.iter().filter(|p| p[..3] != [0; 3]).count();
+    let differences = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+    let error = actual
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap();
+    println!(
+        "compared={} colored={colored} differences={differences} max_error={error}",
+        actual.len()
+    );
+    assert_eq!(colored, 97 * 39);
+    assert!(error <= 1);
+}
+
+fn check_skin(driver: Driver) {
+    let mut renderer = Renderer::new(driver, 256, 128).unwrap();
+    let assets = renderer.assets();
+    let mut palette = [IDENTITY; 2];
+    palette[0][3][0] = -1.;
+    palette[1][3][0] = 1.;
+    let mut bytes = Vec::new();
+    let mut indices = Vec::new();
+    for cell in 0..4096u16 {
+        indices.extend([0, 1, 2, 2, 3, 0].map(|i| cell * 4 + i));
+        for [u, v] in [[0, 0], [1, 0], [1, 1], [0, 1]] {
+            let x = f32::from(cell % 64 + u) / 64. - 0.5;
+            let y = f32::from(cell / 64 + v) / 32. - 1.;
+            let words = [
+                x.to_bits(),
+                y.to_bits(),
+                0.25f32.to_bits(),
+                0.25f32.to_bits(),
+                0xffff0100,
+                0xff8822f1,
+            ];
+            bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        }
+    }
+    let pool = Executor::new(7).unwrap();
+    let source = Stream {
+        fvf: D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_DIFFUSE,
+        stride: 24,
+        vertices: &bytes,
+        primitive: D3DPT_TRIANGLELIST,
+        indices: Indices::Short(&indices),
+        extent: renderer.size(),
+        palette: &palette,
+    };
+    let (mesh, report) = source.upload(&assets, &pool).unwrap();
+    println!("skin {report:?}");
+    assert!(report.scheduled);
+    let frame = Frame {
+        draws: vec![Draw::new(mesh)],
+        ..Frame::default()
+    };
+    renderer.draw(&frame, &pool).unwrap();
+    for row in renderer.pixels().unwrap().chunks_exact(256) {
+        assert_eq!(&row[..128], &[[0, 0, 0, 255]; 128]);
+        assert_eq!(&row[128..], &[[0x88, 0x22, 0xf1, 255]; 128]);
+    }
+    assert!(
+        Stream {
+            palette: &palette[..1],
+            ..source
+        }
+        .upload(&assets, &pool)
+        .is_err()
+    );
+    assert!(
+        Stream {
+            stride: 0,
+            ..source
+        }
+        .upload(&assets, &pool)
+        .is_err()
+    );
+    assert!(
+        Stream {
+            indices: Indices::Long(&[0, 1, u32::MAX]),
+            ..source
+        }
+        .upload(&assets, &pool)
+        .is_err()
+    );
+    let mut invalid = bytes.clone();
+    invalid[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(
+        Stream {
+            vertices: &invalid,
+            ..source
+        }
+        .upload(&assets, &pool)
+        .is_err()
+    );
+}
+
+#[test]
+fn skin_weights_and_invalid_streams() {
+    check_skin(Driver::Warp);
+}
+#[test]
+#[ignore = "requires physical D3D11 hardware"]
+fn hardware_skin() {
+    check_skin(Driver::Hardware);
+}
+
+#[test]
+fn legacy_rasters_check_stride_and_decode_colors() {
+    let mut renderer = Renderer::new(Driver::Warp, 16, 16).unwrap();
+    let assets = renderer.assets();
+    let pool = Executor::new(0).unwrap();
+    let mut frame = Frame {
+        draws: vec![Draw::new(quad(&assets))],
+        ..Frame::default()
+    };
+    assert!(assets.raster([4, 4], D3DFMT_DXT5, 16, &[0; 15]).is_err());
+    assert!(assets.raster([4, 4], D3DFMT_DXT1, 7, &[0; 8]).is_err());
+    assert!(assets.raster([2, 4], D3DFMT_DXT1, 8, &[0; 8]).is_err());
+    assert!(
+        assets
+            .raster([1, 1], D3DFMT_A8R8G8B8, u32::MAX, &[0; 4])
+            .is_err()
+    );
+    for (format, pitch, bytes, expected) in [
+        (
+            D3DFMT_A8R8G8B8,
+            8,
+            &[3, 5, 7, 9, 0, 0, 0, 0][..],
+            [7, 5, 3, 9],
+        ),
+        (D3DFMT_R5G6B5, 2, &[0xe0, 0x07][..], [0, 255, 0, 255]),
+        (
+            D3DFMT_DXT1,
+            8,
+            &[0, 0xf8, 0, 0, 0, 0, 0, 0][..],
+            [255, 0, 0, 255],
+        ),
+        (
+            D3DFMT_DXT3,
+            16,
+            &[
+                255, 255, 255, 255, 255, 255, 255, 255, 0x1f, 0, 0, 0, 0, 0, 0, 0,
+            ][..],
+            [0, 0, 255, 255],
+        ),
+        (
+            D3DFMT_DXT5,
+            16,
+            &[255, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x07, 0, 0, 0, 0, 0, 0][..],
+            [0, 255, 0, 255],
+        ),
+    ] {
+        let size = if matches!(format, D3DFMT_DXT1 | D3DFMT_DXT3 | D3DFMT_DXT5) {
+            4
+        } else {
+            1
+        };
+        frame.draws[0].texture = Some(assets.raster([size; 2], format, pitch, bytes).unwrap());
+        renderer.draw(&frame, &pool).unwrap();
+        assert_eq!(renderer.pixels().unwrap()[0], expected);
+    }
 }

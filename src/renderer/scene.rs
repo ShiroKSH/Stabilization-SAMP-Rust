@@ -18,6 +18,18 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub rgba: [u8; 4],
     pub uv: [f32; 2],
+    /// One for world coordinates. Screen-space vertices retain the source 1/w.
+    pub rhw: f32,
+}
+impl Default for Vertex {
+    fn default() -> Self {
+        Self {
+            position: [0.; 3],
+            rgba: [255; 4],
+            uv: [0.; 2],
+            rhw: 1.,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -86,7 +98,11 @@ impl Bounds {
         let mut low = [f32::INFINITY; 3];
         let mut high = [f32::NEG_INFINITY; 3];
         for v in input {
-            if !v.position.iter().chain(&v.uv).all(|c| c.is_finite()) {
+            if !v.position.iter().chain(&v.uv).all(|c| c.is_finite())
+                || !v.rhw.is_finite()
+                || v.rhw <= 0.
+                || !v.rhw.recip().is_finite()
+            {
                 return None;
             }
             for axis in 0..3 {
@@ -132,7 +148,7 @@ pub(super) struct Instance {
     pub tint: [u8; 4],
     pub cutoff: f32,
 }
-const _: () = assert!(size_of::<Vertex>() == 24 && size_of::<Instance>() == 72);
+const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 72);
 
 pub fn compose(left: &Matrix, right: &Matrix) -> Matrix {
     left.map(|row| {

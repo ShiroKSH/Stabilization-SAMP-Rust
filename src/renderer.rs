@@ -1,5 +1,6 @@
 //! Retained geometry, parallel visibility and an immediate Direct3D 11 context.
 mod assets;
+pub mod d3d9;
 mod display;
 mod pipeline;
 mod scene;
@@ -141,6 +142,7 @@ impl Renderer {
                         Some(offsets.as_ptr()),
                     );
                     ctx.IASetIndexBuffer(&mesh.indices, DXGI_FORMAT_R32_UINT, 0);
+                    ctx.IASetPrimitiveTopology(mesh.topology);
                     ctx.PSSetShaderResources(0, Some(&[Some(image.clone())]));
                     ctx.DrawIndexedInstanced(mesh.count, batch.count, 0, 0, batch.base);
                 }

@@ -13,6 +13,7 @@ pub(super) struct Geometry {
     pub vertices: ID3D11Buffer,
     pub indices: ID3D11Buffer,
     pub count: u32,
+    pub topology: D3D_PRIMITIVE_TOPOLOGY,
     pub bounds: Bounds,
     owner: Arc<()>,
 }
@@ -120,19 +121,36 @@ impl Assets {
         unsafe { output(|p| self.device.CreateBuffer(&desc, Some(&init), Some(p))) }
     }
     pub fn mesh(&self, vertices: &[Vertex], indices: &[u32]) -> Result<Mesh> {
+        self.primitive(vertices, indices, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+    }
+    pub(super) fn primitive(
+        &self,
+        vertices: &[Vertex],
+        indices: &[u32],
+        topology: D3D_PRIMITIVE_TOPOLOGY,
+    ) -> Result<Mesh> {
+        let valid = match topology {
+            D3D_PRIMITIVE_TOPOLOGY_POINTLIST => true,
+            D3D_PRIMITIVE_TOPOLOGY_LINELIST => indices.len().is_multiple_of(2),
+            D3D_PRIMITIVE_TOPOLOGY_LINESTRIP => indices.len() >= 2,
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST => indices.len().is_multiple_of(3),
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP => indices.len() >= 3,
+            _ => false,
+        };
         if vertices.len() > 4_194_304
             || indices.len() > 16_777_216
             || indices.is_empty()
-            || !indices.len().is_multiple_of(3)
+            || !valid
             || indices.iter().any(|&i| i as usize >= vertices.len())
         {
-            return Err(invalid("invalid triangle list"));
+            return Err(invalid("invalid primitive or index"));
         }
         let bounds = Bounds::from_vertices(vertices).ok_or_else(|| invalid("invalid vertex"))?;
         Ok(Mesh(Arc::new(Geometry {
             vertices: self.upload(vertices, D3D11_BIND_VERTEX_BUFFER)?,
             indices: self.upload(indices, D3D11_BIND_INDEX_BUFFER)?,
             count: indices.len() as u32,
+            topology,
             bounds,
             owner: self.owner.clone(),
         })))
@@ -144,12 +162,48 @@ impl Assets {
         {
             return Err(invalid("invalid texture dimensions"));
         }
+        self.texture_data(
+            width,
+            height,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            width * 4,
+            rgba.as_flattened(),
+        )
+    }
+    pub(super) fn texture_data(
+        &self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        pitch: u32,
+        data: &[u8],
+    ) -> Result<Texture> {
+        let (block, bytes) = match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM => (1, 4),
+            DXGI_FORMAT_B5G6R5_UNORM | DXGI_FORMAT_B5G5R5A1_UNORM | DXGI_FORMAT_B4G4R4A4_UNORM => {
+                (1, 2)
+            }
+            DXGI_FORMAT_BC1_UNORM => (4, 8),
+            DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC3_UNORM => (4, 16),
+            _ => return Err(invalid("unsupported texture format")),
+        };
+        if !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
+            || !width.is_multiple_of(block)
+            || !height.is_multiple_of(block)
+            || pitch < width / block * bytes
+            || u64::from(pitch) * u64::from(height / block) > data.len() as u64
+        {
+            return Err(invalid("invalid texture stride or size"));
+        }
         let spec = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -159,8 +213,8 @@ impl Assets {
             ..Default::default()
         };
         let init = D3D11_SUBRESOURCE_DATA {
-            pSysMem: rgba.as_ptr().cast(),
-            SysMemPitch: width * 4,
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: pitch,
             SysMemSlicePitch: 0,
         };
         // SAFETY: one fully initialized mip level. The view retains the texture.

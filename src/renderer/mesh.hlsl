@@ -2,6 +2,7 @@ struct Input {
     float3 position : POSITION;
     float4 color : COLOR0;
     float2 uv : TEXCOORD0;
+    float rhw : RHW;
     float4 x : TRANSFORM0;
     float4 y : TRANSFORM1;
     float4 z : TRANSFORM2;
@@ -19,7 +20,7 @@ struct Pixel {
 
 Pixel project(Input v) {
     Pixel p;
-    p.position = v.position.x * v.x + v.position.y * v.y + v.position.z * v.z + v.origin;
+    p.position = (v.position.x * v.x + v.position.y * v.y + v.position.z * v.z + v.origin) / v.rhw;
     p.color = v.color * v.tint;
     p.uv = v.uv;
     p.threshold = v.threshold;

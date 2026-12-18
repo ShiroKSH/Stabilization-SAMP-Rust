@@ -39,7 +39,7 @@ pub(super) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3D
     }
     code.ok_or_else(|| invalid("shader compiler produced no code"))
 }
-fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 9] {
+fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 10] {
     let element = |semantic, index, format, slot, offset| D3D11_INPUT_ELEMENT_DESC {
         SemanticName: semantic,
         SemanticIndex: index,
@@ -57,6 +57,7 @@ fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 9] {
         element(s!("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0),
         element(s!("COLOR"), 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 12),
         element(s!("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT, 0, 16),
+        element(s!("RHW"), 0, DXGI_FORMAT_R32_FLOAT, 0, 24),
         element(s!("TRANSFORM"), 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0),
         element(s!("TRANSFORM"), 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16),
         element(s!("TRANSFORM"), 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32),
@@ -163,9 +164,6 @@ impl Pipeline {
         // SAFETY: all states belong to the immediate context's device.
         unsafe {
             ctx.IASetInputLayout(&self.layout);
-            ctx.IASetPrimitiveTopology(
-                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            );
             ctx.RSSetState(&self.raster);
             ctx.VSSetShader(&self.vs, None);
             ctx.PSSetShader(&self.ps, None);
