@@ -65,7 +65,14 @@ impl Surface {
     }
 }
 
-pub(super) fn full_target(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<bool> {
+pub(super) fn samples(mode: D3DMULTISAMPLE_TYPE, quality: u32) -> Result<u32> {
+    match (mode, quality) {
+        (D3DMULTISAMPLE_NONE, 0) => Ok(1),
+        (D3DMULTISAMPLE_TYPE(n @ (2 | 4 | 8)), 0) => Ok(n as u32),
+        _ => Err(invalid("unsupported D3D9 multisample pattern")),
+    }
+}
+pub(super) fn full_target(d: &IDirect3DDevice9, extent: [u32; 2], count: u32) -> Result<bool> {
     let mut view = D3DVIEWPORT9::default();
     let mut desc = D3DSURFACE_DESC::default();
     // SAFETY: compare COM identities rather than inferring a back buffer by size.
@@ -76,7 +83,7 @@ pub(super) fn full_target(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<bool
         let buffer = d.GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO)?;
         Ok(current.cast::<IUnknown>()? == buffer.cast::<IUnknown>()?
             && [desc.Width, desc.Height] == extent
-            && desc.MultiSampleType == D3DMULTISAMPLE_NONE
+            && samples(desc.MultiSampleType, desc.MultiSampleQuality)? == count
             && matches!(desc.Format, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)
             && [view.X, view.Y] == [0, 0]
             && [view.Width, view.Height] == extent
@@ -244,6 +251,7 @@ impl Material {
     pub fn read(
         d: &IDirect3DDevice9,
         extent: [u32; 2],
+        count: u32,
         available: usize,
         cleared_depth: bool,
     ) -> Result<Self> {
@@ -272,7 +280,10 @@ impl Material {
             }
             Ok(value)
         };
-        if !full_target(d, extent)?
+        if !full_target(d, extent, count)?
+            || (count > 1
+                && (get(D3DRS_MULTISAMPLEANTIALIAS)? == 0
+                    || get(D3DRS_MULTISAMPLEMASK)? != u32::MAX))
             || get(D3DRS_CULLMODE)? != D3DCULL_NONE.0 as u32
             || get(D3DRS_SHADEMODE)? != D3DSHADE_GOURAUD.0 as u32
             || get(D3DRS_DITHERENABLE)? != 0

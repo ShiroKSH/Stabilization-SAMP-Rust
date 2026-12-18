@@ -8,6 +8,8 @@ pub(super) struct Target {
     pub width: u32,
     pub height: u32,
     pub color: ID3D11Texture2D,
+    pub samples: u32,
+    multisampled: Option<ID3D11Texture2D>,
     pub view: ID3D11RenderTargetView,
     pub depth: ID3D11DepthStencilView,
     readback: Option<ID3D11Texture2D>,
@@ -29,30 +31,85 @@ pub(super) fn spec(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
     }
 }
 impl Target {
-    pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, width: u32, height: u32, samples: u32) -> Result<Self> {
         if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
             return Err(invalid("invalid render target size"));
         }
-        let rgba = spec(width, height);
+        if !matches!(samples, 1 | 2 | 4 | 8) {
+            return Err(invalid("invalid multisample count"));
+        }
+        let rgba = D3D11_TEXTURE2D_DESC {
+            Format: if samples > 1 {
+                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            },
+            ..spec(width, height)
+        };
+        let raster = D3D11_TEXTURE2D_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: samples,
+                Quality: 0,
+            },
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..rgba
+        };
         let z = D3D11_TEXTURE2D_DESC {
             Format: DXGI_FORMAT_D32_FLOAT,
             BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
-            ..rgba
+            ..raster
         };
-        // SAFETY: single-sample color and depth textures share one size and device.
+        // SAFETY: the two bound attachments share one sample pattern and size.
+        // Display, shared output and readback use the single-sample image.
         unsafe {
+            if samples > 1
+                && (device.CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, samples)? == 0
+                    || device.CheckMultisampleQualityLevels(rgba.Format, samples)? == 0
+                    || device.CheckMultisampleQualityLevels(z.Format, samples)? == 0)
+            {
+                return Err(invalid("multisampling unavailable on this device"));
+            }
             let color = output(|out| device.CreateTexture2D(&rgba, None, Some(out)))?;
-            let view = output(|out| device.CreateRenderTargetView(&color, None, Some(out)))?;
+            let multisampled = if samples > 1 {
+                Some(output(|out| {
+                    device.CreateTexture2D(&raster, None, Some(out))
+                })?)
+            } else {
+                None
+            };
+            let source = multisampled.as_ref().unwrap_or(&color);
+            // Write the original D3D9 channel values. Decode and encode sRGB
+            // only while combining samples, preserving fully covered pixels.
+            let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2DMS,
+                ..Default::default()
+            };
+            let view = output(|out| {
+                device.CreateRenderTargetView(source, (samples > 1).then_some(&desc), Some(out))
+            })?;
             let buffer = output(|out| device.CreateTexture2D(&z, None, Some(out)))?;
             let depth = output(|out| device.CreateDepthStencilView(&buffer, None, Some(out)))?;
             Ok(Self {
                 width,
                 height,
                 color,
+                samples,
+                multisampled,
                 view,
                 depth,
                 readback: None,
             })
+        }
+    }
+
+    pub fn resolve(&self, ctx: &ID3D11DeviceContext) {
+        if let Some(source) = &self.multisampled {
+            // SAFETY: color and source match except for sample count.
+            unsafe {
+                ctx.ResolveSubresource(&self.color, 0, source, 0, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+            }
         }
     }
 

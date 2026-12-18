@@ -889,6 +889,112 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
 }
 
 #[test]
+fn warp_multisample_resolves_before_readback_and_resize() {
+    assert!(Renderer::with_samples(Driver::Warp, 64, 32, 3).is_err());
+    let mut gpu = Renderer::with_samples(Driver::Warp, 64, 32, 4).unwrap();
+    let pool = Executor::new(0).unwrap();
+    let mesh = quad(&gpu.assets());
+    for (w, h) in [(64, 32), (97, 53)] {
+        gpu.resize(w, h).unwrap();
+        assert_eq!(gpu.samples(), 4);
+        let color = [42, 113, 193, 240];
+        let frame = Frame {
+            draws: vec![sample(&mesh, 0.5, color, Blend::Opaque)],
+            ..Default::default()
+        };
+        gpu.draw(&frame, &pool).unwrap();
+        let image = gpu.pixels().unwrap();
+        assert_eq!(image.len(), (w * h) as usize);
+        assert!(
+            image
+                .iter()
+                .all(|p| p.iter().zip(color).all(|(&x, y)| x.abs_diff(y) <= 1)),
+            "{:?}",
+            image[0]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires hardware MSAA 2x and a Windows desktop"]
+fn hardware_ordinary_msaa_ultrawide() {
+    use std::{
+        ptr::{null, null_mut},
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    let host = common::hidden_window_size(3440, 1440);
+    let native = common::device9_mode(host.0, [3440, 1440], D3DMULTISAMPLE_2_SAMPLES).unwrap();
+    let triangle = [[6.5f32, 5.5], [3422.5, 1398.5], [140.5, 1386.5]].map(|[x, y]| {
+        [
+            x.to_bits(),
+            y.to_bits(),
+            0.25f32.to_bits(),
+            1f32.to_bits(),
+            u32::MAX,
+            0,
+            0,
+        ]
+    });
+    let draw = |d: &IDirect3DDevice9| unsafe {
+        begin_native(d);
+        d.DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, triangle.as_ptr().cast(), 28)
+            .unwrap();
+        d.EndScene().unwrap();
+    };
+    draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let mut gpu = Renderer::new(Driver::Hardware, 3440, 1440).unwrap();
+    let pool = std::sync::Arc::new(Executor::new(7).unwrap());
+    assert!(device9::Adapter::new(&native, gpu, pool.clone()).is_err());
+    let api = device9::Adapter::windowed(&native, pool).unwrap();
+    draw(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    assert_eq!(api.totals().frames, 1, "{:?}", api.last_error());
+    api.close().unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some((output, progress)) = api.finish().unwrap() {
+            assert_eq!(progress.rendered, 1);
+            gpu = output;
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        unsafe {
+            PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(gpu.samples(), 2);
+    let pixels = gpu.pixels().unwrap();
+    let diff = pixels.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    let edge = pixels.iter().filter(|p| p[0] != 0 && p[0] != 255).count();
+    let max = pixels
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap();
+    println!(
+        "MSAA2 compared={} edge={edge} diff={diff} max={max}",
+        pixels.len()
+    );
+    if let Some((a, b)) = pixels.iter().zip(&expected).find(|(p, q)| p != q) {
+        println!("edge D3D11={a:?} D3D9={b:?}");
+    }
+    assert!(edge > 1000);
+    assert!(max <= 1);
+    gpu.detach_window();
+    gpu.resize(128, 64).unwrap();
+    assert_eq!(gpu.samples(), 2);
+}
+
+#[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_replay_keeps_previous_texture() {
     use windows::core::Interface;

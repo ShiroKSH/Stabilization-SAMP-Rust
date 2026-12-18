@@ -8,6 +8,7 @@ pub struct Settings {
     pub expand: bool,
     pub batch: usize,
     pub log_seconds: u32,
+    pub windowed_d3d9: bool,
 }
 
 impl Default for Settings {
@@ -18,6 +19,7 @@ impl Default for Settings {
             expand: true,
             batch: 65536,
             log_seconds: 5,
+            windowed_d3d9: false,
         }
     }
 }
@@ -62,6 +64,7 @@ impl Settings {
                 "expandsinglecpu" if n <= 1 => result.expand = n == 1,
                 "minbatch" if (512..=4194304).contains(&n) => result.batch = n as usize,
                 "logseconds" if n <= 600 => result.log_seconds = n,
+                "windowedd3d9" if n <= 1 => result.windowed_d3d9 = n == 1,
                 _ => return Err(invalid()),
             }
         }
@@ -79,7 +82,14 @@ fn factory_settings_and_bounds() {
         Settings::parse("\u{feff}[runtime]\r\nEnabled=0 ; comment\r\nThreads=4\nExpandSingleCpu=0")
             .unwrap();
     assert!(!v.enabled && !v.expand && v.threads == 4);
+    assert!(!v.windowed_d3d9);
+    assert!(
+        Settings::parse("[Runtime]\nWindowedD3D9=1")
+            .unwrap()
+            .windowed_d3d9
+    );
     for line in [
+        "WindowedD3D9=2",
         "Enabled=-1",
         "MinBatch=0",
         "Threads=400",

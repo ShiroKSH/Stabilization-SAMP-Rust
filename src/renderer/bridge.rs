@@ -159,11 +159,40 @@ struct Active {
 struct Sessions {
     direct: Option<Active>,
     device9: bool,
+    #[cfg(target_arch = "x86")]
+    game: std::sync::Weak<crate::game_device::Metrics>,
 }
 static ACTIVE: Mutex<Sessions> = Mutex::new(Sessions {
     direct: None,
     device9: false,
+    #[cfg(target_arch = "x86")]
+    game: std::sync::Weak::new(),
 });
+
+impl Sessions {
+    fn game_active(&self) -> bool {
+        #[cfg(target_arch = "x86")]
+        {
+            self.game.strong_count() != 0
+        }
+        #[cfg(not(target_arch = "x86"))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(target_arch = "x86")]
+pub(crate) fn reserve_game(metrics: &Arc<crate::game_device::Metrics>) -> bool {
+    let Ok(mut sessions) = ACTIVE.try_lock() else {
+        return false;
+    };
+    if sessions.device9 || sessions.direct.is_some() || sessions.game_active() {
+        return false;
+    }
+    sessions.game = Arc::downgrade(metrics);
+    true
+}
 
 // Never take ACTIVE from the log thread. Entry points reject a contended
 // session lock to prevent reentrant calls during a window message.
@@ -224,7 +253,10 @@ fn enter(action: impl FnOnce(&mut Option<Active>) -> Result<i32>) -> i32 {
     let Ok(mut session) = ACTIVE.try_lock() else {
         return E_FAIL.0;
     };
-    if session.device9 || session.direct.as_ref().is_some_and(|s| s.owner != caller()) {
+    if session.game_active()
+        || session.device9
+        || session.direct.as_ref().is_some_and(|s| s.owner != caller())
+    {
         return E_FAIL.0;
     }
     action(&mut session.direct).unwrap_or_else(|e| e.code().0)
@@ -233,7 +265,7 @@ pub(super) fn enter_device(action: impl FnOnce(&mut bool) -> Result<i32>) -> i32
     let Ok(mut sessions) = ACTIVE.try_lock() else {
         return E_FAIL.0;
     };
-    if sessions.direct.is_some() {
+    if sessions.game_active() || sessions.direct.is_some() {
         return E_FAIL.0;
     }
     action(&mut sessions.device9).unwrap_or_else(|e| e.code().0)

@@ -43,11 +43,14 @@ struct Batch {
     bytes: usize,
 }
 struct State {
+    #[cfg(target_arch = "x86")]
+    game: Option<Arc<crate::game_device::Metrics>>,
     cache: resources::Cache,
     pool: Arc<Executor>,
     assets: Assets,
     worker: Option<RenderWorker>,
     size: [u32; 2],
+    samples: u32,
     scene: bool,
     closing: bool,
     batch: Option<Batch>,
@@ -96,7 +99,13 @@ impl Adapter {
                 return Err(invalid("unsupported D3D9 presentation settings"));
             }
         }
-        let mut gpu = Renderer::new(Driver::Hardware, p.BackBufferWidth, p.BackBufferHeight)?;
+        let samples = state::samples(p.MultiSampleType, p.MultiSampleQuality)?;
+        let mut gpu = Renderer::with_samples(
+            Driver::Hardware,
+            p.BackBufferWidth,
+            p.BackBufferHeight,
+            samples,
+        )?;
         gpu.attach_display(
             p.hDeviceWindow,
             p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
@@ -115,7 +124,8 @@ impl Adapter {
             return Err(invalid("requires a single-threaded non-pure D3D9 device"));
         }
         let size = renderer.size();
-        if !state::full_target(native, size)? {
+        let samples = renderer.samples();
+        if !state::full_target(native, size, samples)? {
             return Err(invalid("unexpected initial back buffer"));
         }
         let assets = renderer.assets();
@@ -124,11 +134,14 @@ impl Adapter {
         #[cfg(target_arch = "x86")]
         super::bridge::observe(&worker);
         let state = State {
+            #[cfg(target_arch = "x86")]
+            game: None,
             cache: Default::default(),
             pool,
             assets,
             worker: Some(worker),
             size,
+            samples,
             scene: false,
             closing: false,
             batch: None,
@@ -154,6 +167,14 @@ impl Adapter {
     }
     pub fn device(&self) -> &IDirect3DDevice9 {
         &self.device
+    }
+    #[cfg(target_arch = "x86")]
+    pub(crate) fn for_game(
+        self,
+        metrics: Arc<crate::game_device::Metrics>,
+    ) -> Result<IDirect3DDevice9> {
+        self.inner().borrow()?.game = Some(metrics);
+        Ok(self.device)
     }
     pub fn totals(&self) -> Totals {
         self.inner().state.borrow().totals
@@ -193,6 +214,19 @@ impl Adapter {
 }
 
 impl State {
+    fn report_frame(&mut self) {
+        #[cfg(target_arch = "x86")]
+        if let Some(game) = &self.game {
+            let stop = game.record(self.totals, self.closing);
+            if stop && self.worker.is_some() {
+                self.stop();
+                self.cache = Default::default();
+                // The in-game module stays pinned. Allow the worker to release
+                // its GPU objects without blocking the window's message loop.
+                self.worker.take();
+            }
+        }
+    }
     fn stop(&mut self) {
         self.closing = true;
         if let Some(worker) = &self.worker {
@@ -289,7 +323,7 @@ impl Device {
         let Ok(mut state) = self.borrow() else { return };
         if state.closing
             || state.worker.as_ref().is_none_or(RenderWorker::is_finished)
-            || !state::full_target(&self.native, state.size).unwrap_or(false)
+            || !state::full_target(&self.native, state.size, state.samples).unwrap_or(false)
         {
             return;
         }
@@ -322,15 +356,21 @@ impl Device {
         }
         let immediate = raw.immediate();
         let available = CAPTURE_BYTES - batch.bytes;
-        let result = Material::read(&self.native, state.size, available, batch.depth)
-            .and_then(|material| unsafe { raw.capture(&self.native, material) })
-            .and_then(|packet| {
-                if packet.bytes() > available {
-                    Err(invalid("draw exceeds frame budget"))
-                } else {
-                    Ok(packet)
-                }
-            });
+        let result = Material::read(
+            &self.native,
+            state.size,
+            state.samples,
+            available,
+            batch.depth,
+        )
+        .and_then(|material| unsafe { raw.capture(&self.native, material) })
+        .and_then(|packet| {
+            if packet.bytes() > available {
+                Err(invalid("draw exceeds frame budget"))
+            } else {
+                Ok(packet)
+            }
+        });
         let packet = match result {
             Ok(packet) => packet,
             Err(error) => {
@@ -370,6 +410,7 @@ impl Device {
                 Ok(()) => {
                     state.batch = None;
                     state.totals.frames += 1;
+                    state.report_frame();
                     return Ok(true);
                 }
                 Err(error) => state.reason = Some(error),
@@ -378,6 +419,7 @@ impl Device {
         state.flush(&self.native)?;
         state.drain()?;
         state.totals.native_frames += 1;
+        state.report_frame();
         Ok(false)
     }
 }

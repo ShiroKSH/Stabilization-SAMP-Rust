@@ -137,6 +137,7 @@ impl Pipeline {
             FillMode: D3D11_FILL_SOLID,
             CullMode: D3D11_CULL_NONE,
             DepthClipEnable: true.into(),
+            MultisampleEnable: true.into(),
             ..Default::default()
         };
         let sampler = D3D11_SAMPLER_DESC {

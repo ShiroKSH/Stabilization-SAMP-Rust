@@ -1,0 +1,408 @@
+//! Opt-in windowed presentation for the supported 32-bit RenderWare host.
+//! The system D3D9 device is owned by the window thread. Never transfer its
+//! interface during a vector calculation or from the bootstrap thread.
+use crate::executor::Executor;
+use crate::renderer::{
+    bridge,
+    device9::{Adapter, Totals},
+};
+use crate::startup::{lookup, page_contains};
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::{
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{
+        AtomicPtr, AtomicU32, AtomicUsize,
+        Ordering::{AcqRel, Acquire, Release},
+    },
+};
+use windows::Win32::Graphics::Direct3D9::{
+    D3DDEVICE_CREATION_PARAMETERS, D3DDEVTYPE_HAL, IDirect3DDevice9, IDirect3DDevice9_Vtbl,
+    IDirect3DDevice9Ex,
+};
+use windows::core::Interface;
+use windows_sys::Win32::System::{LibraryLoader::*, Memory::*, SystemInformation::*, Threading::*};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, KillTimer, SetTimer};
+
+// Retail 1.0 US x86 SDK data. RsGlobal.ps starts with the application's HWND.
+const PLATFORM: usize = 0xc17040 + 20;
+const DEVICE: usize = 0xc97c28;
+const WRITABLE: &[u32] = &[PAGE_READWRITE, PAGE_EXECUTE_READWRITE];
+
+struct Plan {
+    table: usize,
+    window: usize,
+}
+static PLAN: OnceLock<Plan> = OnceLock::new();
+static OWNER: AtomicU32 = AtomicU32::new(0);
+static TIMER: AtomicUsize = AtomicUsize::new(0);
+static STATE: Mutex<Status> = Mutex::new(Status::Info("off"));
+
+enum Status {
+    Info(&'static str),
+    Running(Weak<Metrics>),
+}
+#[derive(Default)]
+struct Sample {
+    totals: Totals,
+    consecutive_native: u32,
+    stopped: bool,
+}
+#[derive(Default)]
+pub(crate) struct Metrics(Mutex<Sample>);
+impl Metrics {
+    pub fn record(&self, totals: Totals, closing: bool) -> bool {
+        let Ok(mut snapshot) = self.0.lock() else {
+            return true;
+        };
+        snapshot.consecutive_native = if snapshot.totals.frames == totals.frames {
+            snapshot.consecutive_native.saturating_add(1)
+        } else {
+            0
+        };
+        snapshot.totals = totals;
+        // A scene that never translates should not keep paying capture costs.
+        snapshot.stopped |= closing || snapshot.consecutive_native >= 120;
+        snapshot.stopped
+    }
+}
+fn set(value: Status) {
+    if let Ok(mut guard) = STATE.lock() {
+        *guard = value
+    }
+}
+pub(crate) fn status() -> String {
+    let Ok(state) = STATE.lock() else {
+        return "d3d9=unknown".into();
+    };
+    match &*state {
+        Status::Info(reason) => format!("d3d9={reason}"),
+        Status::Running(weak) => {
+            let Some(metrics) = weak.upgrade() else {
+                return "d3d9=released".into();
+            };
+            let Ok(s) = metrics.0.lock() else {
+                return "d3d9=unknown".into();
+            };
+            let mode = if s.stopped { "native" } else { "tracking" };
+            let t = s.totals;
+            format!(
+                "d3d9={mode} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={}",
+                t.frames,
+                t.native_frames,
+                t.rejected_draws,
+                t.replayed_draws,
+                t.uploads,
+                t.helper_uploads,
+                t.upload_mask,
+                t.upload_peak
+            )
+        }
+    }
+}
+
+fn word(addr: usize) -> Option<usize> {
+    if !addr.is_multiple_of(align_of::<AtomicUsize>()) || !page_contains(addr, 4, WRITABLE) {
+        return None;
+    }
+    // SAFETY: field in the current supported 32-bit host's live platform data.
+    Some(unsafe { AtomicUsize::from_ptr(addr as *mut usize).load(Acquire) })
+}
+fn window() -> Option<(usize, u32)> {
+    let hwnd = word(word(PLATFORM)?)?;
+    let mut process = 0;
+    // SAFETY: Windows validates this handle. Accept our own window only.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd as _, &mut process);
+        (thread != 0 && process == GetCurrentProcessId()).then_some((hwnd, thread))
+    }
+}
+pub(crate) fn arm(table: usize) {
+    let Some((window, owner)) = window() else {
+        set(Status::Info("no_window"));
+        return;
+    };
+    if PLAN.set(Plan { table, window }).is_ok() {
+        set(Status::Info("waiting_owner"));
+        OWNER.store(owner, Release);
+    }
+}
+#[inline]
+pub(crate) fn defer_on_owner() {
+    let owner = OWNER.load(Acquire);
+    if owner == 0
+        || owner != unsafe { GetCurrentThreadId() }
+        || OWNER.compare_exchange(owner, 0, AcqRel, Acquire).is_err()
+    {
+        return;
+    }
+    // A thread timer uses a system-allocated ID. The module is pinned for the
+    // process lifetime. Only the normal message pump may run the callback.
+    let id = unsafe { SetTimer(null_mut(), 0, 10, Some(on_idle)) };
+    TIMER.store(id, Release);
+    set(Status::Info(if id == 0 {
+        "no_timer"
+    } else {
+        "waiting_idle"
+    }));
+}
+unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
+    if id == 0 || TIMER.compare_exchange(id, 0, AcqRel, Acquire).is_err() {
+        return;
+    }
+    unsafe {
+        KillTimer(null_mut(), id);
+    }
+    let Some(plan) = PLAN.get() else { return };
+    let Some(runtime) = crate::renderware::LIVE.get() else {
+        return;
+    };
+    let same = || {
+        lookup() == Some(plan.table)
+            && window() == Some((plan.window, unsafe { GetCurrentThreadId() }))
+    };
+    if !same() || !page_contains(DEVICE, 4, WRITABLE) {
+        set(Status::Info("host_changed"));
+        return;
+    }
+    // SAFETY: the supported edition owns one IDirect3DDevice9 reference in
+    // this aligned SDK field. Only its window thread can update it.
+    let slot = unsafe { AtomicPtr::from_ptr(DEVICE as *mut *mut c_void) };
+    let outcome = unsafe { connect(slot, plan.window, runtime.pool.clone(), same) };
+    set(match outcome {
+        Ok(report) => Status::Running(report),
+        Err(reason) => Status::Info(reason),
+    });
+}
+
+fn system_runtime() -> Option<*mut c_void> {
+    let mut name = [0u16; 1024];
+    // SAFETY: query only the already-loaded runtime and system directory names.
+    unsafe {
+        let handle = GetModuleHandleW(windows_sys::w!("d3d9.dll"));
+        if handle.is_null() {
+            return None;
+        }
+        let n = GetModuleFileNameW(handle, name.as_mut_ptr(), name.len() as u32) as usize;
+        if n == 0 || n >= name.len() {
+            return None;
+        }
+        let actual = String::from_utf16(&name[..n]).ok()?;
+        for get in [
+            GetSystemDirectoryW as unsafe extern "system" fn(*mut u16, u32) -> u32,
+            GetSystemWow64DirectoryW,
+        ] {
+            let n = get(name.as_mut_ptr(), name.len() as u32) as usize;
+            if n == 0 || n >= name.len() {
+                continue;
+            }
+            let directory = String::from_utf16(&name[..n]).ok()?;
+            if actual.eq_ignore_ascii_case(&format!(r"{directory}\d3d9.dll")) {
+                return Some(handle);
+            }
+        }
+        None
+    }
+}
+unsafe fn native_table(raw: *mut c_void) -> bool {
+    let Some(module) = system_runtime() else {
+        return false;
+    };
+    if raw.is_null() || !raw.cast::<usize>().is_aligned() || !page_contains(raw.addr(), 4, WRITABLE)
+    {
+        return false;
+    }
+    // SAFETY: inspect the COM identity only on the owning thread. Reject an
+    // application wrapper or a non-system implementation before calling it.
+    unsafe {
+        let table = raw.cast::<*const *const c_void>().read();
+        // D3D9 can allocate a dispatch table per device. Require each method
+        // to reside in the system runtime, regardless of the table's storage.
+        let bytes = size_of::<IDirect3DDevice9_Vtbl>();
+        if !table.is_aligned()
+            || !page_contains(
+                table.addr(),
+                bytes,
+                &[PAGE_READONLY, PAGE_READWRITE, PAGE_EXECUTE_READ],
+            )
+        {
+            return false;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        for index in 0..bytes / size_of::<*const c_void>() {
+            let address = table.add(index).read();
+            if VirtualQuery(address, &mut info, size_of_val(&info)) == 0
+                || info.State != MEM_COMMIT
+                || info.Type != MEM_IMAGE
+                || info.AllocationBase != module
+                || !matches!(info.Protect, PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// The caller owns a live native COM reference in slot and runs on its window
+// thread. The same predicate revalidates the host after DXGI message dispatch.
+unsafe fn connect(
+    slot: &AtomicPtr<c_void>,
+    expected: usize,
+    pool: Arc<Executor>,
+    same: impl FnOnce() -> bool,
+) -> Result<Weak<Metrics>, &'static str> {
+    let raw = slot.load(Acquire);
+    if !unsafe { native_table(raw) } {
+        return Err("nonstandard_device");
+    }
+    // SAFETY: borrow the host reference, then retain it across all driver calls.
+    let native = unsafe { IDirect3DDevice9::from_raw_borrowed(&raw) }
+        .ok_or("missing_device")?
+        .clone();
+    let mut cfg = D3DDEVICE_CREATION_PARAMETERS::default();
+    unsafe { native.GetCreationParameters(&mut cfg) }.map_err(|_| "device_query")?;
+    let mut params = windows::Win32::Graphics::Direct3D9::D3DPRESENT_PARAMETERS::default();
+    unsafe {
+        native
+            .GetSwapChain(0)
+            .and_then(|chain| chain.GetPresentParameters(&mut params))
+    }
+    .map_err(|_| "device_query")?;
+    if cfg.DeviceType != D3DDEVTYPE_HAL
+        || cfg.hFocusWindow.0.addr() != expected
+        || params.hDeviceWindow.0.addr() != expected
+        || unsafe {
+            GetWindowThreadProcessId(cfg.hFocusWindow.0, null_mut()) != GetCurrentThreadId()
+        }
+        || native.cast::<IDirect3DDevice9Ex>().is_ok()
+    {
+        return Err("unsupported_device");
+    }
+    let metrics = Arc::new(Metrics::default());
+    if !bridge::reserve_game(&metrics) {
+        return Err("renderer_busy");
+    }
+    let report = Arc::downgrade(&metrics);
+    let adapter = Adapter::windowed(&native, pool).map_err(|_| "unsupported_display")?;
+    let interface = adapter.for_game(metrics).map_err(|_| "device_busy")?;
+    if !same() {
+        return Err("host_changed");
+    }
+    slot.compare_exchange(raw, interface.as_raw(), AcqRel, Acquire)
+        .map_err(|_| "device_changed")?;
+    // SAFETY: transfer exactly one owned reference in each direction. The front
+    // end holds a separate reference to the original device for native frames.
+    let _ = interface.into_raw();
+    drop(unsafe { IDirect3DDevice9::from_raw(raw) });
+    Ok(report)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../examples/common/mod.rs"]
+mod fixture;
+
+#[test]
+fn stops_paying_for_unsupported_scenes() {
+    let metrics = Metrics::default();
+    let mut t = Totals::default();
+    for _ in 0..119 {
+        t.native_frames += 1;
+        assert!(!metrics.record(t, false));
+    }
+    t.frames += 1;
+    assert!(!metrics.record(t, false));
+    for _ in 0..119 {
+        t.native_frames += 1;
+        assert!(!metrics.record(t, false));
+    }
+    t.native_frames += 1;
+    assert!(metrics.record(t, false));
+}
+
+#[test]
+#[ignore = "requires a desktop and a native D3D9 device"]
+fn hardware_owner_thread_transfer() {
+    use std::{
+        ptr::null,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+    };
+    let host = fixture::hidden_window();
+    let native = fixture::device9(host.0).unwrap();
+    let ptr = native.as_raw();
+    let slot = AtomicPtr::new(native.clone().into_raw());
+    let pool = Arc::new(Executor::new(7).unwrap());
+    // SAFETY: this test owns the only device slot, window and message pump.
+    unsafe {
+        assert!(native_table(ptr));
+        let owner = GetCurrentThreadId();
+        OWNER.store(owner, Release);
+        std::thread::spawn(defer_on_owner).join().unwrap();
+        assert_eq!(OWNER.load(Acquire), owner);
+        assert_eq!(TIMER.load(Acquire), 0);
+        defer_on_owner();
+        let id = TIMER.load(Acquire);
+        assert_ne!(id, 0);
+        defer_on_owner();
+        assert_eq!(TIMER.load(Acquire), id);
+        let until = Instant::now() + Duration::from_secs(5);
+        while TIMER.load(Acquire) != 0 {
+            assert!(Instant::now() < until);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            connect(&slot, 0, pool.clone(), || true).unwrap_err(),
+            "unsupported_device"
+        );
+        let window = host.0.0.addr();
+        assert_eq!(
+            connect(&slot, window, pool.clone(), || false).unwrap_err(),
+            "host_changed"
+        );
+        assert_eq!(slot.load(Acquire), ptr);
+        let info = connect(&slot, window, pool.clone(), || true).unwrap();
+        set(Status::Running(info.clone()));
+        assert_ne!(slot.load(Acquire), ptr);
+        assert_eq!(
+            connect(&slot, window, pool, || true).unwrap_err(),
+            "nonstandard_device"
+        );
+        let d = IDirect3DDevice9::from_raw(slot.swap(null_mut(), AcqRel));
+        fixture::tiles(&d, false);
+        d.Present(null(), null(), Default::default(), null())
+            .unwrap();
+        let metrics = info.upgrade().unwrap();
+        let totals = metrics.0.lock().unwrap().totals;
+        println!("automatic device {totals:?}");
+        assert!(status().contains("d3d9=tracking translated_total=1 native_total=0 "));
+        assert_eq!((totals.frames, totals.uploads), (1, 512));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !bridge::session_status().contains("frames_total=1 ") {
+            assert!(Instant::now() < deadline);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..120 {
+            d.Present(null(), null(), Default::default(), null())
+                .unwrap();
+        }
+        assert!(metrics.0.lock().unwrap().stopped);
+        assert!(status().contains("d3d9=native translated_total=1 native_total=120 "));
+        drop(metrics);
+        drop(d);
+        assert!(info.upgrade().is_none());
+        assert_eq!(status(), "d3d9=released");
+        assert!(native.TestCooperativeLevel().is_ok());
+    }
+}

@@ -40,7 +40,7 @@ fn game_process() -> bool {
             .all(|(&c, b)| c < 128 && (c as u8).eq_ignore_ascii_case(b))
 }
 
-fn page_contains(address: usize, bytes: usize, permissions: &[u32]) -> bool {
+pub(crate) fn page_contains(address: usize, bytes: usize, permissions: &[u32]) -> bool {
     let mut info = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: VirtualQuery checks a virtual address without dereferencing it.
     if unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) } == 0 {
@@ -74,7 +74,7 @@ fn supported_image() -> bool {
     edition::supported(unsafe { std::slice::from_raw_parts(module.cast(), 4096) })
 }
 
-fn lookup() -> Option<usize> {
+pub(crate) fn lookup() -> Option<usize> {
     let writable = [PAGE_READWRITE, PAGE_EXECUTE_READWRITE];
     for address in [RW_READY, RW_GLOBALS, VECTOR_OFFSET] {
         if !page_contains(address, 4, &writable) {
@@ -170,6 +170,9 @@ fn connect(settings: Settings, log: &Path) -> bool {
         write_line(log, format_args!("status=skipped reason=callback_changed"));
         return true;
     }
+    if settings.windowed_d3d9 {
+        crate::game_device::arm(table);
+    }
     write_line(
         log,
         format_args!(
@@ -191,7 +194,11 @@ fn connect(settings: Settings, log: &Path) -> bool {
             let s = runtime.stats.sample();
             let next = runtime.pool.activity();
             let lanes = crate::counters::WorkerDelta::new(&activity, &next);
-            let graphics = crate::renderer::bridge::session_status();
+            let graphics = format!(
+                "{} {}",
+                crate::renderer::bridge::session_status(),
+                crate::game_device::status()
+            );
             match clock.read() {
                 Some(cores) => write_line(
                     log,

@@ -10,6 +10,9 @@ impl Drop for Window {
     }
 }
 pub fn hidden_window() -> Window {
+    hidden_window_size(128, 64)
+}
+pub fn hidden_window_size(width: i32, height: i32) -> Window {
     use std::ptr::null_mut;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     // SAFETY: this test owns a hidden static window and dispatches its messages
@@ -22,8 +25,8 @@ pub fn hidden_window() -> Window {
             WS_POPUP,
             0,
             0,
-            128,
-            64,
+            width,
+            height,
             null_mut(),
             null_mut(),
             GetModuleHandleW(std::ptr::null()),
@@ -67,11 +70,32 @@ pub fn read_back_buffer(device: &IDirect3DDevice9) -> windows::core::Result<Vec<
     // SAFETY: the capture surface has a fixed format and size, checked by
     // GetRenderTargetData. Its row pitch is checked before dereferencing.
     unsafe {
-        let source = device.GetRenderTarget(0)?;
+        let mut source = device.GetRenderTarget(0)?;
+        let mut desc = D3DSURFACE_DESC::default();
+        source.GetDesc(&mut desc)?;
+        let (w, h) = (desc.Width, desc.Height);
+        assert_eq!(desc.Format, D3DFMT_A8R8G8B8);
+        assert!((1..=8192).contains(&w) && (1..=8192).contains(&h));
+        if desc.MultiSampleType != D3DMULTISAMPLE_NONE {
+            let mut color = None;
+            device.CreateRenderTarget(
+                w,
+                h,
+                desc.Format,
+                D3DMULTISAMPLE_NONE,
+                0,
+                false,
+                &mut color,
+                null_mut(),
+            )?;
+            let color = color.unwrap();
+            device.StretchRect(&source, null(), &color, null(), D3DTEXF_NONE)?;
+            source = color;
+        }
         let mut copy = None;
         device.CreateOffscreenPlainSurface(
-            128,
-            64,
+            w,
+            h,
             D3DFMT_A8R8G8B8,
             D3DPOOL_SYSTEMMEM,
             &mut copy,
@@ -79,11 +103,15 @@ pub fn read_back_buffer(device: &IDirect3DDevice9) -> windows::core::Result<Vec<
         )?;
         let copy = copy.unwrap();
         device.GetRenderTargetData(&source, &copy)?;
-        let mut pixels = vec![[0u8; 4]; 128 * 64];
+        let mut pixels = vec![[0u8; 4]; (w * h) as usize];
         let mut map = D3DLOCKED_RECT::default();
         copy.LockRect(&mut map, null(), D3DLOCK_READONLY as u32)?;
-        assert!(map.Pitch >= 512 && !map.pBits.is_null());
-        for (y, row) in pixels.chunks_exact_mut(128).enumerate() {
+        assert!(
+            map.Pitch >= (w * 4) as i32
+                && !map.pBits.is_null()
+                && i64::from(map.Pitch) * i64::from(h) <= isize::MAX as i64
+        );
+        for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
             let line = map.pBits.cast::<u8>().add(y * map.Pitch as usize);
             for (x, dest) in row.iter_mut().enumerate() {
                 let [b, g, r, a] = line.cast::<[u8; 4]>().add(x).read_unaligned();
@@ -96,12 +124,20 @@ pub fn read_back_buffer(device: &IDirect3DDevice9) -> windows::core::Result<Vec<
 }
 
 pub fn device9(window: HWND) -> windows::core::Result<IDirect3DDevice9> {
+    device9_mode(window, [128, 64], D3DMULTISAMPLE_NONE)
+}
+pub fn device9_mode(
+    window: HWND,
+    size: [u32; 2],
+    mode: D3DMULTISAMPLE_TYPE,
+) -> windows::core::Result<IDirect3DDevice9> {
     // SAFETY: the caller holds its own hidden test window on this thread.
     unsafe {
         let d3d = Direct3DCreate9(D3D_SDK_VERSION).expect("D3D9 runtime");
         let mut settings = D3DPRESENT_PARAMETERS {
-            BackBufferWidth: 128,
-            BackBufferHeight: 64,
+            BackBufferWidth: size[0],
+            BackBufferHeight: size[1],
+            MultiSampleType: mode,
             BackBufferFormat: D3DFMT_A8R8G8B8,
             BackBufferCount: 1,
             hDeviceWindow: window,

@@ -55,6 +55,8 @@ impl Engine {
         mat: *const f32,
     ) -> *mut Triple {
         let is_point = which == Kind::Position;
+        #[cfg(target_arch = "x86")]
+        crate::game_device::defer_on_owner();
         self.stats.call(n.max(0) as u32, is_point);
         if n < 32
             || ((n as usize) < self.cutoff && !is_x86_feature_detected!("avx2"))

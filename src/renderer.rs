@@ -58,8 +58,11 @@ pub struct Renderer {
 }
 impl Renderer {
     pub fn new(driver: Driver, width: u32, height: u32) -> Result<Self> {
+        Self::with_samples(driver, width, height, 1)
+    }
+    pub fn with_samples(driver: Driver, width: u32, height: u32, samples: u32) -> Result<Self> {
         let (assets, context) = Assets::create(driver)?;
-        let target = Target::new(&assets.device, width, height)?;
+        let target = Target::new(&assets.device, width, height, samples)?;
         let pipeline = Pipeline::new(&assets.device)?;
         let white = assets.texture(1, 1, &[[255; 4]])?;
         Ok(Self {
@@ -80,12 +83,15 @@ impl Renderer {
     pub fn size(&self) -> [u32; 2] {
         [self.target.width, self.target.height]
     }
+    pub fn samples(&self) -> u32 {
+        self.target.samples
+    }
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if self.size() != [width, height] {
             if self.publisher.is_some() {
                 return Err(invalid("detach shared output before resizing"));
             }
-            let next = Target::new(&self.assets.device, width, height)?;
+            let next = Target::new(&self.assets.device, width, height, self.target.samples)?;
             if let Some(display) = &self.display {
                 display.resize(width, height)?;
             }
@@ -162,6 +168,7 @@ impl Renderer {
             ctx.OMSetRenderTargets(None, None);
             ctx.PSSetShaderResources(0, Some(&[None]));
         }
+        self.target.resolve(ctx);
         Ok(stats)
     }
 
