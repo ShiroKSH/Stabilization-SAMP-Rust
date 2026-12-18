@@ -187,6 +187,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
                 occlusion: settings.occlusion,
                 ambient: settings.hbao,
             },
+            settings.late_mouse,
         );
     }
     write_line(

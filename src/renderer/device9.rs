@@ -53,6 +53,7 @@ pub struct WindowOptions {
 }
 
 struct Batch {
+    mouse: Option<super::camera::Sample>,
     clear: [f32; 4],
     filtering: Anisotropy,
     depth: bool,
@@ -70,6 +71,7 @@ struct State {
     assets: Assets,
     filter: Option<(Instant, Anisotropy)>,
     ambient: bool,
+    mouse: Option<super::camera::Mouse>,
     worker: Option<RenderWorker>,
     size: [u32; 2],
     samples: u32,
@@ -197,6 +199,7 @@ impl Adapter {
             assets,
             filter: None,
             ambient,
+            mouse: None,
             worker: Some(worker),
             size,
             samples,
@@ -272,6 +275,16 @@ impl Adapter {
             .as_ref()
             .map(RenderWorker::progress)
     }
+    /// Begin sampling relative mouse motion at the next full target clear.
+    pub fn track_mouse(&self, mouse: Option<super::camera::Mouse>) -> Result<()> {
+        let mut state = self.inner().borrow()?;
+        if state.closing || state.batch.is_some() {
+            return Err(invalid("mouse changes require an idle adapter"));
+        }
+        state.mouse = mouse;
+        Ok(())
+    }
+
     pub fn close(&self) -> Result<()> {
         self.inner().fallback()?;
         self.inner().borrow()?.stop();
@@ -310,6 +323,7 @@ impl State {
         }
     }
     fn stop(&mut self) {
+        self.mouse = None;
         self.layout = Default::default();
         self.closing = true;
         if let Some(worker) = &self.worker {
@@ -385,12 +399,16 @@ impl State {
         let frame =
             self.cache
                 .prepare(batch, &self.assets, self.size, &self.pool, &mut self.totals)?;
-        let projection = if self.ambient {
-            batch.projection(self.size)
+        let camera = batch
+            .mouse
+            .as_ref()
+            .and_then(|_| batch.projection(self.size, true));
+        let projection = if self.ambient && camera.is_none() {
+            batch.projection(self.size, false)
         } else {
-            None
+            camera
         };
-        worker.submit_with_projection(frame, projection)?;
+        worker.submit_with_camera(frame, projection, camera.and(batch.mouse.clone()))?;
         Ok(())
     }
 }
@@ -427,6 +445,7 @@ impl Device {
             state.filter = Some((Instant::now(), state.assets.recommended_anisotropy()));
         }
         state.batch = Some(Batch {
+            mouse: state.mouse.as_ref().and_then(super::camera::Mouse::sample),
             filtering: state.filter.map_or(Anisotropy::Off, |(_, a)| a),
             clear: [r, g, b, a].map(|x| f32::from(x) / 255.),
             depth: flags & D3DCLEAR_ZBUFFER as u32 != 0,

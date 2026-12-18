@@ -946,6 +946,97 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
     }
 }
 
+fn check_late_camera(driver: Driver) {
+    let mut gpu = Renderer::new(driver, 320, 160).unwrap();
+    let pool = Executor::new(7).unwrap();
+    let mesh = quad(&gpu.assets());
+    let p = [
+        [0.5, 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 1.],
+        [0., 0., -0.1, 0.],
+    ];
+    let mut subject = sample(&mesh, 2., [255, 0, 0, 255], Blend::Opaque);
+    subject.world[0][0] = 0.25;
+    subject.world[1][1] = 0.25;
+    let world = subject.world;
+    subject.world = compose(&world, &p);
+    let mut overlay = sample(&mesh, 0.99, [0, 217, 101, 255], Blend::Overlay);
+    overlay.world[0][0] = 0.03;
+    overlay.world[1][1] = 0.08;
+    overlay.world[3][0] = 0.6;
+    let mut frame = Frame {
+        draws: vec![subject; 1024],
+        ..Default::default()
+    };
+    frame.draws.push(overlay);
+    let mouse = camera::Mouse::new(1000).unwrap();
+    gpu.draw(&frame, &pool).unwrap();
+    let original = gpu.pixels().unwrap();
+    let stamp = mouse.sample().unwrap();
+    for _ in 0..10 {
+        mouse.relative(2, 1);
+    }
+    let stats = gpu
+        .draw_with_camera(&frame, &pool, Some(&p), Some(&stamp))
+        .unwrap();
+    assert!(stats.late_camera);
+    let actual = gpu.pixels().unwrap();
+    let hud = [0, 217, 101, 255];
+    let hud_count = original.iter().filter(|v| **v == hud).count();
+    let changed = actual.iter().zip(&original).filter(|(a, b)| a != b).count();
+    assert!(hud_count > 0 && changed > 0);
+    assert!(
+        original
+            .iter()
+            .zip(&actual)
+            .all(|(a, b)| (*a == hud) == (*b == hud))
+    );
+    let (sy, cy) = (-0.020f32).sin_cos();
+    let (sp, cp) = (-0.010f32).sin_cos();
+    let yaw = [
+        [cy, 0., -sy, 0.],
+        [0., 1., 0., 0.],
+        [sy, 0., cy, 0.],
+        [0., 0., 0., 1.],
+    ];
+    let pitch = [
+        [1., 0., 0., 0.],
+        [0., cp, sp, 0.],
+        [0., -sp, cp, 0.],
+        [0., 0., 0., 1.],
+    ];
+    let adjusted = compose(&compose(&compose(&world, &yaw), &pitch), &p);
+    let mut reference = frame.clone();
+    for item in &mut reference.draws[..1024] {
+        item.world = adjusted;
+    }
+    gpu.draw(&reference, &pool).unwrap();
+    assert!(gpu.pixels().unwrap() == actual);
+    mouse.reset();
+    let cancelled = gpu
+        .draw_with_camera(&frame, &pool, Some(&p), Some(&stamp))
+        .unwrap();
+    assert!(!cancelled.late_camera);
+    assert!(gpu.pixels().unwrap() == original);
+    println!(
+        "late camera {driver:?} changed={changed} hud={hud_count} pixels={} peak={}",
+        actual.len(),
+        stats.preparation.peak
+    );
+}
+
+#[test]
+fn camera_updates_world_without_moving_overlay() {
+    check_late_camera(Driver::Warp);
+}
+
+#[test]
+#[ignore = "requires hardware D3D11"]
+fn hardware_late_camera() {
+    check_late_camera(Driver::Hardware);
+}
+
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_horizon() {

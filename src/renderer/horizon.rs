@@ -21,28 +21,7 @@ const _: () = assert!(size_of::<Lens>() == 48);
 
 impl Lens {
     fn new(p: &Matrix, [width, height]: [u32; 2], strength: f32) -> Option<Self> {
-        // Accept an isolated Direct3D perspective projection, including
-        // off-centre and infinite far planes. Never invert a combined view.
-        let [
-            [x, 0., 0., 0.],
-            [0., y, 0., 0.],
-            [u, v, a, sign],
-            [0., 0., b, 0.],
-        ] = *p
-        else {
-            return None;
-        };
-        if !p.iter().flatten().all(|v| v.is_finite())
-            || sign.abs() != 1.
-            || !(0.001..=1000.).contains(&x.abs())
-            || !(0.001..=1000.).contains(&y.abs())
-            || u.abs() > 4.
-            || v.abs() > 4.
-            || !(1.0..=1000.).contains(&(a * sign))
-            || !(-10000.0..=-0.00001).contains(&b)
-        {
-            return None;
-        }
+        let [x, y, u, v, a, sign, b] = super::camera::perspective(p)?;
         let (w, h) = (width as f32, height as f32);
         Some(Self {
             scale: [2. / (w * x), -2. / (h * y)],

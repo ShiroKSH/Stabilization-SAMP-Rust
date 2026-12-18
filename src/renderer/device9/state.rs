@@ -28,11 +28,12 @@ pub(super) struct Material {
     pub stage: TextureStage,
 }
 impl Batch {
-    pub(super) fn projection(&self, extent: [u32; 2]) -> Option<Matrix> {
+    pub(super) fn projection(&self, extent: [u32; 2], all_tested: bool) -> Option<Matrix> {
         let mut common = None;
         for packet in &self.packets {
             let m = &packet.material;
-            if !super::super::occlusion::depth(m.blend).1 {
+            let (test, write) = super::super::occlusion::depth(m.blend);
+            if !(write || test && all_tested) {
                 continue;
             }
             if m.fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZRHW

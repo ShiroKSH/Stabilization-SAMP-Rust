@@ -316,6 +316,7 @@ pub fn compose(left: &Matrix, right: &Matrix) -> Matrix {
 
 struct Work<'a> {
     frame: &'a Frame,
+    correction: Option<Matrix>,
     slots: *mut Option<Instance>,
 }
 
@@ -327,6 +328,10 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
         let draw = unsafe { job.frame.draws.get_unchecked(i) };
         let clip = if draw.blend == Blend::Overlay {
             draw.world
+        } else if let Some(adjusted) = &job.correction
+            && super::occlusion::depth(draw.blend).0
+        {
+            compose(&draw.world, adjusted)
         } else {
             compose(&draw.world, &job.frame.view_projection)
         };
@@ -360,11 +365,17 @@ pub(super) struct Commands {
     pub groups: Vec<Group>,
 }
 impl Commands {
-    pub fn prepare(&mut self, frame: &Frame, pool: &Executor) -> Report {
+    pub fn prepare(
+        &mut self,
+        frame: &Frame,
+        pool: &Executor,
+        correction: Option<&Matrix>,
+    ) -> Report {
         let n = frame.draws.len();
         self.slots.resize(n, None);
         let job = Work {
             frame,
+            correction: correction.map(|c| compose(&frame.view_projection, c)),
             slots: self.slots.as_mut_ptr(),
         };
         // SAFETY: all ranges fit both slices and project cannot unwind.

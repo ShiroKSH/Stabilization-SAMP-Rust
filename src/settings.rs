@@ -14,6 +14,7 @@ pub struct Settings {
     pub adaptive_filtering: bool,
     pub occlusion: Occlusion,
     pub hbao: u32,
+    pub late_mouse: u32,
 }
 
 impl Default for Settings {
@@ -29,6 +30,7 @@ impl Default for Settings {
             adaptive_filtering: false,
             occlusion: Occlusion::Auto,
             hbao: 0,
+            late_mouse: 0,
         }
     }
 }
@@ -81,6 +83,7 @@ impl Settings {
                 "hiz" if n == 0 => result.occlusion = Occlusion::Off,
                 "hiz" if n == 1 => result.occlusion = Occlusion::Auto,
                 "hbao" if n <= 100 => result.hbao = n,
+                "latemouse" if n <= 5000 => result.late_mouse = n,
                 _ => return Err(invalid()),
             }
         }
@@ -102,6 +105,13 @@ fn factory_settings_and_bounds() {
     assert!(!v.adaptive_filtering);
     assert_eq!(v.occlusion, Occlusion::Auto);
     assert_eq!(v.hbao, 0);
+    assert_eq!(v.late_mouse, 0);
+    assert_eq!(
+        Settings::parse("[Runtime]\nLateMouse=5000")
+            .unwrap()
+            .late_mouse,
+        5000
+    );
     assert_eq!(Settings::parse("[Runtime]\nHBAO=100").unwrap().hbao, 100);
     assert_eq!(
         Settings::parse("[Runtime]\nHiZ=0").unwrap().occlusion,
@@ -134,6 +144,7 @@ fn factory_settings_and_bounds() {
         "AdaptiveFiltering=2",
         "HiZ=2",
         "HBAO=101",
+        "LateMouse=5001",
         "Enabled=-1",
         "MinBatch=0",
         "BurstBatch=16383",

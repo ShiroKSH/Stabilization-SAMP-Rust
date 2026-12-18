@@ -16,13 +16,20 @@ pub struct Progress {
     pub sampled_hidden: u64,
     pub depth_error: Option<i32>,
     pub ambient_frames: u64,
+    pub late_frames: u64,
     pub output_busy: u64,
     pub completed: u64,
     pub latest: Option<Result<FrameStats>>,
 }
 #[derive(Default)]
+struct View {
+    projection: Option<Matrix>,
+    sample: Option<super::camera::Sample>,
+}
+
+#[derive(Default)]
 struct Queue {
-    pending: Option<(u64, Frame, Option<Matrix>)>,
+    pending: Option<(u64, Frame, View)>,
     stop: bool,
     progress: Progress,
 }
@@ -44,14 +51,14 @@ impl Observer {
     }
 }
 impl Mailbox {
-    fn submit(&self, frame: Frame, projection: Option<Matrix>) -> Result<u64> {
+    fn submit(&self, frame: Frame, view: View) -> Result<u64> {
         let mut q = self.queue.lock().unwrap();
         if q.stop {
             return Err(invalid("render worker stopped"));
         }
         q.progress.submitted += 1;
         let serial = q.progress.submitted;
-        let stale = q.pending.replace((serial, frame, projection));
+        let stale = q.pending.replace((serial, frame, view));
         q.progress.replaced += u64::from(stale.is_some());
         drop(q);
         self.wake.notify_one();
@@ -59,7 +66,7 @@ impl Mailbox {
         drop(stale);
         Ok(serial)
     }
-    fn receive(&self) -> Option<(u64, Frame, Option<Matrix>)> {
+    fn receive(&self) -> Option<(u64, Frame, View)> {
         let mut q = self.queue.lock().unwrap();
         while q.pending.is_none() && !q.stop {
             q = self.wake.wait(q).unwrap();
@@ -89,10 +96,15 @@ impl RenderWorker {
         let receiver = inbox.clone();
         let assets = renderer.assets();
         let thread = Builder::new().name("samp-render".into()).spawn(move || {
-            while let Some((id, frame, projection)) = receiver.receive() {
+            while let Some((id, frame, view)) = receiver.receive() {
                 let mut busy = false;
                 let result = renderer
-                    .draw_with_projection(&frame, &pool, projection.as_ref())
+                    .draw_with_camera(
+                        &frame,
+                        &pool,
+                        view.projection.as_ref(),
+                        view.sample.as_ref(),
+                    )
                     .and_then(|stats| {
                         if renderer.display.is_some() {
                             renderer.present()?;
@@ -108,6 +120,7 @@ impl RenderWorker {
                 queue.progress.rendered += u64::from(result.is_ok());
                 if let Ok(stats) = &result {
                     queue.progress.ambient_frames += u64::from(stats.ambient_occlusion);
+                    queue.progress.late_frames += u64::from(stats.late_camera);
                     queue.progress.hierarchical_frames += u64::from(stats.occlusion_tests != 0);
                     queue.progress.depth_candidates += stats.occlusion_tests as u64;
                     if let Some(sample) = stats.occlusion_sample {
@@ -142,10 +155,18 @@ impl RenderWorker {
         self.submit_with_projection(frame, None)
     }
     pub fn submit_with_projection(&self, frame: Frame, projection: Option<Matrix>) -> Result<u64> {
+        self.submit_with_camera(frame, projection, None)
+    }
+    pub fn submit_with_camera(
+        &self,
+        frame: Frame,
+        projection: Option<Matrix>,
+        sample: Option<super::camera::Sample>,
+    ) -> Result<u64> {
         if self.is_finished() {
             return Err(invalid("render worker exited"));
         }
-        self.inbox.submit(frame, projection)
+        self.inbox.submit(frame, View { projection, sample })
     }
     pub fn progress(&self) -> Progress {
         self.inbox.queue.lock().unwrap().progress.clone()
@@ -181,10 +202,10 @@ impl Drop for RenderWorker {
 fn pending_frames_are_bounded_and_close_drains_last() {
     let inbox = Mailbox::default();
     for _ in 0..100 {
-        inbox.submit(Frame::default(), None).unwrap();
+        inbox.submit(Frame::default(), View::default()).unwrap();
     }
     inbox.close();
-    assert!(inbox.submit(Frame::default(), None).is_err());
+    assert!(inbox.submit(Frame::default(), View::default()).is_err());
     assert_eq!(inbox.receive().unwrap().0, 100);
     assert!(inbox.receive().is_none());
     assert_eq!(inbox.queue.lock().unwrap().progress.replaced, 99);

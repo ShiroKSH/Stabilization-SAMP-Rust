@@ -1,6 +1,7 @@
 //! Retained geometry, parallel visibility and an immediate Direct3D 11 context.
 mod assets;
 pub mod bridge;
+pub mod camera;
 pub mod d3d9;
 pub mod device9;
 mod display;
@@ -56,6 +57,7 @@ pub struct FrameStats {
     /// Completed, non-blocking sample of an earlier automatic pass.
     pub occlusion_sample: Option<OcclusionCounts>,
     pub ambient_occlusion: bool,
+    pub late_camera: bool,
     pub draws: usize,
 }
 
@@ -161,6 +163,18 @@ impl Renderer {
         pool: &Executor,
         projection: Option<&Matrix>,
     ) -> Result<FrameStats> {
+        self.draw_with_camera(frame, pool, projection, None)
+    }
+
+    /// Apply relative motion to depth-tested geometry at preparation time.
+    /// The sample must correspond to this exact frame and isolated projection.
+    pub fn draw_with_camera(
+        &mut self,
+        frame: &Frame,
+        pool: &Executor,
+        projection: Option<&Matrix>,
+        sample: Option<&camera::Sample>,
+    ) -> Result<FrameStats> {
         if frame.draws.len() > 262_144
             || frame
                 .draws
@@ -190,7 +204,10 @@ impl Renderer {
         {
             return Err(invalid("invalid frame or foreign device"));
         }
-        let preparation = self.commands.prepare(frame, pool);
+        let correction = sample
+            .zip(projection)
+            .and_then(|(mouse, lens)| mouse.correction(lens));
+        let preparation = self.commands.prepare(frame, pool, correction.as_ref());
         let instances = self.commands.instances.len();
         let mut stats = FrameStats {
             preparation,
@@ -199,6 +216,7 @@ impl Renderer {
             occlusion_tests: 0,
             occlusion_sample: None,
             ambient_occlusion: false,
+            late_camera: correction.is_some(),
             draws: self.commands.groups.len(),
         };
         let extent = self.size();

@@ -4,6 +4,7 @@
 use crate::executor::{Executor, Report};
 use crate::renderer::{
     bridge,
+    camera::{Mouse, raw},
     device9::{Adapter, Totals, WindowOptions},
 };
 use crate::startup::{lookup, page_contains};
@@ -33,6 +34,7 @@ struct Plan {
     table: usize,
     window: usize,
     options: WindowOptions,
+    late_mouse: u32,
 }
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -94,9 +96,16 @@ pub(crate) fn status() -> String {
                 return "d3d9=unknown".into();
             };
             let mode = if s.stopped { "native" } else { "tracking" };
+            let mouse = if s.stopped || PLAN.get().is_none_or(|p| p.late_mouse == 0) {
+                "off"
+            } else if raw::attached() {
+                "attached"
+            } else {
+                "unavailable"
+            };
             let t = s.totals;
             format!(
-                "d3d9={mode} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={}",
+                "d3d9={mode} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} late_mouse={mouse}",
                 t.frames,
                 t.native_frames,
                 t.rejected_draws,
@@ -130,7 +139,7 @@ fn window() -> Option<(usize, u32)> {
         (thread != 0 && process == GetCurrentProcessId()).then_some((hwnd, thread))
     }
 }
-pub(crate) fn arm(table: usize, options: WindowOptions) {
+pub(crate) fn arm(table: usize, options: WindowOptions, late_mouse: u32) {
     let Some((window, owner)) = window() else {
         set(Status::Info("no_window"));
         return;
@@ -140,6 +149,7 @@ pub(crate) fn arm(table: usize, options: WindowOptions) {
             table,
             window,
             options,
+            late_mouse,
         })
         .is_ok()
     {
@@ -188,7 +198,24 @@ unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
     // SAFETY: the supported edition owns one IDirect3DDevice9 reference in
     // this aligned SDK field. Only its window thread can update it.
     let slot = unsafe { AtomicPtr::from_ptr(DEVICE as *mut *mut c_void) };
-    let outcome = unsafe { connect(slot, plan.window, runtime.pool.clone(), plan.options, same) };
+    let mouse = (plan.late_mouse != 0)
+        .then(|| Mouse::new(plan.late_mouse).ok())
+        .flatten();
+    let outcome = unsafe {
+        connect(
+            slot,
+            plan.window,
+            runtime.pool.clone(),
+            plan.options,
+            mouse.as_ref(),
+            same,
+        )
+    };
+    if outcome.is_ok()
+        && let Some(input) = mouse
+    {
+        raw::listen(plan.window, &input);
+    }
     set(match outcome {
         Ok(report) => Status::Running(report),
         Err(reason) => Status::Info(reason),
@@ -271,6 +298,7 @@ unsafe fn connect(
     expected: usize,
     pool: Arc<Executor>,
     options: WindowOptions,
+    mouse: Option<&Mouse>,
     same: impl FnOnce() -> bool,
 ) -> Result<Weak<Metrics>, &'static str> {
     let raw = slot.load(Acquire);
@@ -307,6 +335,11 @@ unsafe fn connect(
     let report = Arc::downgrade(&metrics);
     let adapter = Adapter::windowed_with_options(&native, pool, options)
         .map_err(|_| "unsupported_display")?;
+    if let Some(mouse) = mouse {
+        adapter
+            .track_mouse(Some(mouse.clone()))
+            .map_err(|_| "device_busy")?;
+    }
     let interface = adapter.for_game(metrics).map_err(|_| "device_busy")?;
     if !same() {
         return Err("host_changed");
@@ -398,7 +431,15 @@ fn hardware_owner_thread_transfer() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
-            connect(&slot, 0, pool.clone(), WindowOptions::default(), || true).unwrap_err(),
+            connect(
+                &slot,
+                0,
+                pool.clone(),
+                WindowOptions::default(),
+                None,
+                || true
+            )
+            .unwrap_err(),
             "unsupported_device"
         );
         let window = host.0.0.addr();
@@ -408,6 +449,7 @@ fn hardware_owner_thread_transfer() {
                 window,
                 pool.clone(),
                 WindowOptions::default(),
+                None,
                 || false
             )
             .unwrap_err(),
@@ -419,11 +461,14 @@ fn hardware_owner_thread_transfer() {
             ambient: 65,
             ..Default::default()
         };
-        let info = connect(&slot, window, pool.clone(), options, || true).unwrap();
+        let mouse = Mouse::new(500).unwrap();
+        let info = connect(&slot, window, pool.clone(), options, Some(&mouse), || true).unwrap();
+        assert!(raw::listen(window, &mouse));
+        assert!(raw::attached());
         set(Status::Running(info.clone()));
         assert_ne!(slot.load(Acquire), ptr);
         assert_eq!(
-            connect(&slot, window, pool, WindowOptions::default(), || true).unwrap_err(),
+            connect(&slot, window, pool, WindowOptions::default(), None, || true).unwrap_err(),
             "nonstandard_device"
         );
         let d = IDirect3DDevice9::from_raw(slot.swap(null_mut(), AcqRel));
@@ -447,6 +492,7 @@ fn hardware_owner_thread_transfer() {
         }
         assert!(bridge::session_status().contains("hbao_frames_total=0"));
         fixture::horizon_scene(&d, false, false);
+        mouse.relative(20, 10);
         d.Present(null(), null(), Default::default(), null())
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
