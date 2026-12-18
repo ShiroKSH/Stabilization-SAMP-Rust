@@ -4081,6 +4081,65 @@ fn hardware_ordinary_replay_keeps_previous_texture() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_dense_instances() {
+    use std::{ptr::null, time::Instant};
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::instanced_scene(&native, 5303);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    for frame in 1..=2 {
+        let start = Instant::now();
+        common::instanced_scene(api.device(), 5303);
+        let captured = start.elapsed();
+        let pending = api.pending_state_blocks();
+        let start = Instant::now();
+        unsafe {
+            api.device()
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let present = start.elapsed();
+        let t = api.totals();
+        println!(
+            "dense {t:?} blocks={pending} capture={captured:?} present={present:?} lookup={:?}",
+            api.last_lookup()
+        );
+        assert_eq!(
+            (t.frames, t.native_frames, t.accepted_draws, t.uploads),
+            (frame, 0, 5304 * frame, 2),
+            "{:?}",
+            api.last_error()
+        );
+        assert!(pending <= 2);
+        assert_eq!(api.last_lookup().items, 2);
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while api.progress().unwrap().completed != frame {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let progress = api.progress().unwrap();
+        let stats = progress.latest.unwrap().unwrap();
+        assert_eq!(stats.draws, 2);
+        assert_eq!(stats.preparation.items, 5304);
+        assert!(stats.preparation.scheduled);
+        assert_eq!(progress.preparation.items, frame * 5304);
+        println!(
+            "dense work {:?} draws={}",
+            progress.preparation, stats.draws
+        );
+    }
+    let mut gpu = finish_offscreen(&api);
+    let actual = gpu.pixels().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!("dense pixels={} diff={diff}", actual.len());
+    assert_eq!(diff, 0);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_reset_retries_and_resumes() {
     let host = hidden_window();
     let native = common::device9(host.0).unwrap();

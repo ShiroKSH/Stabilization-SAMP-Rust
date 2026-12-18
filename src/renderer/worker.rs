@@ -1,5 +1,5 @@
 use super::{Assets, Frame, FrameStats, Matrix, Renderer, invalid};
-use crate::executor::Executor;
+use crate::executor::{Executor, WorkTotals};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{Builder, JoinHandle};
@@ -10,6 +10,7 @@ pub struct Progress {
     pub submitted: u64,
     pub replaced: u64,
     pub rendered: u64,
+    pub preparation: WorkTotals,
     pub hierarchical_frames: u64,
     pub depth_candidates: u64,
     pub sampled_candidates: u64,
@@ -133,6 +134,7 @@ impl RenderWorker {
                 queue.progress.output_busy += u64::from(busy);
                 queue.progress.rendered += u64::from(result.is_ok());
                 if let Ok(stats) = &result {
+                    queue.progress.preparation.add(stats.preparation);
                     queue.progress.ambient_frames += u64::from(stats.ambient_occlusion);
                     queue.progress.late_frames += u64::from(stats.late_camera);
                     queue.progress.hierarchical_frames += u64::from(stats.occlusion_tests != 0);

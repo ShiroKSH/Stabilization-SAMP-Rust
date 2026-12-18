@@ -198,6 +198,7 @@ enum Scene {
     Matrices,
     LargeTexture,
     Depth,
+    Dense,
     Perspective,
 }
 fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
@@ -248,6 +249,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             common::depth_scene(&native);
             common::read_back_buffer(&native).unwrap()
         }
+        Scene::Dense => {
+            common::instanced_scene(&native, 5303);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::TextureStages => {
             common::texture_stages(&native);
             common::read_back_buffer(&native).unwrap()
@@ -295,6 +300,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             Scene::Lights
                 | Scene::TextureStages
                 | Scene::Depth
+                | Scene::Dense
                 | Scene::Perspective
                 | Scene::Layers
                 | Scene::AlphaMasks
@@ -322,6 +328,9 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::Depth) {
                 common::depth_scene(&d);
                 ("depth", 2, 1025)
+            } else if matches!(scene, Scene::Dense) {
+                common::instanced_scene(&d, 5303);
+                ("dense", 2, 5304)
             } else {
                 common::texture_stages(&d);
                 ("texture_stages", 2, 16)
@@ -475,6 +484,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Matrices,
                 Scene::LargeTexture,
                 Scene::Depth,
+                Scene::Dense,
                 Scene::Perspective,
             ] {
                 exercise_device(api, device_api, scene);

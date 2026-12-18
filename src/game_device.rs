@@ -1,7 +1,7 @@
 //! Opt-in windowed presentation for the supported 32-bit RenderWare host.
 //! The system D3D9 device is owned by the window thread. Never transfer its
 //! interface during a vector calculation or from the bootstrap thread.
-use crate::executor::{Executor, Report};
+use crate::executor::{Executor, Report, WorkTotals};
 use crate::renderer::{
     bridge,
     camera::{Mouse, raw},
@@ -44,21 +44,6 @@ static STATE: Mutex<Status> = Mutex::new(Status::Info("off"));
 enum Status {
     Info(&'static str),
     Running(Weak<Metrics>),
-}
-#[derive(Default)]
-struct WorkTotals {
-    items: u64,
-    helpers: u64,
-    mask: usize,
-    peak: u32,
-}
-impl WorkTotals {
-    fn add(&mut self, work: Report) {
-        self.items += work.items as u64;
-        self.helpers += work.offloaded as u64;
-        self.mask |= work.cpu_mask;
-        self.peak = self.peak.max(work.peak);
-    }
 }
 #[derive(Default)]
 struct Sample {
@@ -543,6 +528,7 @@ fn hardware_owner_thread_transfer() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(bridge::session_status().contains("hbao_frames_total=0"));
+        assert!(bridge::session_status().contains("prepared_total=512 "));
         fixture::reset_sequence(&d);
         println!("automatic resets {}", status());
         assert!(status().contains(

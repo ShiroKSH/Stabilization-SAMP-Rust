@@ -105,9 +105,13 @@ impl Cache {
         pool: &Executor,
         totals: &mut Totals,
     ) -> Result<Frame> {
-        let mut entries = Vec::with_capacity(batch.packets.len());
+        // Adjacent instances share a single immutable geometry snapshot.
+        // Keep all material changes and transforms in submission order.
+        let groups = || batch.packets.chunk_by(super::Packet::same_geometry);
+        let mut entries = Vec::new();
         let mut bytes = 0;
-        for packet in &batch.packets {
+        for group in groups() {
+            let packet = &group[0];
             bytes += packet.geometry_bytes();
             entries.push(Candidate {
                 key: MeshKey {
@@ -146,12 +150,12 @@ impl Cache {
                 .collect(),
             ..Default::default()
         };
-        for (packet, entry) in batch.packets.iter().zip(&mut entries) {
+        for (group, entry) in groups().zip(&mut entries) {
             let mesh = next.meshes.entry(entry.key.clone()).or_default();
             if let Some(retained) = entry.retained.take() {
                 let _ = mesh.set(Ok(retained));
             }
-            for texture in packet.material.textures().into_iter().flatten() {
+            for texture in group.iter().flat_map(|p| p.material.textures()).flatten() {
                 next.textures
                     .entry(texture.clone())
                     .or_insert_with(|| self.textures.remove(texture).unwrap_or_default());
@@ -195,13 +199,15 @@ impl Cache {
             draws: Vec::with_capacity(batch.packets.len()),
             ..Default::default()
         };
-        for (packet, entry) in batch.packets.iter().zip(&entries) {
+        for (group, entry) in groups().zip(&entries) {
             let mesh = ready(&next.meshes, &entry.key)?;
-            let [base, detail] = packet
-                .material
-                .textures()
-                .map(|image| image.map(|t| ready(&next.textures, t)).transpose());
-            frame.draws.push(packet.draw(mesh, base?, detail?));
+            for packet in group {
+                let [base, detail] = packet
+                    .material
+                    .textures()
+                    .map(|image| image.map(|t| ready(&next.textures, t)).transpose());
+                frame.draws.push(packet.draw(mesh.clone(), base?, detail?));
+            }
         }
         *self = next;
         Ok(frame)

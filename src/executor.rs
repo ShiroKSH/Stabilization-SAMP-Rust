@@ -19,6 +19,23 @@ pub struct Report {
     pub scheduled: bool,
 }
 
+/// Cumulative work for a single stage across many frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WorkTotals {
+    pub items: u64,
+    pub helpers: u64,
+    pub mask: usize,
+    pub peak: u32,
+}
+impl WorkTotals {
+    pub(crate) fn add(&mut self, work: Report) {
+        self.items += work.items as u64;
+        self.helpers += work.offloaded as u64;
+        self.mask |= work.cpu_mask;
+        self.peak = self.peak.max(work.peak);
+    }
+}
+
 type Run = unsafe fn(*const c_void, Range<usize>);
 
 struct Batch {

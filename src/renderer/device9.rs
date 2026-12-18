@@ -45,6 +45,8 @@ pub struct Totals {
 }
 
 const CAPTURE_BYTES: usize = 32 << 20;
+const MAX_PACKETS: usize = 8192;
+const MAX_STATE_BLOCKS: usize = 4096;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowOptions {
     pub occlusion: super::Occlusion,
@@ -60,6 +62,7 @@ struct Batch {
     filtering: Anisotropy,
     depth: bool,
     packets: Vec<Packet>,
+    state_blocks: usize,
     textures: HashMap<usize, Arc<textures::Surface>>,
     previous_textures: HashMap<usize, std::sync::Weak<textures::Surface>>,
     bytes: usize,
@@ -285,9 +288,7 @@ impl Adapter {
             .borrow()
             .batch
             .as_ref()
-            .map_or(0, |batch| {
-                batch.packets.iter().filter(|p| p.has_state()).count()
-            })
+            .map_or(0, |batch| batch.state_blocks)
     }
     /// Geometry comparisons for the last submitted D3D11 frame, including hits.
     pub fn last_lookup(&self) -> crate::executor::Report {
@@ -504,6 +505,7 @@ impl Device {
             clear: None,
             depth: false,
             packets: Vec::new(),
+            state_blocks: 0,
             textures: HashMap::new(),
             previous_textures: std::mem::take(&mut state.cache.previous_textures),
             bytes: 0,
@@ -597,11 +599,7 @@ impl Device {
         let Some(batch) = &mut state.batch else {
             return Ok(false);
         };
-        if batch.clear.is_none()
-            || !state.scene
-            || batch.packets.len() >= 4096
-            || batch.bytes >= CAPTURE_BYTES
-        {
+        if batch.clear.is_none() || !state.scene || batch.packets.len() >= MAX_PACKETS {
             state.flush(&self.native)?;
             return Ok(false);
         }
@@ -628,13 +626,16 @@ impl Device {
                 )
             })
             .and_then(|packet| {
-                if packet.captured_bytes() > CAPTURE_BYTES - batch.bytes {
+                let bytes = packet.captured_bytes(batch.packets.last());
+                if bytes > CAPTURE_BYTES - batch.bytes
+                    || (packet.has_state() && batch.state_blocks >= MAX_STATE_BLOCKS)
+                {
                     Err(invalid("draw exceeds frame budget"))
                 } else {
-                    Ok(packet)
+                    Ok((packet, bytes))
                 }
             });
-        let packet = match result {
+        let (packet, bytes) = match result {
             Ok(packet) => packet,
             Err(error) => {
                 state.reason = Some(error);
@@ -653,7 +654,8 @@ impl Device {
                 }
             }
         }
-        batch.bytes += packet.captured_bytes();
+        batch.bytes += bytes;
+        batch.state_blocks += usize::from(packet.has_state());
         batch.packets.push(packet);
         state.totals.accepted_draws += 1;
         Ok(true)

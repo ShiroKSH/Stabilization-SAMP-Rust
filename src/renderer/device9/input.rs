@@ -69,7 +69,35 @@ pub(super) struct Geometry {
     n: u32,
     stride: u32,
     source: Arc<Vertices>,
-    indices: Vec<u32>,
+    indices: IndexList,
+}
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+enum IndexList {
+    Sequential,
+    Short(Arc<[u16]>),
+    Long(Arc<[u32]>),
+}
+
+impl IndexList {
+    fn view(&self) -> Indices<'_> {
+        match self {
+            Self::Sequential => Indices::Sequential,
+            Self::Short(data) => Indices::Short(data),
+            Self::Long(data) => Indices::Long(data),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        let (ptr, len) = match self {
+            Self::Sequential => return &[],
+            Self::Short(data) => (data.as_ptr().cast(), size_of_val(data.as_ref())),
+            Self::Long(data) => (data.as_ptr().cast(), size_of_val(data.as_ref())),
+        };
+        // SAFETY: u16 and u32 contain no padding. Windows uses little-endian
+        // storage and the byte slice borrows the immutable array.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
 }
 
 fn span(kind: D3DPRIMITIVETYPE, n: u32) -> Result<u32> {
@@ -104,21 +132,48 @@ fn checked_range(start: u32, n: u32, stride: u32, offset: u32, limit: u32) -> Re
     Ok((low as u32, bytes as u32))
 }
 
-fn unpack_indices(input: &[u8], width: u32, min: u32, count: u32) -> Result<Vec<u32>> {
-    input
-        .chunks_exact(width as usize)
-        .map(|p| {
-            let index = if width == 2 {
-                u32::from(u16::from_le_bytes([p[0], p[1]]))
-            } else {
-                u32::from_le_bytes([p[0], p[1], p[2], p[3]])
-            };
-            index
-                .checked_sub(min)
-                .filter(|&v| v < count)
-                .ok_or_else(|| invalid("out of range index"))
-        })
-        .collect()
+fn unpack_indices(
+    input: &[u8],
+    width: u32,
+    min: u32,
+    count: u32,
+    previous: Option<&Geometry>,
+) -> Result<IndexList> {
+    // A previous validation still applies only if the range has not shrunk.
+    // The buffer address alone is insufficient for dynamic or immediate data.
+    if min == 0
+        && let Some(old) = previous
+        && old.source.data.len() / old.stride as usize <= count as usize
+        && matches!(
+            (width, &old.indices),
+            (2, IndexList::Short(_)) | (4, IndexList::Long(_))
+        )
+        && old.indices.bytes() == input
+    {
+        return Ok(old.indices.clone());
+    }
+    let rebase = |i: u32| {
+        i.checked_sub(min)
+            .filter(|&v| v < count)
+            .ok_or_else(|| invalid("out of range index"))
+    };
+    match width {
+        2 if input.len().is_multiple_of(2) => {
+            let list = input
+                .chunks_exact(2)
+                .map(|p| rebase(u16::from_le_bytes([p[0], p[1]]) as u32).map(|i| i as u16))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(IndexList::Short(list.into()))
+        }
+        4 if input.len().is_multiple_of(4) => {
+            let list = input
+                .chunks_exact(4)
+                .map(|p| rebase(u32::from_le_bytes([p[0], p[1], p[2], p[3]])))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(IndexList::Long(list.into()))
+        }
+        _ => Err(invalid("invalid index representation")),
+    }
 }
 unsafe fn read_input<T>(
     ptr: *const c_void,
@@ -142,7 +197,14 @@ unsafe fn read_input<T>(
     })
 }
 
-fn bound_indices(device: &Device, start: u32, n: u32, min: u32, count: u32) -> Result<Vec<u32>> {
+fn bound_indices(
+    device: &Device,
+    start: u32,
+    n: u32,
+    min: u32,
+    count: u32,
+    previous: Option<&Geometry>,
+) -> Result<IndexList> {
     // SAFETY: verify the exact byte range and usage before a read-only lock.
     // Always unlock, including on invalid input.
     unsafe {
@@ -153,12 +215,12 @@ fn bound_indices(device: &Device, start: u32, n: u32, min: u32, count: u32) -> R
         let (offset, size) = checked_range(start, n, width, 0, desc.Size)?;
         if desc.Usage & D3DUSAGE_WRITEONLY as u32 != 0 {
             let data = device.buffers.snapshot(ib.as_raw(), offset, size)?;
-            return unpack_indices(&data, width, min, count);
+            return unpack_indices(&data, width, min, count, previous);
         }
         let mut buffer = null_mut();
         ib.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
         let data = read_input(buffer, 0, size, |data| {
-            unpack_indices(data, width, min, count)
+            unpack_indices(data, width, min, count, previous)
         });
         ib.Unlock()?;
         data
@@ -214,10 +276,11 @@ impl RawDraw {
         pose_only: bool,
     ) -> Result<Packet> {
         let stride = material.stride;
+        let prior = previous.map(|p| p.geometry.as_ref());
         // Adjacent draws can share vertex bytes and the list of referenced
         // joints. Always take a fresh pose, even for an identical input stream.
         let retain = |data: Cow<'_, [u8]>| {
-            if let Some(last) = previous.map(|p| &p.geometry)
+            if let Some(last) = prior
                 && last.stride == stride
                 && last.fvf == material.fvf
                 && last.channels == material.channels
@@ -251,11 +314,13 @@ impl RawDraw {
                     let (_, len) = checked_range(0, elements, width, 0, u32::MAX)?;
                     // SAFETY: DrawIndexedPrimitiveUP promises a complete index list.
                     let indices = unsafe {
-                        read_input(ptr, 0, len, |data| unpack_indices(data, width, min, count))?
+                        read_input(ptr, 0, len, |data| {
+                            unpack_indices(data, width, min, count, prior)
+                        })?
                     };
                     (min, count, indices)
                 } else {
-                    (0, elements, Vec::new())
+                    (0, elements, IndexList::Sequential)
                 };
                 let (offset, len) = checked_range(min, count, stride, 0, u32::MAX)?;
                 let data =
@@ -275,10 +340,10 @@ impl RawDraw {
                     (
                         first,
                         count,
-                        bound_indices(device, start, elements, min, count)?,
+                        bound_indices(device, start, elements, min, count, prior)?,
                     )
                 } else {
-                    (start, elements, Vec::new())
+                    (start, elements, IndexList::Sequential)
                 };
                 (
                     kind,
@@ -296,17 +361,22 @@ impl RawDraw {
         } else {
             Some(unsafe { device.native.CreateStateBlock(D3DSBT_ALL)? })
         };
+        let geometry = Geometry {
+            channels: material.channels,
+            palette: palette(&device.native, &source.joints)?,
+            kind: kind.0,
+            fvf: material.fvf,
+            n,
+            stride,
+            source,
+            indices,
+        };
+        let geometry = match previous {
+            Some(p) if *p.geometry == geometry => p.geometry.clone(),
+            _ => Arc::new(geometry),
+        };
         Ok(Packet {
-            geometry: Arc::new(Geometry {
-                channels: material.channels,
-                palette: palette(&device.native, &source.joints)?,
-                kind: kind.0,
-                fvf: material.fvf,
-                n,
-                stride,
-                source,
-                indices,
-            }),
+            geometry,
             material,
             state,
         })
@@ -326,11 +396,7 @@ impl Geometry {
             primitive: D3DPRIMITIVETYPE(self.kind),
             extent,
             palette: &palette,
-            indices: if self.indices.is_empty() {
-                Indices::Sequential
-            } else {
-                Indices::Long(&self.indices)
-            },
+            indices: self.indices.view(),
         };
         stream
             .upload_fields(assets, pool, Some(self.channels))
@@ -342,8 +408,17 @@ impl Packet {
         self.state.is_some()
     }
 
-    pub fn captured_bytes(&self) -> usize {
-        self.geometry_bytes()
+    pub fn same_geometry(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.geometry, &other.geometry)
+    }
+
+    pub fn captured_bytes(&self, previous: Option<&Self>) -> usize {
+        let bytes = if previous.is_some_and(|p| self.same_geometry(p)) {
+            0
+        } else {
+            self.geometry_bytes()
+        };
+        bytes
             + self
                 .material
                 .lighting
@@ -354,7 +429,7 @@ impl Packet {
     pub fn geometry_bytes(&self) -> usize {
         self.geometry.source.data.len()
             + self.geometry.palette.len() * size_of::<Bone>()
-            + self.geometry.indices.len() * size_of::<u32>()
+            + self.geometry.indices.bytes().len()
     }
     pub fn draw(&self, mesh: Mesh, texture: Option<Texture>, detail: Option<Texture>) -> Draw {
         let mut draw = Draw::new(mesh);
@@ -420,7 +495,7 @@ impl Packet {
                 device.SetTexture(stage as u32, &*image)?;
             }
             let g = &self.geometry;
-            if g.indices.is_empty() {
+            if matches!(g.indices, IndexList::Sequential) {
                 device.DrawPrimitiveUP(
                     D3DPRIMITIVETYPE(g.kind),
                     g.n,
@@ -433,12 +508,57 @@ impl Packet {
                     0,
                     g.source.data.len() as u32 / g.stride,
                     g.n,
-                    g.indices.as_ptr().cast(),
-                    D3DFMT_INDEX32,
+                    g.indices.bytes().as_ptr().cast(),
+                    if matches!(g.indices, IndexList::Short(_)) {
+                        D3DFMT_INDEX16
+                    } else {
+                        D3DFMT_INDEX32
+                    },
                     g.source.data.as_ptr().cast(),
                     g.stride,
                 )
             }
         }
     }
+}
+
+#[test]
+fn index_snapshots_validate_format_range_and_mutations() {
+    let source = [0u8, 0, 1, 0, 2, 0];
+    let geometry = Geometry {
+        channels: Channels {
+            position: 0,
+            normal: None,
+            diffuse: None,
+            specular: None,
+            uv: None,
+            uv1: None,
+        },
+        palette: vec![],
+        kind: D3DPT_TRIANGLELIST.0,
+        fvf: D3DFVF_XYZ,
+        n: 1,
+        stride: 12,
+        source: Arc::new(Vertices {
+            data: vec![0; 36],
+            joints: vec![],
+            digest: Default::default(),
+        }),
+        indices: unpack_indices(&source, 2, 0, 3, None).unwrap(),
+    };
+    let old = Some(&geometry);
+    let same = unpack_indices(&source, 2, 0, 3, old).unwrap();
+    assert_eq!(same.bytes().as_ptr(), geometry.indices.bytes().as_ptr());
+    assert!(unpack_indices(&source, 2, 0, 2, old).is_err());
+    assert!(unpack_indices(&source, 4, 0, 3, old).is_err());
+    assert!(unpack_indices(&source, 2, 1, 3, old).is_err());
+    let mut changed = source;
+    changed[4] = 0;
+    let new = unpack_indices(&changed, 2, 0, 3, old).unwrap();
+    assert_eq!(new.bytes(), changed);
+    changed[4] = 3;
+    assert!(unpack_indices(&changed, 2, 0, 3, old).is_err());
+    assert_eq!(geometry.indices.bytes(), source);
+    let rebased = unpack_indices(&[4, 0, 0, 0, 6, 0, 0, 0, 5, 0, 0, 0], 4, 4, 3, old).unwrap();
+    assert!(matches!(rebased.view(), Indices::Long(&[0, 2, 1])));
 }

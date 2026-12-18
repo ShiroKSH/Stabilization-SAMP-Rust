@@ -716,6 +716,10 @@ pub fn horizon_scene(d: &IDirect3DDevice9, mixed_camera: bool, screen_depth: boo
 }
 
 pub fn depth_scene(d: &IDirect3DDevice9) {
+    instanced_scene(d, 1024);
+}
+
+pub fn instanced_scene(d: &IDirect3DDevice9, instances: u32) {
     use windows_numerics::Matrix4x4;
     let world = |x, y, z| Matrix4x4 {
         M11: 1.,
@@ -777,25 +781,25 @@ pub fn depth_scene(d: &IDirect3DDevice9) {
             .unwrap();
         d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, wall.as_ptr().cast(), 16)
             .unwrap();
-        for row in 0..16 {
-            for col in 0..64 {
-                let x = (col as f32 * 2. + 0.5) / 64. - 1.;
-                let y = 1. - (row as f32 * 4. + 2.) / 32.;
-                let z = if row % 8 == 0 { 0.25 } else { 0.8 };
-                d.SetTransform(D3DTRANSFORMSTATETYPE(256), &world(x, y, z))
-                    .unwrap();
-                d.DrawIndexedPrimitiveUP(
-                    D3DPT_TRIANGLELIST,
-                    0,
-                    289,
-                    512,
-                    indices.as_ptr().cast(),
-                    D3DFMT_INDEX16,
-                    surface.as_ptr().cast(),
-                    16,
-                )
+        for i in 0..instances {
+            let row = (i / 64) % 16;
+            let col = i % 64;
+            let x = (col as f32 * 2. + 0.5) / 64. - 1.;
+            let y = 1. - (row as f32 * 4. + 2.) / 32.;
+            let z = if row % 8 == 0 { 0.25 } else { 0.8 };
+            d.SetTransform(D3DTRANSFORMSTATETYPE(256), &world(x, y, z))
                 .unwrap();
-            }
+            d.DrawIndexedPrimitiveUP(
+                D3DPT_TRIANGLELIST,
+                0,
+                289,
+                512,
+                indices.as_ptr().cast(),
+                D3DFMT_INDEX16,
+                surface.as_ptr().cast(),
+                16,
+            )
+            .unwrap();
         }
         d.EndScene().unwrap();
     }
