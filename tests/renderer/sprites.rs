@@ -219,3 +219,46 @@ fn hardware_screen_cache_transition() {
     }
     assert!(finish_offscreen(&api).pixels().unwrap() == expected);
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_screen_render_limit() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::tile_grid(&native, false, 24, false);
+    let expected = read_back_buffer(&native).unwrap();
+    for fps in [60u32, 144, 240] {
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        assert!(api.set_frame_limit(1).is_err());
+        api.set_frame_limit(fps).unwrap();
+        let start = Instant::now();
+        for n in 0..=24 {
+            common::tile_grid(api.device(), false, n, false);
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap();
+            }
+            while api.progress().unwrap().completed != u64::from(n + 1) {
+                assert!(start.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_micros(150));
+            }
+        }
+        let elapsed = start.elapsed();
+        let p = api.progress().unwrap();
+        assert_eq!(
+            (p.passes, p.rendered, p.frame_limit, p.replaced),
+            (25, 25, fps, 0)
+        );
+        assert!(elapsed >= Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(fps)) * 24));
+        let actual = finish_offscreen(&api).pixels().unwrap();
+        assert!(actual == expected);
+        println!(
+            "render limit={fps} passes={} elapsed_us={} pixels={} differences=0",
+            p.passes,
+            elapsed.as_micros(),
+            actual.len()
+        );
+    }
+}

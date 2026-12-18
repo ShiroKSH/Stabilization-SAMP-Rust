@@ -97,6 +97,7 @@ pub struct WindowOptions {
     pub ambient: u32,
     pub adaptive_filtering: bool,
     pub motion_hz: u32,
+    pub frame_limit: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -229,6 +230,9 @@ impl Adapter {
         }
         if options.motion_hz != 0 {
             adapter.set_motion_hz(options.motion_hz)?;
+        }
+        if options.frame_limit != 0 {
+            adapter.set_frame_limit(options.frame_limit)?;
         }
         Ok(adapter)
     }
@@ -414,6 +418,16 @@ impl Adapter {
         state.drain()?;
         state.mouse = mouse;
         Ok(())
+    }
+
+    /// Pace Direct3D 11 output without delaying native frames or device resets.
+    pub fn set_frame_limit(&self, fps: u32) -> Result<()> {
+        self.inner()
+            .borrow()?
+            .worker
+            .as_ref()
+            .ok_or_else(|| invalid("missing render worker"))?
+            .set_frame_limit(fps)
     }
 
     /// Smooth unambiguous rigid objects between two translated frames.

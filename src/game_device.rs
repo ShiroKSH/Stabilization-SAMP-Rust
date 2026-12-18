@@ -575,6 +575,7 @@ fn hardware_owner_thread_transfer() {
         let options = WindowOptions {
             adaptive_filtering: true,
             ambient: 65,
+            frame_limit: 240,
             ..Default::default()
         };
         let mouse = Mouse::new(500).unwrap();
@@ -611,6 +612,7 @@ fn hardware_owner_thread_transfer() {
         }
         assert!(bridge::session_status().contains("hbao_frames_total=0"));
         assert!(bridge::session_status().contains("prepared_total=512 "));
+        assert!(bridge::session_status().contains("render_passes_total=1 frame_limit=240"));
         fixture::reset_sequence(&d);
         println!("automatic resets {}", status());
         assert!(status().contains(

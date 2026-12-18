@@ -1,4 +1,4 @@
-//! One-shot camera deadlines. A submitted frame can interrupt a pending redraw.
+//! Interruptible one-shot deadlines for frame starts and camera updates.
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null;
 use std::time::Duration;

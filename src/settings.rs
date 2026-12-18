@@ -17,6 +17,7 @@ pub struct Settings {
     pub late_mouse: u32,
     pub camera_hz: u32,
     pub motion_hz: u32,
+    pub frame_limit: u32,
 }
 
 impl Default for Settings {
@@ -35,6 +36,7 @@ impl Default for Settings {
             late_mouse: 0,
             camera_hz: 0,
             motion_hz: 0,
+            frame_limit: 0,
         }
     }
 }
@@ -90,6 +92,7 @@ impl Settings {
                 "latemouse" if n <= 5000 => result.late_mouse = n,
                 "camerahz" if n == 0 || (32..=1000).contains(&n) => result.camera_hz = n,
                 "motionhz" if n == 0 || (32..=1000).contains(&n) => result.motion_hz = n,
+                "framelimit" if n == 0 || (10..=10_000).contains(&n) => result.frame_limit = n,
                 _ => return Err(invalid()),
             }
         }
@@ -114,6 +117,15 @@ fn factory_settings_and_bounds() {
     assert_eq!(v.late_mouse, 0);
     assert_eq!(v.camera_hz, 0);
     assert_eq!(v.motion_hz, 0);
+    assert_eq!(v.frame_limit, 0);
+    for fps in [0, 10, 240, 10_000] {
+        assert_eq!(
+            Settings::parse(&format!("[Runtime]\nFrameLimit={fps}"))
+                .unwrap()
+                .frame_limit,
+            fps
+        );
+    }
     assert_eq!(
         Settings::parse("[Runtime]\nMotionHz=240")
             .unwrap()
@@ -169,6 +181,8 @@ fn factory_settings_and_bounds() {
         "CameraHz=1001",
         "MotionHz=31",
         "MotionHz=1001",
+        "FrameLimit=9",
+        "FrameLimit=10001",
         "Enabled=-1",
         "MinBatch=0",
         "BurstBatch=8191",

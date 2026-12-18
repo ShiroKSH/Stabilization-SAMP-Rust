@@ -2,7 +2,7 @@ mod pacer;
 use super::{Assets, Frame, FrameStats, Matrix, Renderer, invalid};
 use crate::executor::{Executor, WorkTotals};
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::Result;
@@ -12,6 +12,9 @@ pub struct Progress {
     pub submitted: u64,
     pub replaced: u64,
     pub rendered: u64,
+    /// Completed render passes, counting a joint camera and motion refresh once.
+    pub passes: u64,
+    pub frame_limit: u32,
     pub preparation: WorkTotals,
     pub hierarchical_frames: u64,
     pub depth_candidates: u64,
@@ -65,6 +68,9 @@ struct Queue {
     pending: Option<Job>,
     follow: Option<Follow>,
     redrawing: bool,
+    period: Option<Duration>,
+    earliest: Option<Instant>,
+    draining: bool,
     stop: bool,
     progress: Progress,
 }
@@ -138,15 +144,47 @@ impl Mailbox {
         let stale = q.pending.replace(Job::Draw(serial, frame, view));
         q.progress.replaced += u64::from(stale.is_some());
         drop(q);
-        self.notify();
+        // A replacement cannot advance the output deadline. The first
+        // submission has already signalled the waiting thread.
+        if stale.is_none() {
+            self.notify();
+        }
         // Destruction may release GPU resources. Keep it outside the lock.
         drop(stale);
         Ok(serial)
     }
+    fn wait_until<'a>(
+        &'a self,
+        q: MutexGuard<'a, Queue>,
+        delay: Duration,
+    ) -> MutexGuard<'a, Queue> {
+        if let Some(timer) = self.pacer.get_or_init(pacer::Pacer::new)
+            && timer.arm(delay)
+        {
+            drop(q);
+            timer.wait();
+            self.queue.lock().unwrap()
+        } else {
+            self.wake.wait_timeout(q, delay).unwrap().0
+        }
+    }
+
     fn receive(&self, expires: Option<Instant>) -> Option<Job> {
         let mut q = self.queue.lock().unwrap();
         loop {
+            if !q.stop
+                && !q.draining
+                && matches!(q.pending, Some(Job::Draw(..)))
+                && let Some(earliest) = q.earliest
+                && let Some(delay) = earliest.checked_duration_since(Instant::now())
+                && !delay.is_zero()
+            {
+                // Leave the pending frame replaceable until drawing can start.
+                q = self.wait_until(q, delay);
+                continue;
+            }
             if q.pending.is_some() || q.stop {
+                q.draining = false;
                 return q.pending.take();
             }
             // Finish interpolating at the exact current pose even if the
@@ -159,28 +197,22 @@ impl Mailbox {
                 q.follow = None;
                 return Some(Job::Discard);
             }
+            let earliest = q.earliest;
             if let Some(follow) = &mut q.follow
                 && (follow.requested || follow.animating)
             {
-                if !follow.animating && expires.is_some_and(|end| follow.next >= end) {
+                let next = earliest.map_or(follow.next, |time| time.max(follow.next));
+                if !follow.animating && expires.is_some_and(|end| next >= end) {
                     q.follow = None;
                     return Some(Job::Discard);
                 }
-                let delay = follow.next.saturating_duration_since(Instant::now());
+                let delay = next.saturating_duration_since(Instant::now());
                 if delay.is_zero() {
                     follow.requested = false;
                     q.redrawing = true;
                     return Some(Job::Refresh);
                 }
-                if let Some(timer) = self.pacer.get_or_init(pacer::Pacer::new)
-                    && timer.arm(delay)
-                {
-                    drop(q);
-                    timer.wait();
-                    q = self.queue.lock().unwrap();
-                } else {
-                    q = self.wake.wait_timeout(q, delay).unwrap().0;
-                }
+                q = self.wait_until(q, delay);
                 continue;
             }
             q = if let Some(end) = expires {
@@ -311,6 +343,8 @@ impl RenderWorker {
                 queue.progress.depth_error = renderer.occlusion_error().map(|e| e.code().0);
                 queue.progress.output_busy += u64::from(busy);
                 if let Ok(stats) = &result {
+                    queue.earliest = queue.period.map(|period| start + period);
+                    queue.progress.passes += 1;
                     queue.progress.rendered += u64::from(!redraw);
                     queue.progress.camera_redraws += u64::from(camera_redraw);
                     queue.progress.motion_redraws += u64::from(motion_redraw);
@@ -363,10 +397,33 @@ impl RenderWorker {
         self.assets.clone()
     }
 
+    /// Limit render starts, including retained camera and motion updates.
+    /// Zero removes the cap. A new setting takes effect immediately.
+    pub fn set_frame_limit(&self, fps: u32) -> Result<()> {
+        if fps != 0 && !(10..=10_000).contains(&fps) {
+            return Err(invalid("invalid render rate"));
+        }
+        let mut q = self.inbox.queue.lock().unwrap();
+        if q.stop {
+            return Err(invalid("render worker stopped"));
+        }
+        if q.progress.frame_limit != fps {
+            q.progress.frame_limit = fps;
+            q.period =
+                (fps != 0).then(|| Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(fps))));
+            q.earliest = None;
+            drop(q);
+            self.inbox.notify();
+        }
+        Ok(())
+    }
+
     // A native presentation or Reset must not race a retained camera update.
     pub(super) fn pause_camera(&self) {
         let mut q = self.inbox.queue.lock().unwrap();
-        if q.follow.take().is_some() {
+        q.draining = matches!(q.pending, Some(Job::Draw(..)));
+        q.earliest = None;
+        if q.follow.take().is_some() || q.draining {
             drop(q);
             self.inbox.notify();
         }
@@ -397,6 +454,7 @@ impl RenderWorker {
             return Err(invalid("reset requires an idle render worker"));
         }
         q.pending = Some(Job::Reset(size, samples, vsync, send));
+        q.earliest = None;
         drop(q);
         self.inbox.notify();
         Ok(receive)
@@ -530,4 +588,85 @@ fn new_submission_and_shutdown_preempt_camera_updates() {
     let q = inbox.queue.lock().unwrap();
     assert_eq!((q.progress.submitted, q.progress.replaced), (3, 0));
     assert!(q.follow.is_none());
+}
+
+#[test]
+fn frame_deadlines_cover_redraws_and_allow_replacing_the_latest_frame() {
+    use super::{IDENTITY, camera::Mouse};
+    let inbox = Arc::new(Mailbox::default());
+    let mouse = Mouse::with_refresh(500, 120).unwrap();
+    let view = View {
+        projection: Some(IDENTITY),
+        sample: mouse.sample(),
+        ..Default::default()
+    };
+    inbox.submit(Frame::default(), view).unwrap();
+    assert!(matches!(inbox.receive(None), Some(Job::Draw(1, ..))));
+    mouse.relative(20, 0);
+    let next = Instant::now() + Duration::from_millis(32);
+    inbox.queue.lock().unwrap().earliest = Some(next);
+    assert!(matches!(inbox.receive(Some(next)), Some(Job::Discard)));
+    inbox.submit(Frame::default(), View::default()).unwrap();
+    inbox.submit(Frame::default(), View::default()).unwrap();
+    assert!(matches!(inbox.receive(None), Some(Job::Draw(3, ..))));
+    assert!(Instant::now() >= next);
+    let q = inbox.queue.lock().unwrap();
+    assert_eq!(q.progress.replaced, 1);
+}
+
+#[test]
+fn frame_limit_is_interruptible_and_presents_the_last_colour() {
+    use super::Driver;
+    let gpu = Renderer::new(Driver::Warp, 16, 8).unwrap();
+    let worker = RenderWorker::spawn(gpu, Executor::new(0).unwrap().into()).unwrap();
+    let settings = |fps| worker.set_frame_limit(fps);
+    assert!(settings(9).is_err());
+    assert!(settings(10001).is_err());
+    settings(60).unwrap();
+    let wait = |id| {
+        let until = Instant::now() + Duration::from_secs(3);
+        while worker.progress().completed != id {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let start = Instant::now();
+    for _ in 0..5 {
+        wait(worker.submit(Frame::default()).unwrap());
+    }
+    assert!(start.elapsed() >= Duration::from_nanos(4 * 16_666_667));
+    assert_eq!(worker.progress().frame_limit, 60);
+    assert_eq!(worker.progress().passes, 5);
+    // Keep an artificial deadline far away to distinguish a real wakeup
+    // from a regular frame that happened to be ready when we checked.
+    let defer = || {
+        worker.inbox.queue.lock().unwrap().earliest = Some(Instant::now() + Duration::from_secs(6));
+        let id = worker.submit(Frame::default()).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(worker.progress().completed < id);
+        id
+    };
+    let id = defer();
+    worker.pause_camera();
+    wait(id);
+    let id = defer();
+    settings(0).unwrap();
+    wait(id);
+    assert_eq!(worker.progress().frame_limit, 0);
+    let id = defer();
+    assert_eq!(
+        worker
+            .submit(Frame {
+                clear: [0., 1., 0., 1.],
+                ..Default::default()
+            })
+            .unwrap(),
+        id + 1
+    );
+    worker.close();
+    assert!(worker.set_frame_limit(30).is_err());
+    wait(id + 1);
+    let (mut gpu, p) = worker.join().unwrap();
+    assert_eq!((p.passes, p.rendered, p.replaced), (8, 8, 1));
+    assert!(gpu.pixels().unwrap().iter().all(|p| *p == [0, 255, 0, 255]));
 }
