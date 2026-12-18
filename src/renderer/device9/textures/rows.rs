@@ -70,11 +70,7 @@ impl Pixels {
         // SAFETY: owner holds the lock through dispatch. Workers receive only
         // immutable pixel data, their own output rows and one result per block.
         let work = unsafe { pool.dispatch_tiled(count, 1, 1, run, ptr::from_ref(&job).cast()) };
-        report.items += work.items;
-        report.offloaded += work.offloaded;
-        report.cpu_mask |= work.cpu_mask;
-        report.peak = report.peak.max(work.peak);
-        report.scheduled |= work.scheduled;
+        report.merge(work);
         results
     }
 }

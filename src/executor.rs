@@ -20,6 +20,16 @@ pub struct Report {
     pub scheduled: bool,
 }
 
+impl Report {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.items = self.items.saturating_add(other.items);
+        self.offloaded = self.offloaded.saturating_add(other.offloaded);
+        self.cpu_mask |= other.cpu_mask;
+        self.peak = self.peak.max(other.peak);
+        self.scheduled |= other.scheduled;
+    }
+}
+
 /// Cumulative work for a single stage across many frames.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WorkTotals {

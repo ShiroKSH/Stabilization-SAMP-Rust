@@ -1,11 +1,11 @@
 //! Opt-in windowed presentation for the supported 32-bit RenderWare host.
 //! The system D3D9 device is owned by the window thread. Never transfer its
 //! interface during a vector calculation or from the bootstrap thread.
-use crate::executor::{Executor, Report, WorkTotals};
+use crate::executor::{Executor, WorkTotals};
 use crate::renderer::{
     bridge,
     camera::{Mouse, raw},
-    device9::{Adapter, Totals, WindowOptions},
+    device9::{Adapter, FrameWork, Totals, WindowOptions},
 };
 use crate::startup::{lookup, page_contains};
 use std::ffi::c_void;
@@ -58,6 +58,7 @@ struct Sample {
     totals: Totals,
     lookups: WorkTotals,
     textures: WorkTotals,
+    indices: WorkTotals,
     assembly: WorkTotals,
     consecutive_native: u32,
     retries: u64,
@@ -80,14 +81,7 @@ impl Metrics {
         }
     }
 
-    pub fn record(
-        &self,
-        totals: Totals,
-        output: Output,
-        lookup: Report,
-        texture: Report,
-        assembly: Report,
-    ) -> bool {
+    pub fn record(&self, totals: Totals, output: Output, work: FrameWork) -> bool {
         let Ok(mut snapshot) = self.0.lock() else {
             return true;
         };
@@ -102,9 +96,10 @@ impl Metrics {
                 snapshot.consecutive_native = snapshot.consecutive_native.saturating_add(1);
             }
             Output::Translated => {
-                snapshot.lookups.add(lookup);
-                snapshot.textures.add(texture);
-                snapshot.assembly.add(assembly);
+                snapshot.lookups.add(work.lookup);
+                snapshot.textures.add(work.textures);
+                snapshot.indices.add(work.indices);
+                snapshot.assembly.add(work.assembly);
                 snapshot.consecutive_native = 0;
             }
             Output::Waiting => {}
@@ -150,7 +145,7 @@ pub(crate) fn status() -> String {
             };
             let t = s.totals;
             format!(
-                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} retries_total={} last_native={}",
+                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} indices_total={} helper_indices_total={} index_mask={:08X} index_peak={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} retries_total={} last_native={}",
                 s.resets,
                 s.reset_errors,
                 t.frames,
@@ -169,6 +164,10 @@ pub(crate) fn status() -> String {
                 s.textures.helpers,
                 s.textures.mask,
                 s.textures.peak,
+                s.indices.items,
+                s.indices.helpers,
+                s.indices.mask,
+                s.indices.peak,
                 s.assembly.items,
                 s.assembly.helpers,
                 s.assembly.mask,
@@ -418,6 +417,7 @@ mod fixture;
 
 #[test]
 fn stops_paying_for_unsupported_scenes() {
+    use crate::executor::Report;
     let metrics = Metrics::default();
     let mut t = Totals::default();
     let lookup = Report {
@@ -432,56 +432,46 @@ fn stops_paying_for_unsupported_scenes() {
         offloaded: 96,
         ..lookup
     };
+    let work = FrameWork {
+        lookup,
+        textures: texture,
+        indices: Report {
+            items: 393216,
+            offloaded: 331776,
+            ..lookup
+        },
+        assembly: lookup,
+    };
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(
-            t,
-            Output::Native("material"),
-            lookup,
-            texture,
-            Report::default()
-        ));
+        assert!(!metrics.record(t, Output::Native("material"), work));
     }
     t.frames += 1;
-    assert!(!metrics.record(t, Output::Translated, lookup, texture, lookup));
+    assert!(!metrics.record(t, Output::Translated, work));
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(
-            t,
-            Output::Native("material"),
-            lookup,
-            texture,
-            Report::default()
-        ));
+        assert!(!metrics.record(t, Output::Native("material"), work));
     }
     t.native_frames += 1;
-    assert!(metrics.record(
-        t,
-        Output::Native("material"),
-        lookup,
-        texture,
-        Report::default()
-    ));
+    assert!(metrics.record(t, Output::Native("material"), work));
     for _ in 0..2000 {
         t.native_frames += 1;
-        assert!(metrics.record(t, Output::Waiting, lookup, texture, lookup));
+        assert!(metrics.record(t, Output::Waiting, work));
     }
     assert_eq!(metrics.0.lock().unwrap().retries, 0);
     t.native_frames += 1;
-    assert!(metrics.record(t, Output::Native("StretchRect"), lookup, texture, lookup));
+    assert!(metrics.record(t, Output::Native("StretchRect"), work));
     t.frames += 1;
-    assert!(!metrics.record(
-        t,
-        Output::Translated,
-        Report::default(),
-        Report::default(),
-        Report::default()
-    ));
+    assert!(!metrics.record(t, Output::Translated, FrameWork::default()));
     let counts = metrics.0.lock().unwrap();
     assert_eq!(counts.retries, 2);
     assert_eq!(counts.last_native, Some("StretchRect"));
     assert_eq!(counts.consecutive_native, 0);
     assert_eq!((counts.assembly.items, counts.assembly.helpers), (192, 168));
+    assert_eq!(
+        (counts.indices.items, counts.indices.helpers),
+        (393216, 331776)
+    );
     assert_eq!(
         (
             counts.lookups.items,

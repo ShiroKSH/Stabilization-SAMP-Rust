@@ -167,35 +167,45 @@ fn checked_range(start: u32, n: u32, stride: u32, offset: u32, limit: u32) -> Re
     Ok((low as u32, bytes as u32))
 }
 
-fn unpack_indices(
-    input: &[u8],
-    width: u32,
-    min: u32,
-    count: u32,
-    previous: Option<&Geometry>,
-    pool: &Executor,
-) -> Result<IndexList> {
-    // A previous validation still applies only if the range has not shrunk.
-    // The buffer address alone is insufficient for dynamic or immediate data.
-    if min == 0
-        && let Some(old) = previous
-        && old.source.data.len() / old.stride as usize <= count as usize
-        && matches!(
-            (width, &old.indices),
-            (2, IndexList::Short(_)) | (4, IndexList::Long(_))
-        )
-        && old.indices.bytes() == input
-    {
-        return Ok(old.indices.clone());
-    }
-    match width {
-        2 => Ok(IndexList::Short(Values::new(
-            indices::decode(input, min, count, pool)?.0,
-        ))),
-        4 => Ok(IndexList::Long(Values::new(
-            indices::decode(input, min, count, pool)?.0,
-        ))),
-        _ => Err(invalid("invalid index representation")),
+struct Decoder<'a> {
+    pool: &'a Executor,
+    work: &'a mut crate::executor::Report,
+}
+impl Decoder<'_> {
+    fn unpack(
+        &mut self,
+        input: &[u8],
+        width: u32,
+        min: u32,
+        count: u32,
+        previous: Option<&Geometry>,
+    ) -> Result<IndexList> {
+        // A previous validation still applies only if the range has not shrunk.
+        // The buffer address alone is insufficient for dynamic or immediate data.
+        if min == 0
+            && let Some(old) = previous
+            && old.source.data.len() / old.stride as usize <= count as usize
+            && matches!(
+                (width, &old.indices),
+                (2, IndexList::Short(_)) | (4, IndexList::Long(_))
+            )
+            && old.indices.bytes() == input
+        {
+            return Ok(old.indices.clone());
+        }
+        let (list, report) = match width {
+            2 => {
+                let (v, work) = indices::decode(input, min, count, self.pool)?;
+                (IndexList::Short(Values::new(v)), work)
+            }
+            4 => {
+                let (v, work) = indices::decode(input, min, count, self.pool)?;
+                (IndexList::Long(Values::new(v)), work)
+            }
+            _ => return Err(invalid("invalid index representation")),
+        };
+        self.work.merge(report);
+        Ok(list)
     }
 }
 unsafe fn read_input<T>(
@@ -222,7 +232,7 @@ unsafe fn read_input<T>(
 
 fn bound_indices(
     device: &Device,
-    pool: &Executor,
+    decoder: &mut Decoder<'_>,
     start: u32,
     n: u32,
     min: u32,
@@ -242,14 +252,14 @@ fn bound_indices(
                 .buffers
                 .snapshot(ib.as_raw(), offset, size, |data, saved, range| {
                     saved.indices(range, width, min, count, || {
-                        unpack_indices(data, width, min, count, previous, pool)
+                        decoder.unpack(data, width, min, count, previous)
                     })
                 });
         }
         let mut buffer = null_mut();
         ib.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
         let data = read_input(buffer, 0, size, |data| {
-            unpack_indices(data, width, min, count, previous, pool)
+            decoder.unpack(data, width, min, count, previous)
         });
         ib.Unlock()?;
         data
@@ -355,12 +365,16 @@ impl RawDraw {
         device: &Device,
         material: Material,
         samples: u32,
-        pool: &Executor,
-        previous: Option<&Packet>,
+        batch: &mut super::Batch,
         pose_only: bool,
     ) -> Result<Packet> {
         self.check_primitive(&device.native, &material, samples)?;
         let stride = material.stride;
+        let previous = batch.packets.last();
+        let mut decoder = Decoder {
+            pool: &batch.pool,
+            work: &mut batch.index_work,
+        };
         let prior = previous.map(|p| p.geometry.as_ref());
         // Adjacent draws can share vertex bytes and the list of referenced
         // joints. Always take a fresh pose, even for an identical input stream.
@@ -401,7 +415,7 @@ impl RawDraw {
                     // SAFETY: DrawIndexedPrimitiveUP promises a complete index list.
                     let indices = unsafe {
                         read_input(ptr, 0, len, |data| {
-                            unpack_indices(data, width, min, count, prior, pool)
+                            decoder.unpack(data, width, min, count, prior)
                         })?
                     };
                     (min, count, indices)
@@ -425,7 +439,7 @@ impl RawDraw {
                     (
                         first,
                         count,
-                        bound_indices(device, pool, start, elements, min, count, prior)?,
+                        bound_indices(device, &mut decoder, start, elements, min, count, prior)?,
                     )
                 } else {
                     (start, elements, IndexList::Sequential)
@@ -654,6 +668,11 @@ impl Packet {
 #[test]
 fn index_snapshots_validate_format_range_and_mutations() {
     let pool = Executor::new(0).unwrap();
+    let mut work = crate::executor::Report::default();
+    let mut decoder = Decoder {
+        pool: &pool,
+        work: &mut work,
+    };
     let source = [0u8, 0, 1, 0, 2, 0];
     let geometry = Geometry {
         channels: Channels {
@@ -674,22 +693,24 @@ fn index_snapshots_validate_format_range_and_mutations() {
             joints: vec![],
             digest: Default::default(),
         }),
-        indices: unpack_indices(&source, 2, 0, 3, None, &pool).unwrap(),
+        indices: decoder.unpack(&source, 2, 0, 3, None).unwrap(),
     };
     let old = Some(&geometry);
-    let same = unpack_indices(&source, 2, 0, 3, old, &pool).unwrap();
+    let same = decoder.unpack(&source, 2, 0, 3, old).unwrap();
     assert_eq!(same.bytes().as_ptr(), geometry.indices.bytes().as_ptr());
-    assert!(unpack_indices(&source, 2, 0, 2, old, &pool).is_err());
-    assert!(unpack_indices(&source, 4, 0, 3, old, &pool).is_err());
-    assert!(unpack_indices(&source, 2, 1, 3, old, &pool).is_err());
+    assert!(decoder.unpack(&source, 2, 0, 2, old).is_err());
+    assert!(decoder.unpack(&source, 4, 0, 3, old).is_err());
+    assert!(decoder.unpack(&source, 2, 1, 3, old).is_err());
     let mut changed = source;
     changed[4] = 0;
-    let new = unpack_indices(&changed, 2, 0, 3, old, &pool).unwrap();
+    let new = decoder.unpack(&changed, 2, 0, 3, old).unwrap();
     assert_eq!(new.bytes(), changed);
     changed[4] = 3;
-    assert!(unpack_indices(&changed, 2, 0, 3, old, &pool).is_err());
+    assert!(decoder.unpack(&changed, 2, 0, 3, old).is_err());
     assert_eq!(geometry.indices.bytes(), source);
-    let rebased =
-        unpack_indices(&[4, 0, 0, 0, 6, 0, 0, 0, 5, 0, 0, 0], 4, 4, 3, old, &pool).unwrap();
+    let rebased = decoder
+        .unpack(&[4, 0, 0, 0, 6, 0, 0, 0, 5, 0, 0, 0], 4, 4, 3, old)
+        .unwrap();
     assert!(matches!(rebased.view(), Indices::Long(&[0, 2, 1])));
+    assert_eq!(work.items, 9);
 }

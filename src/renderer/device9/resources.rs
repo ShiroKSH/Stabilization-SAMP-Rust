@@ -18,9 +18,7 @@ pub(super) struct Cache {
     meshes: Resources<MeshKey, Mesh>,
     textures: Resources<Arc<Surface>, Texture>,
     pub previous_textures: HashMap<usize, std::sync::Weak<Surface>>,
-    pub lookup: crate::executor::Report,
-    pub assembly: crate::executor::Report,
-    pub texture_work: crate::executor::Report,
+    pub work: super::FrameWork,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -196,8 +194,12 @@ impl Cache {
             )
         };
         let mut next = Self {
-            lookup: report,
-            texture_work: batch.texture_work,
+            work: super::FrameWork {
+                lookup: report,
+                textures: batch.texture_work,
+                indices: batch.index_work,
+                ..Default::default()
+            },
             previous_textures: batch
                 .textures
                 .iter()
@@ -305,7 +307,7 @@ impl Cache {
             // SAFETY: all resources have been resolved. Dispatch joins after
             // initializing each destination exactly once, including local fallback.
             unsafe {
-                next.assembly = pool.dispatch_tiled(
+                next.work.assembly = pool.dispatch_tiled(
                     input.len(),
                     threshold,
                     grain,

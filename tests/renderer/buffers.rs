@@ -139,6 +139,12 @@ fn hardware_ordinary_large_index_buffers() {
         }
         let time = now.elapsed().as_nanos();
         println!("index_buffer wide={wide} cold_ns={cold} reused_ns={reused} present_ns={time}");
+        let work = api.last_index_work();
+        println!("index_buffer wide={wide} decoded={work:?}");
+        // The first draw and the index patch each require a decode. Sixteen
+        // identical draws and the vertex-only patch must all reuse the indices.
+        assert_eq!(work.items, 2 * 393216);
+        assert!(work.scheduled);
         let t = api.totals();
         assert_eq!(
             (t.frames, t.accepted_draws, t.uploads),

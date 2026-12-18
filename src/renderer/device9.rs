@@ -56,7 +56,7 @@ mod state;
 mod textures;
 use super::merger::{self, Clear};
 use super::{Anisotropy, Assets, Driver, Frame, Progress, RenderWorker, Renderer, invalid};
-use crate::executor::Executor;
+use crate::executor::{Executor, Report};
 use input::{Packet, RawDraw};
 use state::Material;
 use std::cell::{RefCell, RefMut};
@@ -99,10 +99,19 @@ pub struct WindowOptions {
     pub motion_hz: u32,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FrameWork {
+    pub lookup: Report,
+    pub textures: Report,
+    pub indices: Report,
+    pub assembly: Report,
+}
+
 struct Batch {
     target: IDirect3DSurface9,
     pool: Arc<Executor>,
-    texture_work: crate::executor::Report,
+    texture_work: Report,
+    index_work: Report,
     mouse: Option<super::camera::Sample>,
     clear: Option<[f32; 4]>,
     filtering: Anisotropy,
@@ -361,15 +370,19 @@ impl Adapter {
     }
     /// Geometry comparisons for the last submitted D3D11 frame, including hits.
     pub fn last_lookup(&self) -> crate::executor::Report {
-        self.inner().state.borrow().cache.lookup
+        self.inner().state.borrow().cache.work.lookup
     }
     /// Parallel assembly of draw commands in the last submitted D3D9 frame.
     pub fn last_assembly(&self) -> crate::executor::Report {
-        self.inner().state.borrow().cache.assembly
+        self.inner().state.borrow().cache.work.assembly
     }
     /// Blocks compared or copied for large texture levels in the last submitted frame.
     pub fn last_texture_work(&self) -> crate::executor::Report {
-        self.inner().state.borrow().cache.texture_work
+        self.inner().state.borrow().cache.work.textures
+    }
+    /// Indices decoded for the last submitted frame. Reused data is excluded.
+    pub fn last_index_work(&self) -> Report {
+        self.inner().state.borrow().cache.work.indices
     }
     pub fn last_error(&self) -> Option<Error> {
         self.inner().state.borrow().reason.clone()
@@ -449,13 +462,7 @@ impl State {
             } else {
                 Output::Native(self.native_reason.unwrap_or("no_scene"))
             };
-            let defer = game.record(
-                self.totals,
-                output,
-                self.cache.lookup,
-                self.cache.texture_work,
-                self.cache.assembly,
-            );
+            let defer = game.record(self.totals, output, self.cache.work);
             if output == Output::Stopped && self.worker.is_some() {
                 self.stop();
                 self.cache = Default::default();
@@ -727,6 +734,7 @@ impl Device {
             target,
             pool: state.pool.clone(),
             texture_work: Default::default(),
+            index_work: Default::default(),
             mouse: None,
             filtering: Anisotropy::Off,
             clear: None,
@@ -897,8 +905,7 @@ impl Device {
                     self,
                     material,
                     state.samples,
-                    &batch.pool,
-                    batch.packets.last(),
+                    batch,
                     !self.replay_changed.swap(false, Relaxed),
                 )
             })
