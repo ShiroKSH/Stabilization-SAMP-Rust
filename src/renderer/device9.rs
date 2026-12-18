@@ -834,6 +834,7 @@ impl Device {
                     &state.assets,
                     material.blend,
                     batch.stencil,
+                    material.bias,
                 )?;
                 Ok(material)
             })

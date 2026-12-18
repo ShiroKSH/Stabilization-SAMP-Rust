@@ -12,6 +12,7 @@ use windows::core::{IUnknown, Interface, Result};
 use windows_numerics::Matrix4x4;
 
 pub(super) struct Material {
+    pub bias: Option<super::super::merger::Bias>,
     pub depth: Option<super::super::merger::Clear<f32>>,
     pub output: Option<super::super::merger::Binding>,
     pub program: Option<super::super::shaders::Binding>,
@@ -607,12 +608,7 @@ impl Material {
         }
         let z = get(D3DRS_ZENABLE)?;
         let alpha = get(D3DRS_ALPHABLENDENABLE)? != 0;
-        if z != 0
-            && (batch.depth.is_none()
-                || z != 1
-                || get(D3DRS_DEPTHBIAS)? != 0
-                || get(D3DRS_SLOPESCALEDEPTHBIAS)? != 0)
-        {
+        if z != 0 && (batch.depth.is_none() || z != 1) {
             return Err(invalid("unsupported depth state"));
         }
         if alpha
@@ -719,6 +715,21 @@ impl Material {
             _ => return Err(invalid("unsupported cull mode")),
         };
         let scissor = clip(d, extent)?;
+        let bias = if z == 1 {
+            super::super::merger::Bias::from_d24(
+                cull,
+                get(D3DRS_DEPTHBIAS)?,
+                get(D3DRS_SLOPESCALEDEPTHBIAS)?,
+            )?
+        } else {
+            None
+        };
+        if bias.is_some()
+            && (!super::super::merger::matching_depth(d, extent, count, false)
+                || program.as_ref().is_some_and(|p| p.program.writes_depth()))
+        {
+            return Err(invalid("depth offset requires fixed 24-bit depth"));
+        }
         let code = program.as_ref().map(|p| p.program.as_ref());
         let (base, detail) = match stage_texture(d, batch, coords, !screen, 0, code)? {
             Some(layer) => (layer, stage_texture(d, batch, coords, !screen, 1, code)?),
@@ -727,6 +738,7 @@ impl Material {
         let sampling = base.sampling;
         Ok(Self {
             output: None,
+            bias,
             program,
             depth: batch.depth,
             skin,

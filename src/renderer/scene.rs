@@ -45,7 +45,7 @@ pub enum Blend {
     Fixed(super::FixedBlend),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Cull {
     #[default]
     None,

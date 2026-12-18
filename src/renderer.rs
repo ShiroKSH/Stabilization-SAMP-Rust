@@ -367,9 +367,10 @@ impl Renderer {
                     last_detail = sampling;
                     last_program = program;
                 }
-                if last_raster != Some(item.raster) {
-                    self.pipeline.raster(ctx, item.raster, extent);
-                    last_raster = Some(item.raster);
+                let biased = item.output.as_ref().and_then(merger::Binding::raster);
+                if last_raster != Some((item.raster, biased)) {
+                    self.pipeline.raster(ctx, item.raster, extent, biased);
+                    last_raster = Some((item.raster, biased));
                 }
                 let output = (item.blend, item.output.as_ref());
                 if last != Some(output) {
@@ -421,6 +422,7 @@ impl Renderer {
                     last_raster = None;
                     last_detail = None;
                     last_program = None;
+                    last_animated = false;
                 }
             }
         }

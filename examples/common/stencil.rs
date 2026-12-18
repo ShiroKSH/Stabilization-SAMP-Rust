@@ -97,6 +97,55 @@ pub fn volume(d: &IDirect3DDevice9, mode: D3DMULTISAMPLE_TYPE) {
     }
 }
 
+// The depth gradient is exactly 1/256 per horizontal pixel. The four
+// strips distinguish slope bias, constant bias and a return to the default.
+pub fn decals(d: &IDirect3DDevice9, mode: D3DMULTISAMPLE_TYPE) {
+    attach(d, mode);
+    begin_native(d);
+    let set = |key, value| unsafe { d.SetRenderState(key, value).unwrap() };
+    let wall = |left: u32, right: u32, color: u32| {
+        let v = [[left, 0], [right, 0], [right, 64], [left, 64]].map(|[x, y]| {
+            [
+                (x as f32 - 0.5).to_bits(),
+                (y as f32 - 0.5).to_bits(),
+                (0.25 + x as f32 / 256.).to_bits(),
+                1f32.to_bits(),
+                color,
+            ]
+        });
+        // SAFETY: four XYZRHW vertices with a packed color.
+        unsafe {
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v.as_ptr().cast(), 20)
+                .unwrap();
+        }
+    };
+    unsafe {
+        d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+        d.Clear(0, null(), D3DCLEAR_ZBUFFER as u32, 0, 1., 0)
+            .unwrap();
+    }
+    set(D3DRS_ZENABLE, 1);
+    set(D3DRS_ZWRITEENABLE, 1);
+    set(D3DRS_ZFUNC, D3DCMP_LESSEQUAL.0 as u32);
+    set(D3DRS_DEPTHBIAS, 0);
+    set(D3DRS_SLOPESCALEDEPTHBIAS, 0);
+    wall(0, 128, 0xff38142c);
+    set(D3DRS_ZWRITEENABLE, 0);
+    for (i, (constant, slope)) in [(0f32, 1f32), (0., -1.), (0.0078125, -1.), (0., 0.)]
+        .into_iter()
+        .enumerate()
+    {
+        let left = i as u32 * 32;
+        set(D3DRS_DEPTHBIAS, constant.to_bits());
+        set(D3DRS_SLOPESCALEDEPTHBIAS, slope.to_bits());
+        wall(left, left + 32, 0xff589ae3);
+    }
+    set(D3DRS_ZWRITEENABLE, 1);
+    unsafe {
+        d.EndScene().unwrap();
+    }
+}
+
 // Reset depth between layers without clearing existing color. A native
 // consumer after the final clear must see that clear even without a packet.
 pub fn layers(d: &IDirect3DDevice9, mode: D3DMULTISAMPLE_TYPE, native_tail: bool) {

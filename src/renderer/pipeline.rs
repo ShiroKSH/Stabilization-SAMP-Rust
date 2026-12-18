@@ -205,6 +205,31 @@ fn blending(
     // SAFETY: the descriptor contains complete color and alpha equations.
     unsafe { output(|out| device.CreateBlendState(&spec, Some(out))) }
 }
+pub(super) fn raster_state(
+    device: &ID3D11Device,
+    cull: Cull,
+    bias: i32,
+    slope: f32,
+) -> Result<ID3D11RasterizerState> {
+    // Both APIs use clockwise fronts. D3D9 names the winding to discard.
+    let desc = D3D11_RASTERIZER_DESC {
+        FillMode: D3D11_FILL_SOLID,
+        CullMode: match cull {
+            Cull::None => D3D11_CULL_NONE,
+            Cull::Clockwise => D3D11_CULL_FRONT,
+            Cull::CounterClockwise => D3D11_CULL_BACK,
+        },
+        DepthBias: bias,
+        SlopeScaledDepthBias: slope,
+        DepthClipEnable: true.into(),
+        MultisampleEnable: true.into(),
+        ScissorEnable: true.into(),
+        ..Default::default()
+    };
+    // SAFETY: the complete descriptor only contains checked device state.
+    unsafe { output(|out| device.CreateRasterizerState(&desc, Some(out))) }
+}
+
 pub(super) struct Pipeline {
     layout: ID3D11InputLayout,
     vs: ID3D11VertexShader,
@@ -237,14 +262,6 @@ impl Pipeline {
             s!("surface"),
             s!("ps_5_0"),
         )?;
-        let raster = D3D11_RASTERIZER_DESC {
-            FillMode: D3D11_FILL_SOLID,
-            CullMode: D3D11_CULL_NONE,
-            DepthClipEnable: true.into(),
-            MultisampleEnable: true.into(),
-            ScissorEnable: true.into(),
-            ..Default::default()
-        };
         let sampler = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
@@ -254,15 +271,6 @@ impl Pipeline {
             MaxAnisotropy: 1,
             MaxLOD: f32::MAX,
             ..Default::default()
-        };
-        // D3D11 defaults to clockwise front faces. The D3D9 state names the
-        // winding to discard, so clockwise maps to front-face culling.
-        let make_raster = |mode| {
-            let spec = D3D11_RASTERIZER_DESC {
-                CullMode: mode,
-                ..raster
-            };
-            unsafe { output(|out| device.CreateRasterizerState(&spec, Some(out))) }
         };
         let address = |clamp: bool| {
             if clamp {
@@ -316,9 +324,9 @@ impl Pipeline {
                 ps: output(|out| device.CreatePixelShader(bytes(&p), None, Some(out)))?,
                 layered: output(|out| device.CreatePixelShader(bytes(&layered), None, Some(out)))?,
                 raster: [
-                    make_raster(D3D11_CULL_NONE)?,
-                    make_raster(D3D11_CULL_FRONT)?,
-                    make_raster(D3D11_CULL_BACK)?,
+                    raster_state(device, Cull::None, 0, 0.)?,
+                    raster_state(device, Cull::Clockwise, 0, 0.)?,
+                    raster_state(device, Cull::CounterClockwise, 0, 0.)?,
                 ],
                 samplers,
                 opaque: depth(device, true, true)?,
@@ -341,7 +349,13 @@ impl Pipeline {
             ctx.PSSetShader(&self.ps, None);
         }
     }
-    pub fn raster(&self, ctx: &ID3D11DeviceContext, mode: RasterState, [w, h]: [u32; 2]) {
+    pub fn raster(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        mode: RasterState,
+        [w, h]: [u32; 2],
+        biased: Option<&ID3D11RasterizerState>,
+    ) {
         let [l, t, r, b] = mode.scissor.unwrap_or([0, 0, w, h]);
         let clip = RECT {
             left: l as i32,
@@ -356,7 +370,7 @@ impl Pipeline {
         };
         // SAFETY: draw validation bounds the rectangle and the sampler key.
         unsafe {
-            ctx.RSSetState(&self.raster[index]);
+            ctx.RSSetState(biased.unwrap_or(&self.raster[index]));
             ctx.RSSetScissorRects(Some(&[clip]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler(mode.sampling).clone())]));
         }

@@ -1,7 +1,7 @@
 //! Less common output states are compiled on first use while native replay
 //! is still possible. The stencil reference and clear value belong to the
 //! current pass, outside the device-state cache.
-use super::{Assets, Blend, FixedBlend, invalid, output};
+use super::{Assets, Blend, Cull, FixedBlend, invalid, output};
 use std::collections::HashMap;
 use std::sync::Arc;
 use windows::Win32::Graphics::{Direct3D9::*, Direct3D11::*};
@@ -100,14 +100,44 @@ struct Stencil {
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) struct Bias {
+    cull: Cull,
+    constant: i32,
+    slope: u32,
+}
+impl Bias {
+    pub fn from_d24(cull: Cull, constant: u32, slope: u32) -> Result<Option<Self>> {
+        let value = f32::from_bits(constant);
+        let rate = f32::from_bits(slope);
+        if value == 0. && rate == 0. {
+            return Ok(None);
+        }
+        if !(-1.0..=1.0).contains(&value) || !rate.is_finite() {
+            return Err(invalid("invalid depth offset"));
+        }
+        // D3D9 uses normalized depth. D3D11 specifies an integer number of
+        // depth increments and a separate floating-point slope multiplier.
+        // Round toward minus infinity to match the native D24 threshold.
+        let constant = (value * 16_777_216.).floor() as i32;
+        Ok(Some(Self {
+            cull,
+            constant,
+            slope,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Key {
     blend: FixedBlend,
+    bias: Option<Bias>,
     channels: u8,
     depth: u32,
     stencil: Option<Stencil>,
 }
 
 struct States {
+    raster: Option<ID3D11RasterizerState>,
     depth: Option<ID3D11DepthStencilState>,
     color: Option<ID3D11BlendState>,
     recedes: bool,
@@ -156,6 +186,17 @@ impl Key {
                     | D3D11_COMPARISON_EQUAL
             );
         Ok(States {
+            raster: self
+                .bias
+                .map(|b| {
+                    super::pipeline::raster_state(
+                        device,
+                        b.cull,
+                        b.constant,
+                        f32::from_bits(b.slope),
+                    )
+                })
+                .transpose()?,
             depth,
             color,
             recedes,
@@ -177,6 +218,10 @@ impl PartialEq for Binding {
     }
 }
 impl Binding {
+    pub fn raster(&self) -> Option<&ID3D11RasterizerState> {
+        self.states.raster.as_ref()
+    }
+
     pub fn can_recede(&self) -> bool {
         self.states.recedes
     }
@@ -204,6 +249,7 @@ impl Cache {
         assets: &Assets,
         mode: Blend,
         clear: Option<Clear>,
+        bias: Option<Bias>,
     ) -> Result<Option<Binding>> {
         let Blend::Fixed(blend) = mode else {
             return Err(invalid("missing D3D9 blend state"));
@@ -223,7 +269,7 @@ impl Cache {
         };
         let channels = get(D3DRS_COLORWRITEENABLE)?;
         let enabled = get(D3DRS_STENCILENABLE)? != 0;
-        if !enabled && depth == D3DCMP_LESSEQUAL.0 as u32 && channels == 15 {
+        if !enabled && depth == D3DCMP_LESSEQUAL.0 as u32 && channels == 15 && bias.is_none() {
             return Ok(None);
         }
         if channels > 15 {
@@ -261,6 +307,7 @@ impl Cache {
         };
         let key = Key {
             blend,
+            bias,
             depth,
             channels: channels as u8,
             stencil,

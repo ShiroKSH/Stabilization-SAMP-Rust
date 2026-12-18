@@ -89,7 +89,7 @@ impl Pass {
         let Some(lens) = Lens::new(projection, extent, self.percent as f32 / 100.) else {
             return false;
         };
-        pipeline.raster(ctx, Default::default(), extent);
+        pipeline.raster(ctx, Default::default(), extent, None);
         pipeline.material(ctx, self.blend);
         // SAFETY: detach depth before sampling it. The triangle has no vertex
         // inputs. A source alpha of one preserves destination alpha. Unbind

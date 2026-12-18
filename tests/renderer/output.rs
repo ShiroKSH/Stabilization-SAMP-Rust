@@ -447,6 +447,123 @@ fn hardware_ordinary_shader_depth() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_slope_and_constant_depth_bias() {
+    for (samples, mode) in [
+        (1, D3DMULTISAMPLE_NONE),
+        (2, D3DMULTISAMPLE_2_SAMPLES),
+        (4, D3DMULTISAMPLE_4_SAMPLES),
+    ] {
+        let host = hidden_window();
+        let native = common::device9_mode(host.0, [128, 64], mode).unwrap();
+        common::stencil::decals(&native, mode);
+        let reference = read_back_buffer(&native).unwrap();
+        let wall = [0x38, 0x14, 0x2c, 255];
+        let ink = [0x58, 0x9a, 0xe3, 255];
+        assert_eq!(
+            [16, 48, 80, 112].map(|x| reference[32 * 128 + x]),
+            [wall, ink, wall, ink]
+        );
+        let mut gpu = Renderer::with_samples(Driver::Hardware, 128, 64, samples).unwrap();
+        gpu.set_occlusion(Occlusion::On);
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        common::stencil::decals(api.device(), mode);
+        unsafe {
+            api.device()
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let t = api.totals();
+        assert_eq!(
+            (t.frames, t.accepted_draws, t.rejected_draws),
+            (1, 5, 0),
+            "{:?}",
+            api.last_error()
+        );
+        let actual = finish_offscreen(&api).pixels().unwrap();
+        let diff = actual
+            .iter()
+            .zip(&reference)
+            .filter(|(p, q)| p != q)
+            .count();
+        println!(
+            "decals samples={samples} pixels={} differences={diff}",
+            actual.len()
+        );
+        assert_eq!(diff, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_constant_bias_quantization() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let offsets = [
+        -2.9f32, -2.1, -2., -1.9, -1.5, -1.1, -1., -0.9, -0.5, -0.1, 0., 0.1, 0.5, 0.9, 1., 1.1,
+        1.5, 1.9, 2., 2.1, 2.9,
+    ];
+    let unit = 1.0f32 / 16_777_216.;
+    let paint = |d: &IDirect3DDevice9| {
+        begin(d, 0);
+        let set = |k, v| unsafe { d.SetRenderState(k, v).unwrap() };
+        set(D3DRS_ZFUNC, D3DCMP_LESSEQUAL.0 as u32);
+        set(D3DRS_ZWRITEENABLE, 1);
+        set(D3DRS_DEPTHBIAS, 0);
+        rect(d, 0, 128, 0.5, 0xff000000, false);
+        set(D3DRS_ZWRITEENABLE, 0);
+        for (i, bias) in offsets.iter().enumerate() {
+            set(D3DRS_DEPTHBIAS, (bias * unit).to_bits());
+            let left = 6 * i as u32;
+            for step in 0..6 {
+                let x = left + step;
+                rect(
+                    d,
+                    x,
+                    x + 1,
+                    0.5 + (step as f32 - 2.) * unit,
+                    0xffffffff,
+                    false,
+                );
+            }
+        }
+        set(D3DRS_DEPTHBIAS, 0);
+        unsafe { d.EndScene().unwrap() };
+    };
+    paint(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    paint(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = api.totals();
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.rejected_draws),
+        (1, 1 + offsets.len() as u64 * 6, 0),
+        "{:?}",
+        api.last_error()
+    );
+    let actual = finish_offscreen(&api).pixels().unwrap();
+    let visible = |pixels: &[[u8; 4]]| {
+        pixels[..6 * offsets.len()]
+            .chunks_exact(6)
+            .map(|band| band.iter().filter(|p| p[0] == 255).count())
+            .collect::<Vec<_>>()
+    };
+    println!(
+        "constant bias native={:?} translated={:?}",
+        visible(&expected),
+        visible(&actual)
+    );
+    assert_ne!(visible(&expected)[0], visible(&expected)[offsets.len() - 1]);
+    assert!(actual == expected);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_same_draw_across_depth_reset() {
     for width in [128, 64] {
         let host = hidden_window();
