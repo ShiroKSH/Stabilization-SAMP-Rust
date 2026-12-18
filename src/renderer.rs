@@ -224,47 +224,9 @@ impl Renderer {
         correction: Option<&Matrix>,
         motion: Option<motion::Step<'_>>,
     ) -> Result<FrameStats> {
-        if frame.draws.len() > 262_144
-            || frame.draws.iter().map(Draw::parameter_rows).sum::<usize>() > 1 << 22
-            || !frame
-                .clear
-                .iter()
-                .chain(frame.view_projection.iter().flatten())
-                .all(|v| v.is_finite())
-            || frame.draws.iter().any(|d| {
-                !self.assets.owns(&d.mesh, d.texture.as_ref())
-                    || (d.pose.is_some() && (d.mesh.0.blend_vertices.is_none() ||
-                        d.lighting.is_some() || d.custom_vertex()))
-                    || d.program.as_ref().is_some_and(|p| {
-                        !p.program
-                            .ready()
-                            .is_ok_and(|pair| pair.device == self.assets.device)
-                    })
-                    || d.detail.as_ref().is_some_and(|layer| {
-                        !self.assets.owns(&d.mesh, layer.texture.as_ref())
-                            || (layer.sampling.anisotropy != Anisotropy::Off
-                                && !layer.sampling.supports_anisotropy())
-                    })
-                    // A vertex program may generate TEXCOORD1. Its actual
-                    // inputs and outputs were validated during capture.
-                    || (!d.mesh.0.has_uv1
-                        && (d.uv1 || d.detail.as_ref().is_some_and(|layer| layer.uv1))
-                        && !d.custom_vertex())
-                    || (d
-                        .lighting
-                        .as_ref()
-                        .is_some_and(|l| l.shaded || l.vertex_specular)
-                        && d.mesh.0.light_vertices.is_none())
-                    || (d.raster.sampling.anisotropy != Anisotropy::Off
-                        && !d.raster.sampling.supports_anisotropy())
-                    || d.raster.scissor.is_some_and(|[x, y, r, b]| {
-                        x > r || y > b || r > self.target.width || b > self.target.height
-                    })
-            })
-        {
-            return Err(invalid("invalid frame or foreign device"));
-        }
-        let preparation = self.commands.prepare(frame, pool, correction, motion);
+        let preparation =
+            self.commands
+                .prepare(frame, pool, &self.assets, self.size(), correction, motion)?;
         let instances = self.commands.instances.len();
         let mut stats = FrameStats {
             preparation,

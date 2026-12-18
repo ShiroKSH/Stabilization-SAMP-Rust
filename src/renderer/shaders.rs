@@ -83,6 +83,11 @@ impl Program {
     pub fn pending(&self) -> bool {
         self.gpu.get().is_none()
     }
+    // Both handles are clones of the same interface. Avoid a COM identity
+    // query or creating thread-local error objects during parallel checks.
+    pub fn ready_on(&self, assets: &Assets) -> bool {
+        matches!(self.gpu.get(), Some(Ok(pair)) if pair.device.as_raw() == assets.device.as_raw())
+    }
     pub fn ready(&self) -> Result<&Pair> {
         self.gpu
             .get()

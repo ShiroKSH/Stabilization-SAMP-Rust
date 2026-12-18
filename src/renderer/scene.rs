@@ -1,7 +1,8 @@
-use super::assets::{Mesh, Texture};
+use super::assets::{Assets, Mesh, Texture};
 use crate::executor::{Executor, Report};
 use std::ffi::c_void;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Row vectors, left-to-right composition. Translation occupies row 3.
 pub type Matrix = [[f32; 4]; 4];
@@ -290,6 +291,41 @@ impl Draw {
     fn detail_transform(&self) -> Option<TextureTransform> {
         self.detail.as_ref().and_then(|d| d.uv_transform)
     }
+    fn invalid_for(&self, assets: &Assets, [width, height]: [u32; 2]) -> bool {
+        if !assets.owns(&self.mesh, self.texture.as_ref())
+            || self
+                .program
+                .as_ref()
+                .is_some_and(|p| !p.program.ready_on(assets))
+            || self.pose.is_some()
+                && (self.mesh.0.blend_vertices.is_none()
+                    || self.lighting.is_some()
+                    || self.custom_vertex())
+            || self
+                .lighting
+                .as_ref()
+                .is_some_and(|l| l.shaded || l.vertex_specular)
+                && self.mesh.0.light_vertices.is_none()
+        {
+            return true;
+        }
+        // A vertex shader can generate TEXCOORD1 even when the mesh lacks it.
+        if !self.mesh.0.has_uv1
+            && (self.uv1 || self.detail.as_ref().is_some_and(|layer| layer.uv1))
+            && !self.custom_vertex()
+        {
+            return true;
+        }
+        let unsupported = |s: Sampling| s.anisotropy != Anisotropy::Off && !s.supports_anisotropy();
+        unsupported(self.raster.sampling)
+            || self.detail.as_ref().is_some_and(|layer| {
+                !assets.owns(&self.mesh, layer.texture.as_ref()) || unsupported(layer.sampling)
+            })
+            || self
+                .raster
+                .scissor
+                .is_some_and(|[x, y, r, b]| x > r || y > b || r > width || b > height)
+    }
     pub(super) fn parameter_rows(&self) -> usize {
         self.lighting.as_ref().map_or(0, |light| light.rows.len())
             + self.pose.as_ref().map_or(0, |rows| rows.len())
@@ -422,6 +458,9 @@ pub fn compose(left: &Matrix, right: &Matrix) -> Matrix {
 
 struct Work<'a> {
     frame: &'a Frame,
+    assets: &'a Assets,
+    extent: [u32; 2],
+    rows: AtomicUsize,
     correction: Option<Matrix>,
     motion: Option<super::motion::Step<'a>>,
     slots: *mut Option<Instance>,
@@ -431,8 +470,16 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
     // SAFETY: dispatch partitions a pre-sized array. The immutable frame and its
     // asset references live through the synchronous join. No GPU calls on helpers.
     let job = unsafe { &*arg.cast::<Work<'_>>() };
+    let mut rows = 0usize;
     for i in range {
         let draw = unsafe { job.frame.draws.get_unchecked(i) };
+        // Validate even culled objects. A failed tile invalidates the whole
+        // frame before the owner can consume any partial results.
+        if draw.invalid_for(job.assets, job.extent) {
+            job.rows.store(usize::MAX, Relaxed);
+            return;
+        }
+        rows = rows.saturating_add(draw.parameter_rows());
         let mut fog = draw.fog;
         let world = if let Some(local) = job.motion.and_then(|step| step.local(i)) {
             if fog.depth == 3 {
@@ -473,6 +520,10 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
             job.slots.add(i).write(value);
         }
     }
+    if rows != 0 {
+        job.rows
+            .update(Relaxed, Relaxed, |n| n.saturating_add(rows));
+    }
 }
 
 pub(super) struct Group {
@@ -493,19 +544,36 @@ impl Commands {
         &mut self,
         frame: &Frame,
         pool: &Executor,
+        assets: &Assets,
+        extent: [u32; 2],
         correction: Option<&Matrix>,
         motion: Option<super::motion::Step<'_>>,
-    ) -> Report {
+    ) -> windows::core::Result<Report> {
+        if frame.draws.len() > 262_144
+            || !frame
+                .clear
+                .iter()
+                .chain(frame.view_projection.iter().flatten())
+                .all(|v| v.is_finite())
+        {
+            return Err(super::invalid("invalid frame or foreign device"));
+        }
         let n = frame.draws.len();
         self.slots.resize(n, None);
         let job = Work {
             frame,
+            assets,
+            extent,
+            rows: AtomicUsize::new(0),
             correction: correction.map(|c| compose(&frame.view_projection, c)),
             motion,
             slots: self.slots.as_mut_ptr(),
         };
         // SAFETY: all ranges fit both slices and project cannot unwind.
         let result = unsafe { pool.dispatch(n, 1024, project, std::ptr::from_ref(&job).cast()) };
+        if job.rows.into_inner() > 1 << 22 {
+            return Err(super::invalid("invalid frame or foreign device"));
+        }
         self.instances.clear();
         self.parameters.clear();
         self.groups.clear();
@@ -571,13 +639,115 @@ impl Commands {
                 });
             }
         }
-        result
+        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_checks_cover_hidden_geometry_and_recover_after_failure() {
+        let (assets, _ctx) = Assets::create(super::super::Driver::Warp).unwrap();
+        let mesh = assets.mesh(&[Vertex::default(); 3], &[0, 1, 2]).unwrap();
+        let mut hidden = Draw::new(mesh.clone());
+        hidden.world[3][0] = 2.;
+        hidden.lighting = Some(super::super::Lighting {
+            rows: vec![[0.; 4]; 1024].into(),
+            shaded: false,
+            vertex_specular: false,
+        });
+        let mut frame = Frame {
+            draws: vec![hidden.clone(); 4096],
+            ..Default::default()
+        };
+        let pool = Executor::new(7).unwrap();
+        let mut commands = Commands::default();
+        let prepare = |cmd: &mut Commands, frame: &Frame| {
+            cmd.prepare(frame, &pool, &assets, [64, 64], None, None)
+        };
+        assert!(prepare(&mut commands, &frame).unwrap().scheduled);
+        assert!(commands.parameters.is_empty());
+        frame.draws.push(hidden);
+        assert!(prepare(&mut commands, &frame).is_err());
+        frame.draws.pop();
+        frame.draws[0] = Draw::new(mesh);
+        for i in [1, 128, 2051, 4095] {
+            frame.draws[i].raster.scissor = Some([0, 0, 65, 64]);
+            assert!(prepare(&mut commands, &frame).is_err());
+            frame.draws[i].raster.scissor = None;
+        }
+        prepare(&mut commands, &frame).unwrap();
+        assert_eq!((commands.instances.len(), commands.groups.len()), (1, 1));
+        assert_eq!(commands.groups[0].state, 0);
+    }
+
+    #[test]
+    #[ignore = "CPU timing for frame preparation with immutable device assets"]
+    fn measure_frame_preparation() {
+        use std::{hint::black_box, time::Instant};
+        let (assets, _ctx) = Assets::create(super::super::Driver::Warp).unwrap();
+        let mesh = assets.mesh(&[Vertex::default(); 3], &[0, 1, 2]).unwrap();
+        let white = assets.texture(1, 1, &[[255; 4]]).unwrap();
+        let matrix = TextureTransform::new([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]).unwrap();
+        let mut commands = Commands::default();
+        for n in [128, 5304, 16384] {
+            let frame = Frame {
+                draws: (0..n)
+                    .map(|i| {
+                        let mut draw = Draw::new(mesh.clone());
+                        draw.world[3][0] = if i % 5 == 4 {
+                            2.
+                        } else {
+                            (i % 64) as f32 / 64.
+                        };
+                        draw.texture = Some(white.clone());
+                        if i % 3 == 0 {
+                            draw.detail = Some(TextureLayer {
+                                texture: Some(white.clone()),
+                                uv_transform: Some(matrix),
+                                ..Default::default()
+                            });
+                        }
+                        draw
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            for helpers in [0, 7] {
+                let pool = Executor::new(helpers).unwrap();
+                let mut times = Vec::new();
+                let mut mask = 0;
+                let repeats = if n < 1024 { 64 } else { 4 };
+                for pass in 0..111 {
+                    let start = Instant::now();
+                    for _ in 0..repeats {
+                        let report = commands
+                            .prepare(black_box(&frame), &pool, &assets, [128, 64], None, None)
+                            .unwrap();
+                        mask |= report.cpu_mask;
+                        black_box(&commands);
+                    }
+                    let ns = start.elapsed().as_nanos() / repeats;
+                    if pass >= 10 {
+                        times.push(ns);
+                    }
+                }
+                times.sort_unstable();
+                assert_eq!(commands.instances.len(), n - n / 5);
+                assert_eq!(
+                    commands.parameters.len(),
+                    (0..n).filter(|i| i % 5 != 4 && i % 3 == 0).count() * 3
+                );
+                println!(
+                    "prepare items={n} lanes={} mask={mask:08X} median_ns={} p95_ns={}",
+                    pool.lanes(),
+                    times[50],
+                    times[95]
+                );
+            }
+        }
+    }
     #[test]
     fn clips_in_d3d_homogeneous_coordinates() {
         let b = Bounds {
