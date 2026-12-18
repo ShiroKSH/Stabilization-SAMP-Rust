@@ -216,7 +216,7 @@ pub(crate) fn session_status() -> String {
         "attached"
     };
     format!(
-        "renderer={mode} frames_total={} replaced_total={} output_busy_total={} prepared_total={} helper_prepared_total={} prepare_mask={:08X} prepare_peak={} hiz_frames_total={} hiz_tests_total={} hiz_sampled_total={} hiz_hidden_sampled_total={} hiz_error={:08X} hbao_frames_total={} late_mouse_frames_total={} camera_redraws_total={} motion_redraws_total={} render_passes_total={} frame_limit={} texture_passes_total={} texture_draws_total={} motion_joints_total={} helper_motion_joints_total={} joint_mask={:08X} joint_peak={}",
+        "renderer={mode} frames_total={} replaced_total={} output_busy_total={} prepared_total={} helper_prepared_total={} prepare_mask={:08X} prepare_peak={} hiz_frames_total={} hiz_tests_total={} hiz_sampled_total={} hiz_hidden_sampled_total={} hiz_error={:08X} hbao_frames_total={} late_mouse_frames_total={} camera_redraws_total={} motion_redraws_total={} render_passes_total={} frame_limit={} texture_passes_total={} texture_draws_total={} motion_joints_total={} helper_motion_joints_total={} joint_mask={:08X} joint_peak={} colour_copies_total={}",
         state.rendered,
         state.replaced,
         state.output_busy,
@@ -240,7 +240,8 @@ pub(crate) fn session_status() -> String {
         state.joints.items,
         state.joints.helpers,
         state.joints.mask,
-        state.joints.peak
+        state.joints.peak,
+        state.colour_copies
     )
 }
 
@@ -486,6 +487,7 @@ unsafe extern "C" fn submit(input: *const Snapshot) -> i32 {
                 return Err(invalid("invalid model transform or reserved field"));
             }
             frame.draws.push(Draw {
+                copy_phase: 0,
                 viewport: None,
                 output: None,
                 depth_pass: None,

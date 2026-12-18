@@ -169,7 +169,7 @@ impl Cache {
         extent: [u32; 2],
         pool: &Executor,
         totals: &mut Totals,
-        rendered: &HashMap<usize, Texture>,
+        rendered: &HashMap<(usize, u8), Texture>,
     ) -> Result<Frame> {
         // Adjacent instances share a single immutable geometry snapshot.
         // Keep all material changes and transforms in submission order.

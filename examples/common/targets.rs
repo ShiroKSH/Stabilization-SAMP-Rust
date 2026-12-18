@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct3D9::*;
 
 pub struct Images(pub [IDirect3DTexture9; 3]);
 
-fn face(d: &IDirect3DDevice9, x: f32, y: f32, width: f32, height: f32, color: u32) {
+pub(super) fn face(d: &IDirect3DDevice9, x: f32, y: f32, width: f32, height: f32, color: u32) {
     let v = [[0f32, 0f32], [1., 0.], [1., 1.], [0., 1.]].map(|[u, v]| {
         [
             (x + u * width - 0.5).to_bits(),

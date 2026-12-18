@@ -25,7 +25,9 @@ impl Hash for Level {
 
 #[derive(Hash, PartialEq, Eq)]
 pub(super) struct Surface {
-    pub target: Option<usize>,
+    // Version zero denotes an offscreen render. Later versions identify
+    // individual copies, even when the game writes the same surface twice.
+    pub target: Option<(usize, u8)>,
     size: [u32; 2],
     format: u32,
     levels: Vec<Arc<Level>>,
@@ -34,9 +36,9 @@ pub(super) struct Surface {
 impl Surface {
     // The marker is resolved to the D3D11 view of this particular frame.
     // Workers never receive a pointer to a Direct3D 9 COM object.
-    pub fn rendered(key: usize, size: [u32; 2], format: D3DFORMAT) -> Arc<Self> {
+    pub fn rendered(key: usize, version: u8, size: [u32; 2], format: D3DFORMAT) -> Arc<Self> {
         Arc::new(Self {
-            target: Some(key),
+            target: Some((key, version)),
             size,
             format: format.0,
             levels: Vec::new(),
@@ -172,7 +174,7 @@ pub(super) fn capture(
             .textures
             .get(&key)
             .filter(|s| {
-                s.target == Some(key)
+                s.target.is_some_and(|(address, _)| address == key)
                     && s.size == [desc.Width, desc.Height]
                     && s.format == desc.Format.0
             })

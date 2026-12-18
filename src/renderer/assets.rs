@@ -150,14 +150,14 @@ impl Assets {
     }
 
     pub(super) fn sampled_target(&self, target: &super::Target) -> Result<Texture> {
-        // SAFETY: this single-sample color attachment was created on our
-        // device with both render-target and shader-resource bind flags.
-        let view = unsafe {
-            output(|out| {
-                self.device
-                    .CreateShaderResourceView(&target.color, None, Some(out))
-            })?
-        };
+        self.sampled_image(&target.color)
+    }
+
+    pub(super) fn sampled_image(&self, image: &ID3D11Texture2D) -> Result<Texture> {
+        // SAFETY: this single-sample image belongs to our device and was
+        // created with the shader-resource bind flag.
+        let view =
+            unsafe { output(|out| self.device.CreateShaderResourceView(image, None, Some(out)))? };
         Ok(Texture(Arc::new(Image {
             view,
             owner: self.owner.clone(),

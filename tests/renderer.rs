@@ -162,6 +162,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 mod buffer_tests;
 #[path = "../examples/common/mod.rs"]
 mod common;
+#[path = "renderer/copies.rs"]
+mod copy_tests;
 #[path = "renderer/output.rs"]
 mod output_tests;
 #[path = "renderer/skeleton.rs"]

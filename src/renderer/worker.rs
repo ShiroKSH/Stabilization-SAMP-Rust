@@ -17,6 +17,7 @@ pub struct Progress {
     pub frame_limit: u32,
     pub texture_passes: u64,
     pub texture_draws: u64,
+    pub colour_copies: u64,
     pub preparation: WorkTotals,
     pub joints: WorkTotals,
     pub hierarchical_frames: u64,
@@ -54,6 +55,7 @@ impl TexturePass {
 #[derive(Default)]
 struct View {
     textures: Vec<TexturePass>,
+    copies: Vec<super::blit::Transfer>,
     projection: Option<Matrix>,
     sample: Option<super::camera::Sample>,
     motion: Option<super::motion::Motion>,
@@ -357,12 +359,13 @@ impl RenderWorker {
                 let mut busy = false;
                 let result = ready
                     .and_then(|()| {
-                        renderer.draw_corrected(
+                        renderer.draw_composite(
                             &snapshot.frame,
                             &pool,
                             view.projection.as_ref(),
                             correction.as_ref(),
                             step,
+                            &view.copies,
                         )
                     })
                     .and_then(|stats| {
@@ -381,6 +384,7 @@ impl RenderWorker {
                 if let Ok(stats) = &result {
                     queue.progress.texture_passes += texture_passes as u64;
                     queue.progress.texture_draws += texture_draws as u64;
+                    queue.progress.colour_copies += stats.colour_copies as u64;
                     queue.progress.preparation.add(prep);
                     queue.earliest = queue.period.map(|period| start + period);
                     queue.progress.passes += 1;
@@ -512,7 +516,7 @@ impl RenderWorker {
         projection: Option<Matrix>,
         sample: Option<super::camera::Sample>,
     ) -> Result<u64> {
-        self.submit_scene(frame, projection, sample, None, Vec::new())
+        self.submit_scene(frame, projection, sample, None, Vec::new(), Vec::new())
     }
 
     pub(super) fn submit_scene(
@@ -522,6 +526,7 @@ impl RenderWorker {
         sample: Option<super::camera::Sample>,
         motion: Option<super::motion::Motion>,
         textures: Vec<TexturePass>,
+        copies: Vec<super::blit::Transfer>,
     ) -> Result<u64> {
         if self.is_finished() {
             return Err(invalid("render worker exited"));
@@ -533,6 +538,7 @@ impl RenderWorker {
                 sample,
                 motion,
                 textures,
+                copies,
                 ..Default::default()
             },
         )

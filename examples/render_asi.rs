@@ -192,6 +192,8 @@ enum Scene {
     Sprites,
     Targets,
     TargetChain,
+    Copies,
+    Filter,
     Skin,
     Dynamic,
     Lights,
@@ -242,6 +244,14 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Copies => {
+            common::copies::layers(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
+        Scene::Filter => {
+            common::copies::half(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Targets => {
             common::targets::draw(&native);
             common::read_back_buffer(&native).unwrap()
@@ -410,6 +420,8 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::Sprites
                 | Scene::Targets
                 | Scene::TargetChain
+                | Scene::Copies
+                | Scene::Filter
         ) {
             let (name, uploads, draws) = if let Scene::Effect(profile) = scene {
                 common::effects::Effect::new(&d, profile).draw(&d, true);
@@ -472,6 +484,12 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::Sprites) {
                 common::sprites::draw(&d);
                 ("sprites", 3, 131)
+            } else if matches!(scene, Scene::Copies) {
+                common::copies::layers(&d);
+                ("copies", 7, 5)
+            } else if matches!(scene, Scene::Filter) {
+                common::copies::half(&d);
+                ("filter", 2, 129)
             } else if matches!(scene, Scene::Targets) {
                 common::targets::draw(&d);
                 ("targets", 6, 2)
@@ -651,6 +669,8 @@ fn main() -> std::io::Result<()> {
                 Scene::Sprites,
                 Scene::Targets,
                 Scene::TargetChain,
+                Scene::Copies,
+                Scene::Filter,
                 Scene::Skin,
                 Scene::Dynamic,
                 Scene::Lights,

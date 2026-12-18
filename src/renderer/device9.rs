@@ -113,6 +113,9 @@ pub(crate) struct FrameWork {
 
 struct Batch {
     offscreen: Option<targets::Attachment>,
+    copies: Vec<targets::Snapshot>,
+    replayed: usize,
+    awaiting_copy: bool,
     byte_limit: usize,
     packet_limit: usize,
     target: IDirect3DSurface9,
@@ -556,11 +559,18 @@ impl State {
         Ok(())
     }
     fn flush(&mut self, d: &IDirect3DDevice9) -> Result<()> {
-        let Some(batch) = self.batch.take() else {
-            return Ok(());
+        self.sync_native(d).map(drop)
+    }
+
+    fn sync_native(&mut self, d: &IDirect3DDevice9) -> Result<Option<Batch>> {
+        let Some(mut batch) = self.batch.take() else {
+            return Ok(None);
         };
-        if batch.packets.is_empty() || batch.offscreen.is_some() {
-            return Ok(());
+        if batch.offscreen.is_some() {
+            return Ok(None);
+        }
+        if batch.packets.len() == batch.replayed {
+            return Ok(Some(batch));
         }
         // An unsupported draw or target dependency must observe the old
         // commands before it runs. Restore the caller's state even on error.
@@ -601,7 +611,7 @@ impl State {
                     }
                     Ok(())
                 };
-                for packet in &batch.packets {
+                for packet in &batch.packets[batch.replayed..] {
                     // Pass changes start a state block restoring viewport and scissor.
                     reset(
                         packet.material.depth,
@@ -614,8 +624,10 @@ impl State {
             })();
             let restored = current.Apply();
             let ended = if !self.scene { d.EndScene() } else { Ok(()) };
-            answer.and(restored).and(ended)
+            answer.and(restored).and(ended)?;
         }
+        batch.replayed = batch.packets.len();
+        Ok(Some(batch))
     }
 
     fn send(&mut self) -> Result<()> {
@@ -631,7 +643,7 @@ impl State {
         let prior = self
             .targets
             .prepare(batch, &self.assets, &mut self.totals)?;
-        let frame = self.cache.prepare(
+        let mut frame = self.cache.prepare(
             batch,
             &self.assets,
             self.size,
@@ -640,6 +652,15 @@ impl State {
             &prior.images,
         )?;
         self.cache.work.include(prior.work);
+        if !prior.copies.is_empty() {
+            let mut phase = 0;
+            for (i, draw) in frame.draws.iter_mut().enumerate() {
+                while prior.copies.get(phase).is_some_and(|op| op.after <= i) {
+                    phase += 1;
+                }
+                draw.copy_phase = phase as u8;
+            }
+        }
         let camera = batch
             .mouse
             .as_ref()
@@ -675,6 +696,7 @@ impl State {
             camera.and(batch.mouse.clone()),
             motion,
             prior.passes,
+            prior.copies,
         )?;
         Ok(())
     }
@@ -717,7 +739,9 @@ impl Device {
         let mut state = self.borrow().ok()?;
         let batch = state.batch.as_ref()?;
         let count = batch.packets.len();
-        if count == 0 {
+        // A depth clear would destroy the depth written by the native
+        // prefix. Replay the suffix before clearing if it still needs it.
+        if count == 0 || batch.awaiting_copy || (batch.replayed > 0 && count > batch.replayed) {
             return None;
         }
         let (size, samples) = if let Some(output) = &batch.offscreen {
@@ -759,7 +783,7 @@ impl Device {
             state.native_reason = Some("clear");
             state.flush(&self.native)?;
         }
-        Ok(state.batch.take())
+        Ok(state.batch.take().filter(|b| !b.awaiting_copy))
     }
     fn clear(
         &self,
@@ -806,6 +830,9 @@ impl Device {
             state.filter = Some((Instant::now(), state.assets.recommended_anisotropy()));
         }
         let mut batch = previous.unwrap_or_else(|| Batch {
+            copies: Vec::new(),
+            replayed: 0,
+            awaiting_copy: false,
             byte_limit: CAPTURE_BYTES - state.targets.bytes(),
             packet_limit: MAX_PACKETS - state.targets.packets(),
             previous_textures: if offscreen.is_some() {
@@ -939,7 +966,7 @@ impl Device {
             && batch.offscreen.is_some()
         {
             match access {
-                Access::Read => return Ok(()),
+                Access::Read | Access::Source => return Ok(()),
                 Access::Depth => {
                     // Recorded draws own their clear stamps. Future draws
                     // need a new clear before relying on a replaced surface.
@@ -955,6 +982,15 @@ impl Device {
         }
         if state.batch.is_some() {
             state.native_reason = Some(reason);
+        }
+        if matches!(access, Access::Source) {
+            // A request for the back buffer must see current pixels. Keep
+            // the prefix solely for a following copy into a local texture.
+            if let Some(mut batch) = state.sync_native(&self.native)? {
+                batch.awaiting_copy = true;
+                state.batch = Some(batch);
+            }
+            return Ok(());
         }
         state.flush(&self.native)
     }
@@ -972,6 +1008,10 @@ impl Device {
         let Some(batch) = &mut state.batch else {
             return Ok(false);
         };
+        if batch.awaiting_copy {
+            state.batch = None;
+            return Ok(false);
+        }
         if batch.clear.is_none() || !state.scene || batch.packets.len() >= batch.packet_limit {
             state.native_reason = Some(if batch.clear.is_none() {
                 "missing_colour"
@@ -1069,7 +1109,7 @@ impl Device {
             && state
                 .batch
                 .as_ref()
-                .is_some_and(|b| b.offscreen.is_none() && !b.packets.is_empty())
+                .is_some_and(|b| b.offscreen.is_none() && !b.awaiting_copy && !b.packets.is_empty())
             && unsafe { self.native.TestCooperativeLevel().is_ok() }
         {
             match state.send() {

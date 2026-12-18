@@ -1,5 +1,6 @@
 //! Retained geometry, parallel visibility and an immediate Direct3D 11 context.
 mod assets;
+mod blit;
 pub mod bridge;
 pub mod camera;
 pub mod d3d9;
@@ -55,6 +56,7 @@ fn output<T>(create: impl FnOnce(*mut Option<T>) -> Result<()>) -> Result<T> {
 pub struct FrameStats {
     pub preparation: Report,
     pub joint_work: Report,
+    pub colour_copies: usize,
     pub culled: usize,
     pub instances: usize,
     /// Depth candidates, not a readback of the GPU survivor count.
@@ -225,6 +227,18 @@ impl Renderer {
         correction: Option<&Matrix>,
         motion: Option<motion::Step<'_>>,
     ) -> Result<FrameStats> {
+        self.draw_composite(frame, pool, projection, correction, motion, &[])
+    }
+
+    fn draw_composite(
+        &mut self,
+        frame: &Frame,
+        pool: &Executor,
+        projection: Option<&Matrix>,
+        correction: Option<&Matrix>,
+        motion: Option<motion::Step<'_>>,
+        copies: &[blit::Transfer],
+    ) -> Result<FrameStats> {
         let preparation =
             self.commands
                 .prepare(frame, pool, &self.assets, self.size(), correction, motion)?;
@@ -232,6 +246,7 @@ impl Renderer {
         let mut stats = FrameStats {
             preparation,
             joint_work: self.commands.joint_work,
+            colour_copies: 0,
             culled: frame.draws.len() - instances,
             instances,
             occlusion_tests: 0,
@@ -306,6 +321,15 @@ impl Renderer {
                     });
             for (index, batch) in self.commands.groups.iter().enumerate() {
                 let item = &frame.draws[batch.state];
+                // A culled group can skip more than one copy boundary. Preserve
+                // the order of the surviving colour writes and their consumers.
+                while stats.colour_copies < usize::from(item.copy_phase) {
+                    let copy = copies
+                        .get(stats.colour_copies)
+                        .ok_or_else(|| invalid("missing colour copy"))?;
+                    copy.execute(&self.assets, ctx, &mut self.target)?;
+                    stats.colour_copies += 1;
+                }
                 if let Some(stamp) = item.depth_pass
                     && stamp != last_depth
                 {

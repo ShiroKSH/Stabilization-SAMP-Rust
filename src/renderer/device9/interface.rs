@@ -49,6 +49,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 }
 
 pub(super) enum Access {
+    Source,
     Read,
     Depth,
     Write,
@@ -175,13 +176,12 @@ plain {
 barrier {
     Native CreateAdditionalSwapChain(a: *mut D3DPRESENT_PARAMETERS, b: *mut *mut c_void) -> HRESULT;
     Native GetSwapChain(a: u32, b: *mut *mut c_void) -> HRESULT;
-    Read GetBackBuffer(a: u32, b: u32, c: D3DBACKBUFFER_TYPE, d: *mut *mut c_void) -> HRESULT;
+    Source GetBackBuffer(a: u32, b: u32, c: D3DBACKBUFFER_TYPE, d: *mut *mut c_void) -> HRESULT;
     Write UpdateSurface(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const POINT) -> HRESULT;
     Read GetRenderTargetData(a: *mut c_void, b: *mut c_void) -> HRESULT;
     Native GetFrontBufferData(a: u32, b: *mut c_void) -> HRESULT;
-    Write StretchRect(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const RECT, e: D3DTEXTUREFILTERTYPE) -> HRESULT;
     Write ColorFill(a: *mut c_void, b: *const RECT, c: u32) -> HRESULT;
-    Read GetRenderTarget(a: u32, b: *mut *mut c_void) -> HRESULT;
+    Source GetRenderTarget(a: u32, b: *mut *mut c_void) -> HRESULT;
     Depth SetDepthStencilSurface(a: *mut c_void) -> HRESULT;
     Read GetDepthStencilSurface(a: *mut *mut c_void) -> HRESULT;
     Native BeginStateBlock() -> HRESULT;
@@ -191,6 +191,7 @@ barrier {
     Native CreateQuery(a: D3DQUERYTYPE, b: *mut *mut c_void) -> HRESULT;
 }
 special {
+    StretchRect;
     SetRenderTarget;
     CreateTexture;
     GetTexture;
@@ -242,9 +243,7 @@ unsafe extern "system" fn CreateTexture(
                 || (pool == D3DPOOL_DEFAULT
                     && usage == D3DUSAGE_RENDERTARGET as u32
                     && levels == 1
-                    && matches!(fmt, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)
-                    && w <= 2048
-                    && h <= 2048))
+                    && matches!(fmt, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)))
             && shared.is_null()
             && w <= 4096
             && h <= 4096
@@ -253,6 +252,54 @@ unsafe extern "system" fn CreateTexture(
         }
         hr
     }
+}
+
+unsafe extern "system" fn StretchRect(
+    this: *mut c_void,
+    source: *mut c_void,
+    from: *const RECT,
+    dest: *mut c_void,
+    to: *const RECT,
+    filter: D3DTEXTUREFILTERTYPE,
+) -> HRESULT {
+    // SAFETY: all borrowed interfaces and optional rectangles are supplied
+    // by the D3D9 caller for the duration of this synchronous method.
+    let proxy = unsafe { &*this.cast::<Device>() };
+    let mut state = match proxy.borrow() {
+        Ok(s) => s,
+        Err(e) => return e.code(),
+    };
+    proxy.replay_changed.store(true, Relaxed);
+    let native = &proxy.native;
+    let mut batch = match state.sync_native(native) {
+        Ok(batch) => batch,
+        Err(e) => return e.code(),
+    };
+    let hr =
+        unsafe { (native.vtable().StretchRect)(native.as_raw(), source, from, dest, to, filter) };
+    if hr.is_ok()
+        && !state.scene
+        && let Some(prefix) = &mut batch
+        && let Some(src) = unsafe { IDirect3DSurface9::from_raw_borrowed(&source) }
+        && let Some(dst) = unsafe { IDirect3DSurface9::from_raw_borrowed(&dest) }
+        && let Some(snapshot) = super::targets::Snapshot::capture(
+            proxy,
+            prefix,
+            src,
+            (!from.is_null()).then(|| unsafe { from.read_unaligned() }),
+            dst,
+            (!to.is_null()).then(|| unsafe { to.read_unaligned() }),
+            filter,
+        )
+    {
+        snapshot.commit(prefix);
+        state.batch = batch;
+        state.native_reason = None;
+    } else {
+        state.targets.forget();
+        state.native_reason = Some("StretchRect");
+    }
+    hr
 }
 
 unsafe extern "system" fn SetRenderTarget(

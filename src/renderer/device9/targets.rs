@@ -1,10 +1,11 @@
 //! A texture drawn by the game can feed a later main scene. The native
 //! texture stays current for readback and replay. Only a fully captured,
 //! unmodified pass can be reproduced on the render thread without a readback.
-use super::super::{Assets, Target, Texture, worker::TexturePass};
+use super::super::{Assets, Target, Texture, blit, worker::TexturePass};
 use super::{Batch, Device, FrameWork, Totals, invalid, resources::Cache, state, textures};
 use std::collections::{HashMap, HashSet};
 use std::ptr::null_mut;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::core::{IUnknown, Interface, Result};
 
@@ -28,7 +29,7 @@ pub(super) fn extra_outputs(d: &IDirect3DDevice9) -> u32 {
     mask
 }
 
-fn inputs(batch: &Batch) -> impl Iterator<Item = usize> + '_ {
+fn inputs(batch: &Batch) -> impl Iterator<Item = (usize, u8)> + '_ {
     batch
         .packets
         .iter()
@@ -56,21 +57,29 @@ impl Attachment {
     }
 
     pub fn detect(d: &Device, area: Option<D3DRECT>) -> Option<(IDirect3DSurface9, Self)> {
+        let surface = unsafe { d.native.GetRenderTarget(0).ok()? };
+        let attachment = Self::from_surface(d, &surface)?;
+        if attachment.size.iter().any(|&v| v > 2048) || !Self::full_region(d, attachment.size, area)
+        {
+            return None;
+        }
+        Some((surface, attachment))
+    }
+
+    fn from_surface(d: &Device, surface: &IDirect3DSurface9) -> Option<Self> {
         let mut desc = D3DSURFACE_DESC::default();
         // SAFETY: all D3D9 calls run synchronously on the device owner. Only
         // level zero of a local texture with one level and one sample qualifies.
         unsafe {
-            let surface = d.native.GetRenderTarget(0).ok()?;
             surface.GetDesc(&mut desc).ok()?;
             let [w, h] = [desc.Width, desc.Height];
-            if !(1..=2048).contains(&w)
-                || !(1..=2048).contains(&h)
+            if !(1..=4096).contains(&w)
+                || !(1..=4096).contains(&h)
                 || desc.Pool != D3DPOOL_DEFAULT
                 || desc.Usage != D3DUSAGE_RENDERTARGET as u32
                 || !matches!(desc.Format, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)
                 || desc.MultiSampleType != D3DMULTISAMPLE_NONE
                 || desc.MultiSampleQuality != 0
-                || !Self::full_region(d, [w, h], area)
             {
                 return None;
             }
@@ -89,14 +98,11 @@ impl Attachment {
             {
                 return None;
             }
-            Some((
-                surface,
-                Self {
-                    image,
-                    size: [w, h],
-                    format: desc.Format,
-                },
-            ))
+            Some(Self {
+                image,
+                size: [w, h],
+                format: desc.Format,
+            })
         }
     }
 
@@ -105,6 +111,100 @@ impl Attachment {
     }
     fn pixels(&self) -> usize {
         (self.size[0] * self.size[1]) as usize
+    }
+}
+
+pub(super) struct Snapshot {
+    output: Attachment,
+    after: usize,
+    region: blit::Region,
+}
+
+impl Snapshot {
+    pub fn capture(
+        d: &Device,
+        batch: &Batch,
+        source: &IDirect3DSurface9,
+        from: Option<RECT>,
+        dest: &IDirect3DSurface9,
+        to: Option<RECT>,
+        filter: D3DTEXTUREFILTERTYPE,
+    ) -> Option<Self> {
+        if batch.copies.len() >= 4
+            || batch.packets.is_empty()
+            || batch.clear.is_none()
+            || !matches!(filter, D3DTEXF_NONE | D3DTEXF_POINT | D3DTEXF_LINEAR)
+            || source.cast::<IUnknown>().ok()? != batch.target.cast::<IUnknown>().ok()?
+        {
+            return None;
+        }
+        let output = Attachment::from_surface(d, dest)?;
+        let [w, h] = output.size;
+        // Never overwrite the version of an earlier offscreen pass. The
+        // native fallback can still service a dependency on that image.
+        if to.is_some_and(|r| [r.left, r.top, r.right, r.bottom] != [0, 0, w as i32, h as i32])
+            || batch
+                .textures
+                .get(&output.key())
+                .is_some_and(|s| matches!(s.target, Some((_, 0))))
+            || batch
+                .copies
+                .iter()
+                .map(|c| c.output.pixels())
+                .sum::<usize>()
+                + output.pixels()
+                > 16 * 1024 * 1024
+        {
+            return None;
+        }
+        let mut desc = D3DSURFACE_DESC::default();
+        let mut params = D3DPRESENT_PARAMETERS::default();
+        // A caller can edit a lockable back buffer without another device
+        // call. Such pixels cannot be reconstructed from the draw list.
+        unsafe {
+            d.native
+                .GetSwapChain(0)
+                .ok()?
+                .GetPresentParameters(&mut params)
+                .ok()?;
+            source.GetDesc(&mut desc).ok()?;
+        }
+        if params.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER != 0 {
+            return None;
+        }
+        let rect = from.unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: desc.Width as i32,
+            bottom: desc.Height as i32,
+        });
+        let [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom];
+        if l < 0 || t < 0 || r <= l || b <= t || r as u32 > desc.Width || b as u32 > desc.Height {
+            return None;
+        }
+        let region = blit::Region {
+            origin: [l as u32, t as u32],
+            extent: [(r - l) as u32, (b - t) as u32],
+            size: output.size,
+            linear: u32::from(filter == D3DTEXF_LINEAR),
+            opaque: u32::from(output.format == D3DFMT_X8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8),
+        };
+        Some(Self {
+            output,
+            after: batch.packets.len(),
+            region,
+        })
+    }
+
+    pub fn commit(self, batch: &mut Batch) {
+        let key = self.output.key();
+        let id = (batch.copies.len() + 1) as u8;
+        batch.textures.insert(
+            key,
+            textures::Surface::rendered(key, id, self.output.size, self.output.format),
+        );
+        batch.copies.push(self);
+        batch.awaiting_copy = false;
     }
 }
 
@@ -119,12 +219,14 @@ struct Slot {
 pub(super) struct Targets {
     saved: Vec<Batch>,
     slots: Vec<Slot>,
+    copies: blit::Cache,
 }
 
 #[derive(Default)]
 pub(super) struct Prepared {
-    pub images: HashMap<usize, Texture>,
+    pub images: HashMap<(usize, u8), Texture>,
     pub passes: Vec<TexturePass>,
+    pub copies: Vec<blit::Transfer>,
     pub work: FrameWork,
 }
 
@@ -164,7 +266,7 @@ impl Targets {
                 && inputs(b).all(|key| valid.contains(&key))
                 && let Some(output) = &b.offscreen
             {
-                valid.insert(output.key());
+                valid.insert((output.key(), 0));
                 true
             } else {
                 false
@@ -201,7 +303,7 @@ impl Targets {
             let key = target.key();
             batch.textures.insert(
                 key,
-                textures::Surface::rendered(key, target.size, target.format),
+                textures::Surface::rendered(key, 0, target.size, target.format),
             );
         }
     }
@@ -213,8 +315,9 @@ impl Targets {
         totals: &mut Totals,
     ) -> Result<Prepared> {
         let mut out = Prepared::default();
-        if self.saved.is_empty() {
+        if self.saved.is_empty() && scene.copies.is_empty() {
             self.slots.clear();
+            self.copies.truncate(0);
             return Ok(out);
         }
         let mut needed: HashSet<_> = inputs(scene).collect();
@@ -222,7 +325,7 @@ impl Targets {
             if batch
                 .offscreen
                 .as_ref()
-                .is_some_and(|t| needed.contains(&t.key()))
+                .is_some_and(|t| needed.contains(&(t.key(), 0)))
             {
                 needed.extend(inputs(batch));
             }
@@ -232,7 +335,7 @@ impl Targets {
                 .offscreen
                 .as_ref()
                 .ok_or_else(|| invalid("missing render target"))?;
-            let key = output.key();
+            let key = (output.key(), 0);
             if !needed.contains(&key) {
                 continue;
             }
@@ -273,6 +376,19 @@ impl Targets {
             });
         }
         self.slots.truncate(out.passes.len());
+        for (index, snapshot) in scene.copies.iter().enumerate() {
+            let key = (snapshot.output.key(), (index + 1) as u8);
+            if !needed.contains(&key) {
+                continue;
+            }
+            let (action, created) =
+                self.copies
+                    .prepare(assets, out.copies.len(), snapshot.after, snapshot.region)?;
+            totals.uploads += u64::from(created);
+            out.images.insert(key, action.image());
+            out.copies.push(action);
+        }
+        self.copies.truncate(out.copies.len());
         Ok(out)
     }
 }
