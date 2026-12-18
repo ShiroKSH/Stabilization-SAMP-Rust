@@ -1,4 +1,6 @@
 use crate::executor::Report;
+#[cfg(any(test, target_arch = "x86"))]
+pub(crate) mod threads;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Default)]
