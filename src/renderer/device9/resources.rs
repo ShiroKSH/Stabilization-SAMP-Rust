@@ -1,13 +1,12 @@
 //! Keep only the previous submitted frame. Keys include the captured contents,
 //! so reusing a dynamic buffer or changing a texture never returns stale data.
 use super::super::{Assets, Mesh, Texture};
-use super::{Batch, Executor, Frame, Totals, input::Geometry, invalid, state::Surface};
+use super::{Batch, Executor, Frame, Totals, input::Geometry, invalid, textures::Surface};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
-use windows::Win32::Graphics::Direct3D9::D3DFORMAT;
 use windows::core::Result;
 
 type Slot<T> = OnceLock<Result<T>>;
@@ -51,10 +50,7 @@ unsafe fn upload(ptr: *const c_void, range: Range<usize>) {
                 let _ = dest.set(g.upload(work.assets, work.extent, work.pool));
             }
             Task::Texture(t, dest) => {
-                let _ = dest.set(
-                    work.assets
-                        .raster(t.size, D3DFORMAT(t.format), t.row, &t.data),
-                );
+                let _ = dest.set(t.upload(work.assets));
             }
         }
     }

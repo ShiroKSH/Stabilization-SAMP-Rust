@@ -1,5 +1,6 @@
-use super::scene::Blend;
+use super::scene::{Blend, Cull, MipFilter, RasterState};
 use super::{invalid, output};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{Fxc::*, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -119,8 +120,8 @@ pub(super) struct Pipeline {
     layout: ID3D11InputLayout,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
-    raster: ID3D11RasterizerState,
-    sampler: ID3D11SamplerState,
+    raster: [ID3D11RasterizerState; 3],
+    samplers: Vec<ID3D11SamplerState>,
     opaque: ID3D11DepthStencilState,
     transparent: ID3D11DepthStencilState,
     overlay: ID3D11DepthStencilState,
@@ -138,6 +139,7 @@ impl Pipeline {
             CullMode: D3D11_CULL_NONE,
             DepthClipEnable: true.into(),
             MultisampleEnable: true.into(),
+            ScissorEnable: true.into(),
             ..Default::default()
         };
         let sampler = D3D11_SAMPLER_DESC {
@@ -150,14 +152,54 @@ impl Pipeline {
             MaxLOD: f32::MAX,
             ..Default::default()
         };
+        // D3D11 defaults to clockwise front faces. The D3D9 state names the
+        // winding to discard, so clockwise maps to front-face culling.
+        let make_raster = |mode| {
+            let spec = D3D11_RASTERIZER_DESC {
+                CullMode: mode,
+                ..raster
+            };
+            unsafe { output(|out| device.CreateRasterizerState(&spec, Some(out))) }
+        };
+        let address = |clamp: bool| {
+            if clamp {
+                D3D11_TEXTURE_ADDRESS_CLAMP
+            } else {
+                D3D11_TEXTURE_ADDRESS_WRAP
+            }
+        };
+        let mut samplers = Vec::with_capacity(48);
+        for key in 0..48 {
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: match (key >= 32, key & 3) {
+                    (true, 0) => D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    (true, 1) => D3D11_FILTER_MIN_POINT_MAG_MIP_LINEAR,
+                    (true, 2) => D3D11_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR,
+                    (true, _) => D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR,
+                    (false, 0) => D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                    (false, 1) => D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT,
+                    (false, 2) => D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT,
+                    (false, _) => D3D11_FILTER_MIN_MAG_MIP_POINT,
+                },
+                MaxLOD: if key < 16 { 0. } else { f32::MAX },
+                AddressU: address(key & 4 != 0),
+                AddressV: address(key & 8 != 0),
+                ..sampler
+            };
+            samplers.push(unsafe { output(|out| device.CreateSamplerState(&desc, Some(out)))? });
+        }
         // SAFETY: the compiled vertex shader defines the exact input signature.
         unsafe {
             Ok(Self {
                 layout: output(|out| device.CreateInputLayout(&layout(), bytes(&v), Some(out)))?,
                 vs: output(|out| device.CreateVertexShader(bytes(&v), None, Some(out)))?,
                 ps: output(|out| device.CreatePixelShader(bytes(&p), None, Some(out)))?,
-                raster: output(|out| device.CreateRasterizerState(&raster, Some(out)))?,
-                sampler: output(|out| device.CreateSamplerState(&sampler, Some(out)))?,
+                raster: [
+                    make_raster(D3D11_CULL_NONE)?,
+                    make_raster(D3D11_CULL_FRONT)?,
+                    make_raster(D3D11_CULL_BACK)?,
+                ],
+                samplers,
                 opaque: depth(device, true, true)?,
                 transparent: depth(device, true, false)?,
                 overlay: depth(device, false, false)?,
@@ -171,10 +213,39 @@ impl Pipeline {
         // SAFETY: all states belong to the immediate context's device.
         unsafe {
             ctx.IASetInputLayout(&self.layout);
-            ctx.RSSetState(&self.raster);
             ctx.VSSetShader(&self.vs, None);
             ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        }
+    }
+    pub fn raster(&self, ctx: &ID3D11DeviceContext, mode: RasterState, [w, h]: [u32; 2]) {
+        let [l, t, r, b] = mode.scissor.unwrap_or([0, 0, w, h]);
+        let clip = RECT {
+            left: l as i32,
+            top: t as i32,
+            right: r as i32,
+            bottom: b as i32,
+        };
+        let index = match mode.cull {
+            Cull::None => 0,
+            Cull::Clockwise => 1,
+            Cull::CounterClockwise => 2,
+        };
+        let s = mode.sampling;
+        let key = usize::from(s.point_min)
+            | (usize::from(s.point_mag) << 1)
+            | (usize::from(s.clamp_u) << 2)
+            | (usize::from(s.clamp_v) << 3)
+            | match s.mip {
+                MipFilter::Disabled => 0,
+                MipFilter::Point => 16,
+                MipFilter::Linear => 32,
+            };
+        // SAFETY: draw validation bounds the rectangle. Both state arrays
+        // were created on this context's device before the worker started.
+        unsafe {
+            ctx.RSSetState(&self.raster[index]);
+            ctx.RSSetScissorRects(Some(&[clip]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.samplers[key].clone())]));
         }
     }
     pub fn material(&self, ctx: &ID3D11DeviceContext, mode: Blend) {

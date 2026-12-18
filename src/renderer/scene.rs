@@ -44,6 +44,38 @@ pub enum Blend {
     LegacyOverlay,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cull {
+    #[default]
+    None,
+    Clockwise,
+    CounterClockwise,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MipFilter {
+    #[default]
+    Disabled,
+    Point,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sampling {
+    pub mip: MipFilter,
+    pub point_min: bool,
+    pub point_mag: bool,
+    pub clamp_u: bool,
+    pub clamp_v: bool,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RasterState {
+    pub cull: Cull,
+    /// Inclusive left/top, exclusive right/bottom in render-target pixels.
+    pub scissor: Option<[u32; 4]>,
+    pub sampling: Sampling,
+}
+
 #[derive(Clone)]
 pub struct Draw {
     pub mesh: Mesh,
@@ -52,6 +84,7 @@ pub struct Draw {
     pub tint: [u8; 4],
     pub alpha_test: u8,
     pub blend: Blend,
+    pub raster: RasterState,
 }
 impl Draw {
     pub fn new(mesh: Mesh) -> Self {
@@ -62,11 +95,13 @@ impl Draw {
             tint: [255; 4],
             alpha_test: 0,
             blend: Blend::Opaque,
+            raster: Default::default(),
         }
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
         self.mesh.matches(&next.mesh)
             && self.blend == next.blend
+            && self.raster == next.raster
             && match (&self.texture, &next.texture) {
                 (Some(a), Some(b)) => a.matches(b),
                 (None, None) => true,

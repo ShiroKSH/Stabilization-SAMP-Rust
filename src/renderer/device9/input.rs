@@ -1,7 +1,9 @@
 use super::super::d3d9::{Channels, Indices, Stream};
 use super::super::{Assets, Draw, Mesh, Texture};
 use super::state::{Bone, Material};
+use super::textures::Surface;
 use super::{Device, Executor, invalid};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Arc;
@@ -265,27 +267,36 @@ impl Geometry {
     }
 }
 impl Packet {
-    pub fn bytes(&self) -> usize {
+    pub fn geometry_bytes(&self) -> usize {
         self.geometry.data.len()
             + self.geometry.palette.len() * size_of::<Bone>()
             + self.geometry.indices.len() * size_of::<u32>()
-            + self.material.texture.as_ref().map_or(0, |t| t.data.len())
     }
     pub fn draw(&self, mesh: Mesh, texture: Option<Texture>) -> Draw {
         let mut draw = Draw::new(mesh);
         draw.world = self.material.world;
         draw.blend = self.material.blend;
+        draw.raster = self.material.raster;
         draw.alpha_test = self.material.cutoff;
         draw.texture = texture;
         draw
     }
-    pub fn replay(&self, device: &IDirect3DDevice9) -> Result<()> {
+    pub fn replay<'a>(
+        &'a self,
+        device: &IDirect3DDevice9,
+        images: &mut HashMap<&'a Surface, IDirect3DTexture9>,
+    ) -> Result<()> {
         // SAFETY: the owned buffers retain every referenced record. Indices
         // have been rebased and checked against the captured vertex count.
         unsafe {
             self.state.Apply()?;
-            if let Some(texture) = &self.material.texture {
-                texture.replay(device)?;
+            if let Some(texture) = self.material.texture.as_deref() {
+                use std::collections::hash_map::Entry;
+                let image = match images.entry(texture) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(texture.replay(device)?),
+                };
+                device.SetTexture(0, &*image)?;
             }
             let g = &self.geometry;
             if g.indices.is_empty() {

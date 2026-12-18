@@ -557,9 +557,13 @@ fn mix_native(device: &IDirect3DDevice9) -> Vec<[u8; 4]> {
         };
         device.SetScissorRect(&clip).unwrap();
         device.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        // A partial color mask must still trigger native replay after a
+        // supported scissor rectangle has been set.
+        device.SetRenderState(D3DRS_COLORWRITEENABLE, 7).unwrap();
         device
             .DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
             .unwrap();
+        device.SetRenderState(D3DRS_COLORWRITEENABLE, 15).unwrap();
         device.EndScene().unwrap();
         let mut enabled = 0;
         device
@@ -937,6 +941,478 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
         assert!(start.elapsed() < std::time::Duration::from_secs(8));
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+#[test]
+fn legacy_raster_mips_validate_every_level() {
+    let renderer = Renderer::new(Driver::Warp, 16, 16).unwrap();
+    let assets = renderer.assets();
+    let compressed: &[(u32, &[u8])] = &[(8, &[0; 8]), (8, &[1; 8]), (8, &[2; 8])];
+    assets
+        .raster_levels([4, 4], D3DFMT_DXT1, compressed)
+        .unwrap();
+    assert!(assets.raster_levels([4, 4], D3DFMT_DXT1, &[]).is_err());
+    assert!(
+        assets
+            .raster_levels([2, 1], D3DFMT_A8R8G8B8, compressed)
+            .is_err()
+    );
+    assert!(
+        assets
+            .raster_levels([4, 4], D3DFMT_DXT1, &[(8, &[0; 8]), (8, &[0; 7])])
+            .is_err()
+    );
+    assert!(
+        assets
+            .raster_levels([2, 8], D3DFMT_A8R8G8B8, &[(8, &[0; 64]), (4, &[0; 15])])
+            .is_err()
+    );
+    assert!(
+        assets
+            .raster_levels([4, 4], D3DFMT_DXT1, &[(8, &[0; 8]), (u32::MAX, &[0; 8])])
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_mip_levels_and_replay() {
+    use std::ptr::{null, null_mut};
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut image = None;
+    unsafe {
+        native
+            .CreateTexture(
+                128,
+                64,
+                0,
+                0,
+                D3DFMT_A8R8G8B8,
+                D3DPOOL_MANAGED,
+                &mut image,
+                null_mut(),
+            )
+            .unwrap();
+    }
+    let image = image.unwrap();
+    let draw = |d: &IDirect3DDevice9| unsafe {
+        begin_native(d);
+        for i in 0..8 {
+            fill_level(&image, i, 0xff0a0304 + 0x001d0904 * i);
+        }
+        let cases = [
+            (D3DTEXF_NONE, 4.0),
+            (D3DTEXF_POINT, 4.0),
+            (D3DTEXF_LINEAR, 4.0),
+            (D3DTEXF_POINT, 64.0),
+            (D3DTEXF_LINEAR, 128.0),
+            (D3DTEXF_LINEAR, 1.5),
+            (D3DTEXF_POINT, 4.0),
+            (D3DTEXF_NONE, 4.0),
+        ];
+        for (i, (mode, uv)) in cases.into_iter().enumerate() {
+            if i == 6 {
+                fill_level(&image, 2, 0xff1aab2f);
+                image.AddDirtyRect(null()).unwrap();
+            }
+            d.SetSamplerState(0, D3DSAMP_MIPFILTER, mode.0 as u32)
+                .unwrap();
+            let x = i as i32 * 16;
+            mapped_quad(d, &image, [uv; 2], [x, 0, x + 16, 64]);
+        }
+        d.EndScene().unwrap();
+    };
+    draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(expected[8], [10, 3, 4, 255]);
+    assert_eq!(expected[24], [68, 21, 12, 255]);
+    assert_eq!(expected[40], expected[24]);
+    assert_eq!(expected[56], [184, 57, 28, 255]);
+    assert_eq!(expected[72], [213, 66, 32, 255]);
+    assert!(expected[88][0] > 10 && expected[88][0] < 39);
+    assert_eq!(expected[104], [26, 171, 47, 255]);
+    assert_eq!(expected[120], expected[8]);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+    draw(a.device());
+    fill_level(&image, 0, 0xff12345a);
+    let replayed = read_back_buffer(a.device()).unwrap();
+    assert_eq!(
+        replayed
+            .iter()
+            .zip(&expected)
+            .filter(|(p, q)| p != q)
+            .count(),
+        0
+    );
+    assert_eq!(a.totals().replayed_draws, 8);
+    draw(a.device());
+    unsafe {
+        a.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = a.totals();
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.uploads, t.replayed_draws),
+        (1, 16, 7, 8),
+        "{:?}",
+        a.last_error()
+    );
+    let actual = finish_offscreen(&a).pixels().unwrap();
+    let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    let max = actual
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .map(|(p, q)| p.abs_diff(*q))
+        .max()
+        .unwrap();
+    println!("mip levels compared={} diff={diff} max={max}", actual.len());
+    assert_eq!(actual.len(), expected.len());
+    assert!(
+        max <= 1,
+        "colors {:?}",
+        &actual[..128].iter().step_by(16).collect::<Vec<_>>()
+    );
+}
+
+fn fill_level(image: &IDirect3DTexture9, level: u32, color: u32) {
+    use std::ptr::null;
+    let mut desc = D3DSURFACE_DESC::default();
+    let mut map = D3DLOCKED_RECT::default();
+    unsafe {
+        image.GetLevelDesc(level, &mut desc).unwrap();
+        assert_eq!(desc.Format, D3DFMT_A8R8G8B8);
+        image.LockRect(level, &mut map, null(), 0).unwrap();
+        let width = desc.Width as usize;
+        assert!(!map.pBits.is_null() && map.Pitch >= (4 * width) as i32);
+        let row = vec![color; width];
+        for i in 0..desc.Height as usize {
+            std::ptr::copy_nonoverlapping(
+                row.as_ptr().cast::<u8>(),
+                map.pBits.cast::<u8>().add(i * map.Pitch as usize),
+                width * 4,
+            );
+        }
+        image.UnlockRect(level).unwrap();
+    }
+}
+
+fn mapped_quad(d: &IDirect3DDevice9, image: &IDirect3DTexture9, uv: [f32; 2], area: [i32; 4]) {
+    use windows::Win32::Foundation::RECT;
+    let [left, top, right, bottom] = area;
+    let points = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
+        [
+            (x - 0.5).to_bits(),
+            (y - 0.5).to_bits(),
+            0.25f32.to_bits(),
+            1f32.to_bits(),
+            u32::MAX,
+            (x * uv[0] / 128.).to_bits(),
+            (y * uv[1] / 64.).to_bits(),
+        ]
+    });
+    unsafe {
+        d.SetTexture(0, image).unwrap();
+        for (op, a, b) in [
+            (D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_COLORARG2),
+            (D3DTSS_ALPHAOP, D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2),
+        ] {
+            d.SetTextureStageState(0, op, D3DTOP_MODULATE.0 as u32)
+                .unwrap();
+            d.SetTextureStageState(0, a, D3DTA_TEXTURE).unwrap();
+            d.SetTextureStageState(0, b, D3DTA_DIFFUSE).unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        d.SetScissorRect(&RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
+        .unwrap();
+        d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+            .unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_repeated_texture_versions() {
+    use std::ptr::{null, null_mut};
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut image = None;
+    unsafe {
+        native
+            .CreateTexture(
+                1024,
+                1024,
+                1,
+                0,
+                D3DFMT_A8R8G8B8,
+                D3DPOOL_MANAGED,
+                &mut image,
+                null_mut(),
+            )
+            .unwrap();
+    }
+    let image = image.unwrap();
+    let draw = |d: &IDirect3DDevice9| unsafe {
+        begin_native(d);
+        for (i, color) in [0xffe11b41, 0xff0a8723].into_iter().enumerate() {
+            fill_level(&image, 0, color);
+            let x = i as i32 * 64;
+            for _ in 0..6 {
+                mapped_quad(d, &image, [1.; 2], [x, 0, x + 64, 64]);
+            }
+        }
+        d.EndScene().unwrap();
+    };
+    draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(expected[20], [225, 27, 65, 255]);
+    assert_eq!(expected[90], [10, 135, 35, 255]);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+    draw(a.device());
+    unsafe {
+        a.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = a.totals();
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.uploads, t.replayed_draws),
+        (1, 12, 3, 0),
+        "{:?}",
+        a.last_error()
+    );
+    let actual = finish_offscreen(&a).pixels().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!(
+        "repeated texture versions compared={} diff={diff}",
+        actual.len()
+    );
+    assert_eq!(diff, 0);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_winding_and_scissor() {
+    use std::ptr::null;
+    use windows::Win32::Foundation::RECT;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let draw = |d: &IDirect3DDevice9| unsafe {
+        begin_native(d);
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        let points = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
+            [
+                (x - 0.5).to_bits(),
+                (y - 0.5).to_bits(),
+                0.25f32.to_bits(),
+                1f32.to_bits(),
+                0xff923440,
+                0,
+                0,
+            ]
+        });
+        let order = [[0u16, 1, 2, 2, 3, 0], [0u16, 3, 2, 2, 1, 0]];
+        for (i, cull) in [D3DCULL_CW, D3DCULL_CCW, D3DCULL_CCW, D3DCULL_CW]
+            .into_iter()
+            .enumerate()
+        {
+            d.SetRenderState(D3DRS_CULLMODE, cull.0 as u32).unwrap();
+            let x = (i * 32) as i32;
+            d.SetScissorRect(&RECT {
+                left: x,
+                top: 4,
+                right: x + 32,
+                bottom: 60,
+            })
+            .unwrap();
+            d.DrawIndexedPrimitiveUP(
+                D3DPT_TRIANGLELIST,
+                0,
+                4,
+                2,
+                order[i / 2].as_ptr().cast(),
+                D3DFMT_INDEX16,
+                points.as_ptr().cast(),
+                28,
+            )
+            .unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    };
+    draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(
+        expected
+            .iter()
+            .filter(|&&p| p == [146, 52, 64, 255])
+            .count(),
+        64 * 56
+    );
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+    draw(a.device());
+    unsafe {
+        a.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = a.totals();
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.uploads),
+        (1, 4, 2),
+        "{:?}",
+        a.last_error()
+    );
+    let actual = finish_offscreen(&a).pixels().unwrap();
+    let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!("scissor and culling compared={} diff={diff}", actual.len());
+    assert_eq!(diff, 0);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_sampler_changes() {
+    use std::ptr::{null, null_mut};
+    use windows::Win32::Foundation::RECT;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut image = None;
+    unsafe {
+        native
+            .CreateTexture(
+                2,
+                2,
+                1,
+                0,
+                D3DFMT_A8R8G8B8,
+                D3DPOOL_MANAGED,
+                &mut image,
+                null_mut(),
+            )
+            .unwrap();
+    }
+    let image = image.unwrap();
+    let mut map = D3DLOCKED_RECT::default();
+    unsafe {
+        image.LockRect(0, &mut map, null(), 0).unwrap();
+        assert!(!map.pBits.is_null() && map.Pitch >= 8);
+        for (row, data) in [[0xffaf123eu32, 0xff546790], [0xff12bc4f, 0xff81ba01]]
+            .iter()
+            .enumerate()
+        {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr().cast::<u8>(),
+                map.pBits.cast::<u8>().add(row * map.Pitch as usize),
+                8,
+            );
+        }
+        image.UnlockRect(0).unwrap();
+    }
+    let draw = |d: &IDirect3DDevice9| unsafe {
+        begin_native(d);
+        d.SetTexture(0, &image).unwrap();
+        for (op, a, b) in [
+            (D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_COLORARG2),
+            (D3DTSS_ALPHAOP, D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2),
+        ] {
+            d.SetTextureStageState(0, op, D3DTOP_MODULATE.0 as u32)
+                .unwrap();
+            d.SetTextureStageState(0, a, D3DTA_TEXTURE).unwrap();
+            d.SetTextureStageState(0, b, D3DTA_DIFFUSE).unwrap();
+        }
+        let points = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
+            [
+                (x - 0.5).to_bits(),
+                (y - 0.5).to_bits(),
+                0.25f32.to_bits(),
+                1f32.to_bits(),
+                u32::MAX,
+                (x / 64. - 0.5).to_bits(),
+                (y / 32. - 0.5).to_bits(),
+            ]
+        });
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        for i in 0..16 {
+            let origin = ((i % 4) * 32, (i / 4) * 16);
+            d.SetScissorRect(&RECT {
+                left: origin.0,
+                top: origin.1,
+                right: origin.0 + 32,
+                bottom: origin.1 + 16,
+            })
+            .unwrap();
+            for (p, bit) in [(D3DSAMP_ADDRESSU, 4), (D3DSAMP_ADDRESSV, 8)] {
+                d.SetSamplerState(
+                    0,
+                    p,
+                    if i & bit == 0 {
+                        D3DTADDRESS_WRAP
+                    } else {
+                        D3DTADDRESS_CLAMP
+                    }
+                    .0 as u32,
+                )
+                .unwrap();
+            }
+            for (p, bit) in [(D3DSAMP_MINFILTER, 1), (D3DSAMP_MAGFILTER, 2)] {
+                d.SetSamplerState(
+                    0,
+                    p,
+                    if i & bit == 0 {
+                        D3DTEXF_LINEAR
+                    } else {
+                        D3DTEXF_POINT
+                    }
+                    .0 as u32,
+                )
+                .unwrap();
+            }
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+                .unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    };
+    draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+    draw(a.device());
+    unsafe {
+        a.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = a.totals();
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.uploads),
+        (1, 16, 2),
+        "{:?}",
+        a.last_error()
+    );
+    let pixels = finish_offscreen(&a).pixels().unwrap();
+    let errors = pixels.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    let max = pixels
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap();
+    println!("samplers compared={} diff={errors} max={max}", pixels.len());
+    assert!(max <= 1);
 }
 
 #[test]

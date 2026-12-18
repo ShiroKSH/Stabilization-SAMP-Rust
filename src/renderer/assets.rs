@@ -166,8 +166,7 @@ impl Assets {
             width,
             height,
             DXGI_FORMAT_R8G8B8A8_UNORM,
-            width * 4,
-            rgba.as_flattened(),
+            &[(width * 4, rgba.as_flattened())],
         )
     }
     pub(super) fn texture_data(
@@ -175,8 +174,7 @@ impl Assets {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
-        pitch: u32,
-        data: &[u8],
+        levels: &[(u32, &[u8])],
     ) -> Result<Texture> {
         let (block, bytes) = match format {
             DXGI_FORMAT_R8G8B8A8_UNORM
@@ -193,15 +191,28 @@ impl Assets {
             || !(1..=8192).contains(&height)
             || !width.is_multiple_of(block)
             || !height.is_multiple_of(block)
-            || pitch < width / block * bytes
-            || u64::from(pitch) * u64::from(height / block) > data.len() as u64
+            || levels.is_empty()
+            || levels.len() > width.max(height).ilog2() as usize + 1
         {
-            return Err(invalid("invalid texture stride or size"));
+            return Err(invalid("invalid texture dimensions or mip count"));
+        }
+        let mut init = Vec::with_capacity(levels.len());
+        for (i, &(pitch, data)) in levels.iter().enumerate() {
+            let columns = (width >> i).max(1).div_ceil(block);
+            let rows = (height >> i).max(1).div_ceil(block);
+            if pitch < columns * bytes || u64::from(pitch) * u64::from(rows) > data.len() as u64 {
+                return Err(invalid("invalid texture stride or size"));
+            }
+            init.push(D3D11_SUBRESOURCE_DATA {
+                pSysMem: data.as_ptr().cast(),
+                SysMemPitch: pitch,
+                SysMemSlicePitch: 0,
+            });
         }
         let spec = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
-            MipLevels: 1,
+            MipLevels: levels.len() as u32,
             ArraySize: 1,
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -212,14 +223,13 @@ impl Assets {
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        let init = D3D11_SUBRESOURCE_DATA {
-            pSysMem: data.as_ptr().cast(),
-            SysMemPitch: pitch,
-            SysMemSlicePitch: 0,
-        };
-        // SAFETY: one fully initialized mip level. The view retains the texture.
+        // SAFETY: every mip has a validated pitch and backing slice, alive
+        // through CreateTexture2D. The resource view retains the texture.
         let view = unsafe {
-            let image = output(|p| self.device.CreateTexture2D(&spec, Some(&init), Some(p)))?;
+            let image = output(|p| {
+                self.device
+                    .CreateTexture2D(&spec, Some(init.as_ptr()), Some(p))
+            })?;
             output(|p| self.device.CreateShaderResourceView(&image, None, Some(p)))?
         };
         Ok(Texture(Arc::new(Image {

@@ -1,0 +1,219 @@
+use super::super::{Assets, MipFilter, Texture, invalid};
+use super::{Batch, CAPTURE_BYTES};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use windows::Win32::Graphics::Direct3D9::*;
+use windows::core::{Interface, Result};
+
+#[derive(PartialEq, Eq)]
+struct Level {
+    digest: u64,
+    row: usize,
+    data: Vec<u8>,
+}
+impl Hash for Level {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Hash large pixel buffers once. Equality still compares every byte.
+        self.digest.hash(state);
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+pub(super) struct Surface {
+    size: [u32; 2],
+    format: u32,
+    levels: Vec<Arc<Level>>,
+}
+
+impl Surface {
+    pub fn upload(&self, assets: &Assets) -> Result<Texture> {
+        let levels: Vec<_> = self
+            .levels
+            .iter()
+            .map(|l| (l.row as u32, l.data.as_slice()))
+            .collect();
+        assets.raster_levels(self.size, D3DFORMAT(self.format), &levels)
+    }
+
+    // State blocks retain references, but a later draw may have overwritten
+    // the pixels. Recreate each distinct version once during native replay.
+    pub fn replay(&self, d: &IDirect3DDevice9) -> Result<IDirect3DTexture9> {
+        let mut copy = None;
+        // SAFETY: all levels have validated sizes and complete packed rows.
+        unsafe {
+            d.CreateTexture(
+                self.size[0],
+                self.size[1],
+                self.levels.len() as u32,
+                0,
+                D3DFORMAT(self.format),
+                D3DPOOL_MANAGED,
+                &mut copy,
+                null_mut(),
+            )?;
+            let image = copy.ok_or_else(|| invalid("missing replay texture"))?;
+            for (index, level) in self.levels.iter().enumerate() {
+                let mut dest = D3DLOCKED_RECT::default();
+                image.LockRect(index as u32, &mut dest, null(), 0)?;
+                let rows = level.data.len() / level.row;
+                let valid = valid_pitch(&dest, level.row, rows);
+                if valid {
+                    for (i, row) in level.data.chunks_exact(level.row).enumerate() {
+                        std::ptr::copy_nonoverlapping(
+                            row.as_ptr(),
+                            dest.pBits.cast::<u8>().add(i * dest.Pitch as usize),
+                            level.row,
+                        );
+                    }
+                }
+                image.UnlockRect(index as u32)?;
+                if !valid {
+                    return Err(invalid("invalid replay texture pitch"));
+                }
+            }
+            Ok(image)
+        }
+    }
+}
+
+fn valid_pitch(lock: &D3DLOCKED_RECT, row: usize, rows: usize) -> bool {
+    !lock.pBits.is_null()
+        && lock.Pitch >= row as i32
+        && (lock.Pitch as usize) <= isize::MAX as usize / rows
+        && lock
+            .pBits
+            .addr()
+            .checked_add(lock.Pitch as usize * rows)
+            .is_some()
+}
+
+fn dimensions(desc: &D3DSURFACE_DESC, level: u32) -> Result<(usize, usize)> {
+    let w = (desc.Width >> level).max(1) as usize;
+    let h = (desc.Height >> level).max(1) as usize;
+    Ok(match desc.Format {
+        D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 | D3DFMT_A8B8G8R8 => (w * 4, h),
+        D3DFMT_R5G6B5 | D3DFMT_A1R5G5B5 | D3DFMT_A4R4G4B4 => (w * 2, h),
+        D3DFMT_DXT1 => (w.div_ceil(4) * 8, h.div_ceil(4)),
+        D3DFMT_DXT3 | D3DFMT_DXT5 => (w.div_ceil(4) * 16, h.div_ceil(4)),
+        _ => return Err(invalid("unsupported texture storage")),
+    })
+}
+
+fn snapshot(
+    source: &IDirect3DTexture9,
+    index: u32,
+    (row, rows): (usize, usize),
+    previous: Option<&Arc<Level>>,
+    remaining: &mut usize,
+) -> Result<Arc<Level>> {
+    let bytes = row * rows;
+    if previous.is_none() && bytes > *remaining {
+        return Err(invalid("texture exceeds frame budget"));
+    }
+    let mut lock = D3DLOCKED_RECT::default();
+    // SAFETY: read only the payload in each validated row. Complete all
+    // comparisons and copies before releasing the read lock on this level.
+    unsafe {
+        source.LockRect(index, &mut lock, null(), D3DLOCK_READONLY as u32)?;
+    }
+    let result = (|| {
+        if !valid_pitch(&lock, row, rows) {
+            return Err(invalid("invalid managed surface pitch"));
+        }
+        let pixels = |i: usize| unsafe {
+            std::slice::from_raw_parts(lock.pBits.cast::<u8>().add(i * lock.Pitch as usize), row)
+        };
+        if let Some(old) = previous
+            && old.row == row
+            && old.data.len() == bytes
+            && old
+                .data
+                .chunks_exact(row)
+                .enumerate()
+                .all(|(i, d)| pixels(i) == d)
+        {
+            return Ok(old.clone());
+        }
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| invalid("texture exceeds frame budget"))?;
+        let mut data = Vec::with_capacity(bytes);
+        for i in 0..rows {
+            data.extend_from_slice(pixels(i));
+        }
+        let mut hash = DefaultHasher::new();
+        hash.write(&data);
+        Ok(Arc::new(Level {
+            digest: hash.finish(),
+            row,
+            data,
+        }))
+    })();
+    unsafe {
+        source.UnlockRect(index)?;
+    }
+    result
+}
+
+pub(super) fn capture(
+    source: &IDirect3DTexture9,
+    mip: MipFilter,
+    batch: &mut Batch,
+) -> Result<Arc<Surface>> {
+    let mut desc = D3DSURFACE_DESC::default();
+    // SAFETY: query the live 2D resource on its owner thread.
+    let count = unsafe {
+        source.GetLevelDesc(0, &mut desc)?;
+        if source.GetLOD() != 0 || desc.Usage & D3DUSAGE_AUTOGENMIPMAP as u32 != 0 {
+            return Err(invalid("native texture LOD"));
+        }
+        if mip == MipFilter::Disabled {
+            1
+        } else {
+            source.GetLevelCount()
+        }
+    };
+    if desc.Pool != D3DPOOL_MANAGED
+        || !(1..=4096).contains(&desc.Width)
+        || !(1..=4096).contains(&desc.Height)
+        || count == 0
+        || count > 1 + desc.Width.max(desc.Height).ilog2()
+    {
+        return Err(invalid("texture is not a readable managed resource"));
+    }
+    let key = source.as_raw().addr();
+    let size = [desc.Width, desc.Height];
+    let format = desc.Format.0;
+    let previous = batch
+        .textures
+        .get(&key)
+        .filter(|s| s.size == size && s.format == format);
+    let mut remaining = CAPTURE_BYTES - batch.bytes;
+    let mut levels = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let old = previous.and_then(|s| s.levels.get(i as usize));
+        levels.push(snapshot(
+            source,
+            i,
+            dimensions(&desc, i)?,
+            old,
+            &mut remaining,
+        )?);
+    }
+    // Disabling mip filtering selects level zero. Reuse an existing full
+    // chain without discarding the lower levels needed by later draws.
+    if let Some(old) = previous
+        && old.levels.starts_with(&levels)
+    {
+        return Ok(old.clone());
+    }
+    let image = Arc::new(Surface {
+        size,
+        format,
+        levels,
+    });
+    batch.bytes = CAPTURE_BYTES - remaining;
+    batch.textures.insert(key, image.clone());
+    Ok(image)
+}

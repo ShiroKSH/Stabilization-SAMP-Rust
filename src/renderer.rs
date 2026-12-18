@@ -13,7 +13,9 @@ mod worker;
 use crate::executor::{Executor, Report};
 pub use assets::{Assets, Mesh, Texture};
 use pipeline::Pipeline;
-pub use scene::{Blend, Draw, Frame, IDENTITY, Matrix, Vertex, compose};
+pub use scene::{
+    Blend, Cull, Draw, Frame, IDENTITY, Matrix, MipFilter, RasterState, Sampling, Vertex, compose,
+};
 use scene::{Commands, Instance};
 use target::{Stream, Target};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
@@ -107,10 +109,12 @@ impl Renderer {
                 .iter()
                 .chain(frame.view_projection.iter().flatten())
                 .all(|v| v.is_finite())
-            || frame
-                .draws
-                .iter()
-                .any(|d| !self.assets.owns(&d.mesh, d.texture.as_ref()))
+            || frame.draws.iter().any(|d| {
+                !self.assets.owns(&d.mesh, d.texture.as_ref())
+                    || d.raster.scissor.is_some_and(|[x, y, r, b]| {
+                        x > r || y > b || r > self.target.width || b > self.target.height
+                    })
+            })
         {
             return Err(invalid("invalid frame or foreign device"));
         }
@@ -122,6 +126,7 @@ impl Renderer {
             instances,
             draws: self.commands.groups.len(),
         };
+        let extent = self.size();
         let ctx = &self.context;
         let stream = if instances != 0 {
             Some(
@@ -137,10 +142,15 @@ impl Renderer {
             let strides = [size_of::<Vertex>() as u32, size_of::<Instance>() as u32];
             let offsets = [0u32; 2];
             let mut last = None;
+            let mut last_raster = None;
             for batch in &self.commands.groups {
                 let item = &frame.draws[batch.state];
                 let mesh = &item.mesh.0;
                 let image = &item.texture.as_ref().unwrap_or(&self.white).0.view;
+                if last_raster != Some(item.raster) {
+                    self.pipeline.raster(ctx, item.raster, extent);
+                    last_raster = Some(item.raster);
+                }
                 if last != Some(item.blend) {
                     self.pipeline.material(ctx, item.blend);
                     last = Some(item.blend);

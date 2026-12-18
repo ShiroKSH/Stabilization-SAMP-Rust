@@ -8,11 +8,13 @@ mod input;
 mod interface;
 mod resources;
 mod state;
+mod textures;
 use super::{Assets, Driver, Frame, Progress, RenderWorker, Renderer, invalid};
 use crate::executor::Executor;
 use input::{Packet, RawDraw};
 use state::Material;
 use std::cell::{RefCell, RefMut};
+use std::collections::HashMap;
 use std::sync::{Arc, atomic::AtomicU32};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::E_FAIL;
@@ -42,6 +44,7 @@ struct Batch {
     clear: [f32; 4],
     depth: bool,
     packets: Vec<Packet>,
+    textures: HashMap<usize, Arc<textures::Surface>>,
     bytes: usize,
 }
 struct State {
@@ -283,8 +286,9 @@ impl State {
                 d.BeginScene()?;
             }
             let mut answer = Ok(());
-            for packet in batch.packets {
-                if let Err(e) = packet.replay(d) {
+            let mut images = HashMap::new();
+            for packet in &batch.packets {
+                if let Err(e) = packet.replay(d, &mut images) {
                     answer = Err(e);
                     break;
                 }
@@ -331,6 +335,8 @@ impl Device {
         if state.closing
             || state.worker.as_ref().is_none_or(RenderWorker::is_finished)
             || !state::full_target(&self.native, state.size, state.samples).unwrap_or(false)
+            || !state::clip(&self.native, state.size)
+                .is_ok_and(|area| area.is_none_or(|r| r == [0, 0, state.size[0], state.size[1]]))
         {
             return;
         }
@@ -339,6 +345,7 @@ impl Device {
             clear: [r, g, b, a].map(|x| f32::from(x) / 255.),
             depth: flags & D3DCLEAR_ZBUFFER as u32 != 0,
             packets: Vec::new(),
+            textures: HashMap::new(),
             bytes: 0,
         });
     }
@@ -354,7 +361,8 @@ impl Device {
     }
     unsafe fn record(&self, raw: RawDraw) -> Result<bool> {
         let mut state = self.borrow()?;
-        let Some(batch) = &state.batch else {
+        let state = &mut *state;
+        let Some(batch) = &mut state.batch else {
             return Ok(false);
         };
         if !state.scene || batch.packets.len() >= 4096 || batch.bytes >= CAPTURE_BYTES {
@@ -362,24 +370,13 @@ impl Device {
             return Ok(false);
         }
         let immediate = raw.immediate();
-        let available = CAPTURE_BYTES - batch.bytes;
-        let depth = batch.depth;
         let result = state
             .layout
             .read(&self.native)
-            .and_then(|input| {
-                Material::read(
-                    &self.native,
-                    input,
-                    state.size,
-                    state.samples,
-                    available,
-                    depth,
-                )
-            })
+            .and_then(|input| Material::read(&self.native, input, state.size, state.samples, batch))
             .and_then(|material| unsafe { raw.capture(self, material) })
             .and_then(|packet| {
-                if packet.bytes() > available {
+                if packet.geometry_bytes() > CAPTURE_BYTES - batch.bytes {
                     Err(invalid("draw exceeds frame budget"))
                 } else {
                     Ok(packet)
@@ -404,11 +401,7 @@ impl Device {
                 }
             }
         }
-        let batch = state
-            .batch
-            .as_mut()
-            .ok_or_else(|| invalid("lost draw batch"))?;
-        batch.bytes += packet.bytes();
+        batch.bytes += packet.geometry_bytes();
         batch.packets.push(packet);
         state.totals.accepted_draws += 1;
         Ok(true)

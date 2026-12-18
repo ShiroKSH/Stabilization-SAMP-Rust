@@ -1,6 +1,10 @@
-use super::super::{Blend, IDENTITY, Matrix, compose, invalid};
+use super::super::{
+    Blend, Cull, IDENTITY, Matrix, MipFilter, RasterState, Sampling, compose, invalid,
+};
+use super::Batch;
+use super::textures::{Surface, capture};
 use std::ffi::c_void;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::core::{IUnknown, Interface, Result};
@@ -13,6 +17,7 @@ pub(super) struct Material {
     pub stride: u32,
     pub world: Matrix,
     pub blend: Blend,
+    pub raster: RasterState,
     pub cutoff: u8,
     pub texture: Option<Arc<Surface>>,
 }
@@ -83,56 +88,6 @@ impl Skin {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
-pub(super) struct Surface {
-    pub size: [u32; 2],
-    pub format: u32,
-    pub row: u32,
-    pub data: Vec<u8>,
-}
-impl Surface {
-    // A state block retains a texture reference, not its old contents. The
-    // application may have rewritten it before we reached a native barrier.
-    pub fn replay(&self, d: &IDirect3DDevice9) -> Result<()> {
-        let mut copy = None;
-        // SAFETY: the snapshot contains complete tightly packed rows from a
-        // lockable managed texture. Unlock before binding it for the draw.
-        unsafe {
-            d.CreateTexture(
-                self.size[0],
-                self.size[1],
-                1,
-                0,
-                D3DFORMAT(self.format),
-                D3DPOOL_MANAGED,
-                &mut copy,
-                null_mut(),
-            )?;
-            let image = copy.ok_or_else(|| invalid("missing replay texture"))?;
-            let mut dest = D3DLOCKED_RECT::default();
-            image.LockRect(0, &mut dest, null(), 0)?;
-            let width = self.row as usize;
-            let rows = self.data.len() / width;
-            if dest.pBits.is_null()
-                || dest.Pitch < self.row as i32
-                || (dest.Pitch as usize) > isize::MAX as usize / rows
-            {
-                image.UnlockRect(0)?;
-                return Err(invalid("invalid replay texture pitch"));
-            }
-            for (i, row) in self.data.chunks_exact(width).enumerate() {
-                std::ptr::copy_nonoverlapping(
-                    row.as_ptr(),
-                    dest.pBits.cast::<u8>().add(i * dest.Pitch as usize),
-                    width,
-                );
-            }
-            image.UnlockRect(0)?;
-            d.SetTexture(0, &image)
-        }
-    }
-}
-
 pub(super) fn samples(mode: D3DMULTISAMPLE_TYPE, quality: u32) -> Result<u32> {
     match (mode, quality) {
         (D3DMULTISAMPLE_NONE, 0) => Ok(1),
@@ -199,64 +154,11 @@ fn texture(d: &IDirect3DDevice9, stage: u32) -> Result<Option<IDirect3DBaseTextu
     }
 }
 
-fn capture(source: &IDirect3DTexture9, available: usize) -> Result<Arc<Surface>> {
-    let mut desc = D3DSURFACE_DESC::default();
-    // SAFETY: level zero exists for every 2D texture.
-    unsafe {
-        source.GetLevelDesc(0, &mut desc)?;
-    }
-    if desc.Pool != D3DPOOL_MANAGED
-        || !(1..=4096).contains(&desc.Width)
-        || !(1..=4096).contains(&desc.Height)
-    {
-        return Err(invalid("texture is not a readable managed resource"));
-    }
-    let (row, rows) = match desc.Format {
-        D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 | D3DFMT_A8B8G8R8 => (desc.Width * 4, desc.Height),
-        D3DFMT_R5G6B5 | D3DFMT_A1R5G5B5 | D3DFMT_A4R4G4B4 => (desc.Width * 2, desc.Height),
-        D3DFMT_DXT1 => (desc.Width.div_ceil(4) * 8, desc.Height.div_ceil(4)),
-        D3DFMT_DXT3 | D3DFMT_DXT5 => (desc.Width.div_ceil(4) * 16, desc.Height.div_ceil(4)),
-        _ => return Err(invalid("unsupported texture storage")),
-    };
-    let bytes = (row * rows) as usize;
-    if bytes > available {
-        return Err(invalid("texture exceeds frame budget"));
-    }
-    let mut packed = vec![0u8; bytes];
-    let mut lock = D3DLOCKED_RECT::default();
-    // SAFETY: retain only initialized pixels from each row, never source padding.
-    // The producer unlocks the resource before invoking another graphics API.
-    unsafe {
-        source.LockRect(0, &mut lock, null(), D3DLOCK_READONLY as u32)?;
-        if lock.pBits.is_null()
-            || lock.Pitch < row as i32
-            || i64::from(lock.Pitch) * i64::from(rows) > isize::MAX as i64
-        {
-            source.UnlockRect(0)?;
-            return Err(invalid("invalid managed surface pitch"));
-        }
-        for (i, dest) in packed.chunks_exact_mut(row as usize).enumerate() {
-            std::ptr::copy_nonoverlapping(
-                lock.pBits.cast::<u8>().add(i * lock.Pitch as usize),
-                dest.as_mut_ptr(),
-                dest.len(),
-            );
-        }
-        source.UnlockRect(0)?;
-    }
-    Ok(Arc::new(Surface {
-        size: [desc.Width, desc.Height],
-        format: desc.Format.0,
-        row,
-        data: packed,
-    }))
-}
-
 fn stage_texture(
     d: &IDirect3DDevice9,
-    available: usize,
+    batch: &mut Batch,
     coords: bool,
-) -> Result<Option<Arc<Surface>>> {
+) -> Result<(Option<Arc<Surface>>, Sampling)> {
     let stage = |p| -> Result<u32> {
         let mut v = 0;
         unsafe {
@@ -299,20 +201,58 @@ fn stage_texture(
             return Err(invalid("native texture operation"));
         }
     }
-    let Some(base) = image else { return Ok(None) };
+    let Some(base) = image else {
+        return Ok((None, Sampling::default()));
+    };
     if !coords
         || stage(D3DTSS_TEXCOORDINDEX)? != 0
         || stage(D3DTSS_TEXTURETRANSFORMFLAGS)? != 0
-        || sampler(D3DSAMP_ADDRESSU)? != D3DTADDRESS_WRAP.0 as u32
-        || sampler(D3DSAMP_ADDRESSV)? != D3DTADDRESS_WRAP.0 as u32
-        || sampler(D3DSAMP_MINFILTER)? != D3DTEXF_LINEAR.0 as u32
-        || sampler(D3DSAMP_MAGFILTER)? != D3DTEXF_LINEAR.0 as u32
-        || sampler(D3DSAMP_MIPFILTER)? != D3DTEXF_NONE.0 as u32
+        || sampler(D3DSAMP_MAXMIPLEVEL)? != 0
+        || sampler(D3DSAMP_MIPMAPLODBIAS)? != 0
         || sampler(D3DSAMP_SRGBTEXTURE)? != 0
     {
         return Err(invalid("unsupported sampler state"));
     }
-    Ok(Some(capture(&base.cast()?, available)?))
+    let clamp = |state| match D3DTEXTUREADDRESS(sampler(state)? as i32) {
+        D3DTADDRESS_WRAP => Ok(false),
+        D3DTADDRESS_CLAMP => Ok(true),
+        _ => Err(invalid("unsupported texture addressing")),
+    };
+    let point = |state| match D3DTEXTUREFILTERTYPE(sampler(state)? as i32) {
+        D3DTEXF_LINEAR => Ok(false),
+        D3DTEXF_POINT => Ok(true),
+        _ => Err(invalid("unsupported texture filtering")),
+    };
+    let sampling = Sampling {
+        mip: match D3DTEXTUREFILTERTYPE(sampler(D3DSAMP_MIPFILTER)? as i32) {
+            D3DTEXF_NONE => MipFilter::Disabled,
+            D3DTEXF_POINT => MipFilter::Point,
+            D3DTEXF_LINEAR => MipFilter::Linear,
+            _ => return Err(invalid("unsupported mip filter")),
+        },
+        clamp_u: clamp(D3DSAMP_ADDRESSU)?,
+        clamp_v: clamp(D3DSAMP_ADDRESSV)?,
+        point_min: point(D3DSAMP_MINFILTER)?,
+        point_mag: point(D3DSAMP_MAGFILTER)?,
+    };
+    Ok((Some(capture(&base.cast()?, sampling.mip, batch)?), sampling))
+}
+
+pub(super) fn clip(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<Option<[u32; 4]>> {
+    let mut enabled = 0;
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    unsafe {
+        d.GetRenderState(D3DRS_SCISSORTESTENABLE, &mut enabled)?;
+        if enabled == 0 {
+            return Ok(None);
+        }
+        d.GetScissorRect(&mut rect)?;
+    }
+    let [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom];
+    if l < 0 || t < 0 || r < l || b < t || r as u32 > extent[0] || b as u32 > extent[1] {
+        return Err(invalid("invalid scissor extent"));
+    }
+    Ok(Some([l as u32, t as u32, r as u32, b as u32]))
 }
 
 impl Material {
@@ -328,8 +268,7 @@ impl Material {
         input: super::declaration::Input,
         extent: [u32; 2],
         count: u32,
-        available: usize,
-        cleared_depth: bool,
+        batch: &mut Batch,
     ) -> Result<Self> {
         let fvf = input.fvf;
         let position = fvf & D3DFVF_POSITION_MASK;
@@ -366,14 +305,12 @@ impl Material {
             || (count > 1
                 && (get(D3DRS_MULTISAMPLEANTIALIAS)? == 0
                     || get(D3DRS_MULTISAMPLEMASK)? != u32::MAX))
-            || get(D3DRS_CULLMODE)? != D3DCULL_NONE.0 as u32
             || get(D3DRS_SHADEMODE)? != D3DSHADE_GOURAUD.0 as u32
             || get(D3DRS_DITHERENABLE)? != 0
             || get(D3DRS_FILLMODE)? != D3DFILL_SOLID.0 as u32
             || get(D3DRS_COLORWRITEENABLE)? != 15
             || get(D3DRS_FOGENABLE)? != 0
             || get(D3DRS_STENCILENABLE)? != 0
-            || get(D3DRS_SCISSORTESTENABLE)? != 0
             || get(D3DRS_SRGBWRITEENABLE)? != 0
             || get(D3DRS_SPECULARENABLE)? != 0
             || get(D3DRS_CLIPPLANEENABLE)? != 0
@@ -385,7 +322,7 @@ impl Material {
         let z = get(D3DRS_ZENABLE)?;
         let alpha = get(D3DRS_ALPHABLENDENABLE)? != 0;
         if z != 0
-            && (!cleared_depth
+            && (!batch.depth
                 || z != 1
                 || get(D3DRS_ZFUNC)? != D3DCMP_LESSEQUAL.0 as u32
                 || (get(D3DRS_ZWRITEENABLE)? != 0) == alpha
@@ -435,6 +372,14 @@ impl Material {
             }
             matrix
         };
+        let cull = match D3DCULL(get(D3DRS_CULLMODE)? as i32) {
+            D3DCULL_NONE => Cull::None,
+            D3DCULL_CW => Cull::Clockwise,
+            D3DCULL_CCW => Cull::CounterClockwise,
+            _ => return Err(invalid("unsupported cull mode")),
+        };
+        let scissor = clip(d, extent)?;
+        let (texture, sampling) = stage_texture(d, batch, coords)?;
         Ok(Self {
             skin,
             channels: input.channels,
@@ -443,7 +388,12 @@ impl Material {
             world,
             blend,
             cutoff,
-            texture: stage_texture(d, available, coords)?,
+            texture,
+            raster: RasterState {
+                cull,
+                scissor,
+                sampling,
+            },
         })
     }
 }

@@ -295,6 +295,17 @@ impl Assets {
         pitch: u32,
         data: &[u8],
     ) -> Result<Texture> {
+        self.raster_levels(extent, format, &[(pitch, data)])
+    }
+
+    /// Upload levels from largest to smallest. Each pair is a row pitch in
+    /// bytes and the complete rows (or compressed block rows) for one level.
+    pub fn raster_levels(
+        &self,
+        extent: [u32; 2],
+        format: D3DFORMAT,
+        levels: &[(u32, &[u8])],
+    ) -> Result<Texture> {
         let target = match format {
             D3DFMT_A8R8G8B8 => DXGI_FORMAT_B8G8R8A8_UNORM,
             D3DFMT_X8R8G8B8 => DXGI_FORMAT_B8G8R8X8_UNORM,
@@ -307,6 +318,6 @@ impl Assets {
             D3DFMT_DXT5 => DXGI_FORMAT_BC3_UNORM,
             _ => return Err(invalid("unsupported D3D9 texture format")),
         };
-        self.texture_data(extent[0], extent[1], target, pitch, data)
+        self.texture_data(extent[0], extent[1], target, levels)
     }
 }
