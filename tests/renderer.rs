@@ -748,7 +748,10 @@ fn finish_offscreen(api: &device9::Adapter) -> Renderer {
     let start = Instant::now();
     loop {
         if let Some((gpu, progress)) = api.finish().unwrap() {
-            assert_eq!(progress.rendered, 1);
+            assert!(progress.rendered > 0);
+            assert_eq!(progress.submitted, api.totals().frames);
+            assert_eq!(progress.completed, progress.submitted);
+            assert_eq!(progress.rendered + progress.replaced, progress.submitted);
             return gpu;
         }
         assert!(start.elapsed() < Duration::from_secs(8));
@@ -941,6 +944,59 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
         assert!(start.elapsed() < std::time::Duration::from_secs(8));
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+#[test]
+#[ignore = "requires a desktop and physical D3D9 and D3D11 devices"]
+fn hardware_ordinary_pose_cache() {
+    let host = hidden_window();
+    let native = common::device9_processing(
+        host.0,
+        [128, 64],
+        D3DMULTISAMPLE_NONE,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
+    )
+    .unwrap();
+    common::skin_groups(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let pool = std::sync::Arc::new(Executor::new(7).unwrap());
+    let a = device9::Adapter::new(&native, gpu, pool.clone()).unwrap();
+    let d = a.device();
+    let mut active = Vec::new();
+    let mut before = pool.activity();
+    let mut mask = 0;
+    let mut peak = 0;
+    common::pose_sequence(d, |frame| {
+        let helpers = pool
+            .activity()
+            .iter()
+            .zip(&before)
+            .filter(|(now, then)| now.items > then.items)
+            .count();
+        before = pool.activity();
+        let stats = a.totals();
+        assert_eq!(stats.frames, frame + 1, "{:?}", a.last_error());
+        assert_eq!(stats.uploads, (frame / 2 + 1) * 192);
+        assert_eq!(stats.replayed_draws, 0);
+        let report = a.last_lookup();
+        assert_eq!(report.items, 192);
+        assert!(report.scheduled);
+        if frame >= 4 && frame % 2 == 1 {
+            active.push(helpers);
+            mask |= report.cpu_mask;
+            peak = peak.max(report.peak);
+        }
+    });
+    let actual = finish_offscreen(&a).pixels().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!(
+        "pose_cache max_reuse_helpers={} mask={mask:08X} peak={peak} compared={} diff={diff}",
+        active.iter().max().unwrap(),
+        actual.len()
+    );
+    assert_eq!(diff, 0);
 }
 
 #[test]

@@ -61,7 +61,7 @@ impl Skin {
         }))
     }
 
-    fn palette(self, d: &IDirect3DDevice9, bytes: &[u8], stride: usize) -> Result<Vec<Bone>> {
+    fn indices(self, bytes: &[u8], stride: usize) -> Vec<u8> {
         let mut used = [false; 256];
         if self.indexed {
             let start = 12 + self.weights * 4;
@@ -73,19 +73,27 @@ impl Skin {
         } else {
             used[..=self.weights].fill(true);
         }
-        let mut palette = Vec::new();
-        for (index, _) in used.iter().enumerate().filter(|(_, read)| **read) {
-            let value = transform(d, D3DTRANSFORMSTATETYPE(256 + index as i32))?;
-            if value.map(|row| row[3]) != [0., 0., 0., 1.]
-                || !value.iter().flatten().all(|v| v.is_finite())
-            {
-                return Err(invalid("invalid bone transform"));
-            }
-            palette.resize(index + 1, [[0; 4]; 4]);
-            palette[index] = value.map(|row| row.map(f32::to_bits));
-        }
-        Ok(palette)
+        used.into_iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.then_some(i as u8))
+            .collect()
     }
+}
+
+pub(super) fn palette(d: &IDirect3DDevice9, joints: &[u8]) -> Result<Vec<Bone>> {
+    let mut palette = Vec::new();
+    for &joint in joints {
+        let index = joint as usize;
+        let value = transform(d, D3DTRANSFORMSTATETYPE(256 + index as i32))?;
+        if value.map(|row| row[3]) != [0., 0., 0., 1.]
+            || !value.iter().flatten().all(|v| v.is_finite())
+        {
+            return Err(invalid("invalid bone transform"));
+        }
+        palette.resize(index + 1, [[0; 4]; 4]);
+        palette[index] = value.map(|row| row.map(f32::to_bits));
+    }
+    Ok(palette)
 }
 
 pub(super) fn samples(mode: D3DMULTISAMPLE_TYPE, quality: u32) -> Result<u32> {
@@ -256,10 +264,10 @@ pub(super) fn clip(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<Option<[u32
 }
 
 impl Material {
-    pub fn palette(&self, d: &IDirect3DDevice9, data: &[u8]) -> Result<Vec<Bone>> {
+    pub fn joints(&self, data: &[u8]) -> Vec<u8> {
         match self.skin {
-            Some(skin) => skin.palette(d, data, self.stride as usize),
-            None => Ok(Vec::new()),
+            Some(skin) => skin.indices(data, self.stride as usize),
+            None => Vec::new(),
         }
     }
 

@@ -1,12 +1,14 @@
 use super::super::d3d9::{Channels, Indices, Stream};
 use super::super::{Assets, Draw, Mesh, Texture};
-use super::state::{Bone, Material};
+use super::state::{Bone, Material, palette};
 use super::textures::Surface;
 use super::{Device, Executor, invalid};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::core::{Interface, Result};
 
@@ -32,6 +34,32 @@ pub(super) struct Packet {
     state: IDirect3DStateBlock9,
 }
 
+struct Vertices {
+    data: Vec<u8>,
+    joints: Vec<u8>,
+    digest: OnceLock<u64>,
+}
+
+impl Hash for Vertices {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // The first worker to encounter a shared stream scans its bytes.
+        // Other poses still hash their own bone matrices and index lists.
+        self.digest
+            .get_or_init(|| {
+                let mut hasher = DefaultHasher::new();
+                self.data.hash(&mut hasher);
+                hasher.finish()
+            })
+            .hash(state);
+    }
+}
+impl PartialEq for Vertices {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data && self.joints == other.joints
+    }
+}
+impl Eq for Vertices {}
+
 #[derive(Hash, Eq, PartialEq)]
 pub(super) struct Geometry {
     channels: Channels,
@@ -40,7 +68,7 @@ pub(super) struct Geometry {
     fvf: u32,
     n: u32,
     stride: u32,
-    data: Vec<u8>,
+    source: Arc<Vertices>,
     indices: Vec<u32>,
 }
 
@@ -92,7 +120,12 @@ fn unpack_indices(input: &[u8], width: u32, min: u32, count: u32) -> Result<Vec<
         })
         .collect()
 }
-unsafe fn copy_input(ptr: *const c_void, offset: u32, bytes: u32) -> Result<Vec<u8>> {
+unsafe fn read_input<T>(
+    ptr: *const c_void,
+    offset: u32,
+    bytes: u32,
+    read: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
     if ptr.is_null()
         || u64::from(offset) + u64::from(bytes) > isize::MAX as u64
         || ptr
@@ -103,13 +136,10 @@ unsafe fn copy_input(ptr: *const c_void, offset: u32, bytes: u32) -> Result<Vec<
         return Err(invalid("invalid draw pointer"));
     }
     // SAFETY: the D3D9 caller supplies complete, initialized, tightly packed vertex
-    // records. The owned copy never outlives its source pointer during this call.
-    Ok(
-        unsafe {
-            std::slice::from_raw_parts(ptr.cast::<u8>().add(offset as usize), bytes as usize)
-        }
-        .to_vec(),
-    )
+    // records. The callback cannot retain a borrow after this call returns.
+    read(unsafe {
+        std::slice::from_raw_parts(ptr.cast::<u8>().add(offset as usize), bytes as usize)
+    })
 }
 
 fn bound_indices(device: &Device, start: u32, n: u32, min: u32, count: u32) -> Result<Vec<u32>> {
@@ -127,13 +157,21 @@ fn bound_indices(device: &Device, start: u32, n: u32, min: u32, count: u32) -> R
         }
         let mut buffer = null_mut();
         ib.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
-        let data = copy_input(buffer, 0, size);
+        let data = read_input(buffer, 0, size, |data| {
+            unpack_indices(data, width, min, count)
+        });
         ib.Unlock()?;
-        unpack_indices(&data?, width, min, count)
+        data
     }
 }
 
-fn bound_vertices(device: &Device, start: u32, count: u32, expected: u32) -> Result<Vec<u8>> {
+fn bound_vertices(
+    device: &Device,
+    start: u32,
+    count: u32,
+    expected: u32,
+    retain: impl FnOnce(Cow<'_, [u8]>) -> Arc<Vertices>,
+) -> Result<Arc<Vertices>> {
     // SAFETY: never request data from an instanced, write-only or partial stream.
     unsafe {
         let (mut vertex, mut base, mut stride, mut frequency) = (None, 0, 0, 0);
@@ -149,11 +187,13 @@ fn bound_vertices(device: &Device, start: u32, count: u32, expected: u32) -> Res
         vb.GetDesc(&mut desc)?;
         let (offset, size) = checked_range(start, count, stride, base, desc.Size)?;
         if desc.Usage & D3DUSAGE_WRITEONLY as u32 != 0 {
-            return device.buffers.snapshot(vb.as_raw(), offset, size);
+            return Ok(retain(
+                device.buffers.snapshot(vb.as_raw(), offset, size)?.into(),
+            ));
         }
         let mut buffer = null_mut();
         vb.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
-        let data = copy_input(buffer, 0, size);
+        let data = read_input(buffer, 0, size, |data| Ok(retain(data.into())));
         vb.Unlock()?;
         data
     }
@@ -166,9 +206,31 @@ impl RawDraw {
             Self::Bound { .. } => None,
         }
     }
-    pub unsafe fn capture(self, device: &Device, material: Material) -> Result<Packet> {
+    pub unsafe fn capture(
+        self,
+        device: &Device,
+        material: Material,
+        previous: Option<&Packet>,
+    ) -> Result<Packet> {
         let stride = material.stride;
-        let (kind, n, data, indices) = match self {
+        // Adjacent draws can share vertex bytes and the list of referenced
+        // joints. Always take a fresh pose, even for an identical input stream.
+        let retain = |data: Cow<'_, [u8]>| {
+            if let Some(last) = previous.map(|p| &p.geometry)
+                && last.stride == stride
+                && last.fvf == material.fvf
+                && last.channels == material.channels
+                && last.source.data == data.as_ref()
+            {
+                return last.source.clone();
+            }
+            Arc::new(Vertices {
+                joints: material.joints(&data),
+                data: data.into_owned(),
+                digest: OnceLock::new(),
+            })
+        };
+        let (kind, n, source, indices) = match self {
             Self::Immediate {
                 kind,
                 n,
@@ -187,13 +249,16 @@ impl RawDraw {
                     let width = index_size(format)?;
                     let (_, len) = checked_range(0, elements, width, 0, u32::MAX)?;
                     // SAFETY: DrawIndexedPrimitiveUP promises a complete index list.
-                    let bytes = unsafe { copy_input(ptr, 0, len)? };
-                    (min, count, unpack_indices(&bytes, width, min, count)?)
+                    let indices = unsafe {
+                        read_input(ptr, 0, len, |data| unpack_indices(data, width, min, count))?
+                    };
+                    (min, count, indices)
                 } else {
                     (0, elements, Vec::new())
                 };
                 let (offset, len) = checked_range(min, count, stride, 0, u32::MAX)?;
-                let data = unsafe { copy_input(vertices, offset, len)? };
+                let data =
+                    unsafe { read_input(vertices, offset, len, |data| Ok(retain(data.into())))? };
                 (kind, n, data, indices)
             }
             Self::Bound {
@@ -217,7 +282,7 @@ impl RawDraw {
                 (
                     kind,
                     n,
-                    bound_vertices(device, first, count, stride)?,
+                    bound_vertices(device, first, count, stride, retain)?,
                     indices,
                 )
             }
@@ -228,12 +293,12 @@ impl RawDraw {
         Ok(Packet {
             geometry: Arc::new(Geometry {
                 channels: material.channels,
-                palette: material.palette(&device.native, &data)?,
+                palette: palette(&device.native, &source.joints)?,
                 kind: kind.0,
                 fvf: material.fvf,
                 n,
                 stride,
-                data,
+                source,
                 indices,
             }),
             material,
@@ -251,7 +316,7 @@ impl Geometry {
         let stream = Stream {
             fvf: self.fvf,
             stride: self.stride as usize,
-            vertices: &self.data,
+            vertices: &self.source.data,
             primitive: D3DPRIMITIVETYPE(self.kind),
             extent,
             palette: &palette,
@@ -268,7 +333,7 @@ impl Geometry {
 }
 impl Packet {
     pub fn geometry_bytes(&self) -> usize {
-        self.geometry.data.len()
+        self.geometry.source.data.len()
             + self.geometry.palette.len() * size_of::<Bone>()
             + self.geometry.indices.len() * size_of::<u32>()
     }
@@ -303,18 +368,18 @@ impl Packet {
                 device.DrawPrimitiveUP(
                     D3DPRIMITIVETYPE(g.kind),
                     g.n,
-                    g.data.as_ptr().cast(),
+                    g.source.data.as_ptr().cast(),
                     g.stride,
                 )
             } else {
                 device.DrawIndexedPrimitiveUP(
                     D3DPRIMITIVETYPE(g.kind),
                     0,
-                    g.data.len() as u32 / g.stride,
+                    g.source.data.len() as u32 / g.stride,
                     g.n,
                     g.indices.as_ptr().cast(),
                     D3DFMT_INDEX32,
-                    g.data.as_ptr().cast(),
+                    g.source.data.as_ptr().cast(),
                     g.stride,
                 )
             }

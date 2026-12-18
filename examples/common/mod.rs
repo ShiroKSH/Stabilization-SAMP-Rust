@@ -291,6 +291,49 @@ pub fn tiles(device: &IDirect3DDevice9, change: bool) {
 }
 
 pub fn skin_groups(device: &IDirect3DDevice9) {
+    posed_groups(device, 0.);
+}
+
+pub fn pose_sequence(device: &IDirect3DDevice9, mut check: impl FnMut(u64)) {
+    use std::{ptr::null, time::Instant};
+    let mut capture = Vec::new();
+    let mut changed = Vec::new();
+    let mut retained = Vec::new();
+    for frame in 0..28 {
+        let start = Instant::now();
+        posed_groups(device, if (frame / 2) % 2 == 0 { 1. } else { 0. });
+        let elapsed = start.elapsed().as_micros();
+        let submit = Instant::now();
+        unsafe {
+            device
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let presented = submit.elapsed().as_micros();
+        check(frame);
+        if frame >= 4 {
+            capture.push(elapsed);
+            if frame % 2 == 0 {
+                changed.push(presented);
+            } else {
+                retained.push(presented);
+            }
+        }
+    }
+    let median = |times: &mut [u128]| {
+        times.sort_unstable();
+        let middle = times.len() / 2;
+        (times[middle - 1] + times[middle]) / 2
+    };
+    println!(
+        "pose_sequence capture_us={} changed_us={} reused_us={}",
+        median(&mut capture),
+        median(&mut changed),
+        median(&mut retained)
+    );
+}
+
+fn posed_groups(device: &IDirect3DDevice9, offset: f32) {
     use windows_numerics::Matrix4x4;
     let mut triangles = Vec::with_capacity(16 * 16 * 6);
     for row in 0..16 {
@@ -324,7 +367,7 @@ pub fn skin_groups(device: &IDirect3DDevice9) {
             .unwrap();
         for row in 0..12 {
             for col in 0..16 {
-                let x = (col as f32 * 8. + 3.5) / 64. - 1.;
+                let x = (col as f32 * 8. + 3.5 + offset) / 64. - 1.;
                 let y = 1. - (row as f32 * 5. + 3.5) / 32.;
                 for (id, shift) in [(3, -1.), (7, 1.)] {
                     let bone = Matrix4x4 {

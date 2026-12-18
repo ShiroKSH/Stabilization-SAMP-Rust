@@ -4,24 +4,62 @@ use super::super::{Assets, Mesh, Texture};
 use super::{Batch, Executor, Frame, Totals, input::Geometry, invalid, textures::Surface};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::hash::Hash;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use windows::core::Result;
 
 type Slot<T> = OnceLock<Result<T>>;
-type Resources<K, V> = HashMap<Arc<K>, Slot<V>>;
+type Resources<K, V> = HashMap<K, Slot<V>>;
 #[derive(Default)]
 pub(super) struct Cache {
-    meshes: Resources<Geometry, Mesh>,
-    textures: Resources<Surface, Texture>,
+    meshes: Resources<MeshKey, Mesh>,
+    textures: Resources<Arc<Surface>, Texture>,
+    pub lookup: crate::executor::Report,
 }
 
-fn reuse<K: Hash + Eq, V>(next: &mut Resources<K, V>, old: &mut Resources<K, V>, key: &Arc<K>) {
-    next.entry(key.clone())
-        .or_insert_with(|| old.remove(key).unwrap_or_default());
+#[derive(Clone, Eq, PartialEq)]
+struct MeshKey {
+    digest: u64,
+    geometry: Arc<Geometry>,
 }
-fn ready<K: Hash + Eq, V: Clone>(map: &Resources<K, V>, key: &Arc<K>) -> Result<V> {
+impl Hash for MeshKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
+}
+
+struct Candidate {
+    key: MeshKey,
+    retained: Option<Mesh>,
+}
+struct Lookup<'a> {
+    previous: &'a Resources<MeshKey, Mesh>,
+    entries: *mut Candidate,
+}
+
+unsafe fn lookup(ptr: *const c_void, range: Range<usize>) {
+    // SAFETY: the owner holds the old cache read-only. Each range owns
+    // disjoint entries, all of which outlive the synchronous dispatch.
+    let task = unsafe { &*ptr.cast::<Lookup<'_>>() };
+    let entries =
+        unsafe { std::slice::from_raw_parts_mut(task.entries.add(range.start), range.len()) };
+    for candidate in entries {
+        let mut hash = DefaultHasher::new();
+        candidate.key.geometry.hash(&mut hash);
+        candidate.key.digest = hash.finish();
+        // A digest only locates a candidate. Equality checks the pose,
+        // layout, vertex bytes and indices before reusing a GPU allocation.
+        candidate.retained = task
+            .previous
+            .get(&candidate.key)
+            .and_then(OnceLock::get)
+            .and_then(|result| result.as_ref().ok())
+            .cloned();
+    }
+}
+
+fn ready<K: Hash + Eq, V: Clone>(map: &Resources<K, V>, key: &K) -> Result<V> {
     map.get(key)
         .and_then(OnceLock::get)
         .ok_or_else(|| invalid("missing device resource"))?
@@ -65,17 +103,56 @@ impl Cache {
         pool: &Executor,
         totals: &mut Totals,
     ) -> Result<Frame> {
-        let mut next = Self::default();
+        let mut entries = Vec::with_capacity(batch.packets.len());
+        let mut bytes = 0;
         for packet in &batch.packets {
-            reuse(&mut next.meshes, &mut self.meshes, &packet.geometry);
+            bytes += packet.geometry_bytes();
+            entries.push(Candidate {
+                key: MeshKey {
+                    digest: 0,
+                    geometry: packet.geometry.clone(),
+                },
+                retained: None,
+            });
+        }
+        let lookup_work = Lookup {
+            previous: &self.meshes,
+            entries: entries.as_mut_ptr(),
+        };
+        fn assert_sync<T: Sync>(_: &T) {}
+        assert_sync(lookup_work.previous);
+        fn assert_send<T: Send>() {}
+        assert_send::<Candidate>();
+        // SAFETY: no packet state or D3D9 interface crosses a thread
+        // boundary. Workers only inspect owned geometry and the old cache.
+        let report = unsafe {
+            pool.dispatch_tiled(
+                entries.len(),
+                if bytes >= 256 * 1024 { 2 } else { usize::MAX },
+                1,
+                lookup,
+                std::ptr::from_ref(&lookup_work).cast(),
+            )
+        };
+        let mut next = Self {
+            lookup: report,
+            ..Default::default()
+        };
+        for (packet, entry) in batch.packets.iter().zip(&mut entries) {
+            let mesh = next.meshes.entry(entry.key.clone()).or_default();
+            if let Some(retained) = entry.retained.take() {
+                let _ = mesh.set(Ok(retained));
+            }
             if let Some(texture) = &packet.material.texture {
-                reuse(&mut next.textures, &mut self.textures, texture);
+                next.textures
+                    .entry(texture.clone())
+                    .or_insert_with(|| self.textures.remove(texture).unwrap_or_default());
             }
         }
         let mut tasks = Vec::new();
         for (key, slot) in &next.meshes {
             if slot.get().is_none() {
-                tasks.push(Task::Mesh(key, slot))
+                tasks.push(Task::Mesh(&key.geometry, slot))
             }
         }
         for (key, slot) in &next.textures {
@@ -89,7 +166,6 @@ impl Cache {
             pool,
             tasks,
         };
-        fn assert_sync<T: Sync>(_: &T) {}
         assert_sync(&work);
         // SAFETY: one task per unique missing resource, with a separate result
         // slot for each. A lone large mesh can still split its vertices.
@@ -111,8 +187,8 @@ impl Cache {
             draws: Vec::with_capacity(batch.packets.len()),
             ..Default::default()
         };
-        for packet in &batch.packets {
-            let mesh = ready(&next.meshes, &packet.geometry)?;
+        for (packet, entry) in batch.packets.iter().zip(&entries) {
+            let mesh = ready(&next.meshes, &entry.key)?;
             let texture = packet
                 .material
                 .texture

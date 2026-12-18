@@ -257,14 +257,16 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 (1, 2, 2)
             );
         } else if matches!(scene, Scene::Skin) {
-            common::skin_groups(&d);
-            d.Present(null(), null(), Default::default(), null())
-                .unwrap();
-            ok((device_api.poll)(&mut record));
+            common::pose_sequence(&d, |frame| {
+                ok((device_api.poll)(&mut record));
+                assert_eq!(record.frames, frame + 1);
+                assert_eq!(record.uploads, (frame / 2 + 1) * 192);
+                assert_eq!(record.replayed_draws, 0);
+            });
             println!("D3D9 skin vertices=294912 {record:?}");
             assert_eq!(
                 (record.frames, record.uploads, record.accepted_draws),
-                (1, 192, 192)
+                (28, 14 * 192, 28 * 192)
             );
         } else if matches!(scene, Scene::Tiles) {
             for (change, count) in [(false, 512), (false, 512), (true, 513)] {

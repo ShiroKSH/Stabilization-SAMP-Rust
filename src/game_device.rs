@@ -1,7 +1,7 @@
 //! Opt-in windowed presentation for the supported 32-bit RenderWare host.
 //! The system D3D9 device is owned by the window thread. Never transfer its
 //! interface during a vector calculation or from the bootstrap thread.
-use crate::executor::Executor;
+use crate::executor::{Executor, Report};
 use crate::renderer::{
     bridge,
     device9::{Adapter, Totals},
@@ -45,19 +45,27 @@ enum Status {
 #[derive(Default)]
 struct Sample {
     totals: Totals,
+    lookups: u64,
+    lookup_helpers: u64,
+    lookup_mask: usize,
+    lookup_peak: u32,
     consecutive_native: u32,
     stopped: bool,
 }
 #[derive(Default)]
 pub(crate) struct Metrics(Mutex<Sample>);
 impl Metrics {
-    pub fn record(&self, totals: Totals, closing: bool) -> bool {
+    pub fn record(&self, totals: Totals, closing: bool, lookup: Report) -> bool {
         let Ok(mut snapshot) = self.0.lock() else {
             return true;
         };
         snapshot.consecutive_native = if snapshot.totals.frames == totals.frames {
             snapshot.consecutive_native.saturating_add(1)
         } else {
+            snapshot.lookups += lookup.items as u64;
+            snapshot.lookup_helpers += lookup.offloaded as u64;
+            snapshot.lookup_mask |= lookup.cpu_mask;
+            snapshot.lookup_peak = snapshot.lookup_peak.max(lookup.peak);
             0
         };
         snapshot.totals = totals;
@@ -87,7 +95,7 @@ pub(crate) fn status() -> String {
             let mode = if s.stopped { "native" } else { "tracking" };
             let t = s.totals;
             format!(
-                "d3d9={mode} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={}",
+                "d3d9={mode} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={}",
                 t.frames,
                 t.native_frames,
                 t.rejected_draws,
@@ -95,7 +103,11 @@ pub(crate) fn status() -> String {
                 t.uploads,
                 t.helper_uploads,
                 t.upload_mask,
-                t.upload_peak
+                t.upload_peak,
+                s.lookups,
+                s.lookup_helpers,
+                s.lookup_mask,
+                s.lookup_peak
             )
         }
     }
@@ -307,18 +319,35 @@ mod fixture;
 fn stops_paying_for_unsupported_scenes() {
     let metrics = Metrics::default();
     let mut t = Totals::default();
+    let lookup = Report {
+        items: 192,
+        offloaded: 168,
+        cpu_mask: 255,
+        peak: 8,
+        scheduled: true,
+    };
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(t, false));
+        assert!(!metrics.record(t, false, lookup));
     }
     t.frames += 1;
-    assert!(!metrics.record(t, false));
+    assert!(!metrics.record(t, false, lookup));
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(t, false));
+        assert!(!metrics.record(t, false, lookup));
     }
     t.native_frames += 1;
-    assert!(metrics.record(t, false));
+    assert!(metrics.record(t, false, lookup));
+    let counts = metrics.0.lock().unwrap();
+    assert_eq!(
+        (
+            counts.lookups,
+            counts.lookup_helpers,
+            counts.lookup_mask,
+            counts.lookup_peak
+        ),
+        (192, 168, 255, 8)
+    );
 }
 
 #[test]
@@ -383,6 +412,7 @@ fn hardware_owner_thread_transfer() {
         let totals = metrics.0.lock().unwrap().totals;
         println!("automatic device {totals:?}");
         assert!(status().contains("d3d9=tracking translated_total=1 native_total=0 "));
+        assert!(status().contains(" lookups_total=512 "));
         assert_eq!((totals.frames, totals.uploads), (1, 512));
         let deadline = Instant::now() + Duration::from_secs(8);
         while !bridge::session_status().contains("frames_total=1 ") {
@@ -399,6 +429,7 @@ fn hardware_owner_thread_transfer() {
         }
         assert!(metrics.0.lock().unwrap().stopped);
         assert!(status().contains("d3d9=native translated_total=1 native_total=120 "));
+        assert!(status().contains(" lookups_total=512 "));
         drop(metrics);
         drop(d);
         assert!(info.upgrade().is_none());

@@ -188,6 +188,10 @@ impl Adapter {
     pub fn totals(&self) -> Totals {
         self.inner().state.borrow().totals
     }
+    /// Geometry comparisons for the last submitted D3D11 frame, including hits.
+    pub fn last_lookup(&self) -> crate::executor::Report {
+        self.inner().state.borrow().cache.lookup
+    }
     pub fn last_error(&self) -> Option<Error> {
         self.inner().state.borrow().reason.clone()
     }
@@ -226,7 +230,7 @@ impl State {
     fn report_frame(&mut self) {
         #[cfg(target_arch = "x86")]
         if let Some(game) = &self.game {
-            let stop = game.record(self.totals, self.closing);
+            let stop = game.record(self.totals, self.closing, self.cache.lookup);
             if stop && self.worker.is_some() {
                 self.stop();
                 self.cache = Default::default();
@@ -374,7 +378,7 @@ impl Device {
             .layout
             .read(&self.native)
             .and_then(|input| Material::read(&self.native, input, state.size, state.samples, batch))
-            .and_then(|material| unsafe { raw.capture(self, material) })
+            .and_then(|material| unsafe { raw.capture(self, material, batch.packets.last()) })
             .and_then(|packet| {
                 if packet.geometry_bytes() > CAPTURE_BYTES - batch.bytes {
                     Err(invalid("draw exceeds frame budget"))
