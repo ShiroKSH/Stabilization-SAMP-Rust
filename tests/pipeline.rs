@@ -119,3 +119,77 @@ fn helper_totals_account_for_completed_ranges() {
     assert!(positions.iter().all(|v| *v == [51., 102., 153.]));
     assert_eq!(Executor::new(0).unwrap().activity().len(), 0);
 }
+
+#[test]
+#[ignore = "timing measurement for one and three simultaneous geometry producers"]
+fn producer_load() {
+    use std::{
+        sync::Barrier,
+        time::{Duration, Instant},
+    };
+    let layout = Layout::discover(false, 8).unwrap();
+    let pool = Executor::new(layout.helpers()).unwrap();
+    let matrix = Axes::new([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1., 2., 3.]]);
+    for n in [65_536, 262_144, 1_048_576] {
+        let repeats = 4_194_304 / n;
+        for producers in [1, 3] {
+            let start = Barrier::new(producers);
+            let stop = Barrier::new(producers);
+            let samples = std::thread::scope(|scope| {
+                let jobs: Vec<_> = (0..producers)
+                    .map(|id| {
+                        let (start, stop, pool) = (&start, &stop, &pool);
+                        scope.spawn(move || {
+                            let mut data = vec![[id as f32, 0., 0.]; n];
+                            let mut times = Vec::with_capacity(25);
+                            let mut scheduled = 0;
+                            let mut helped = 0;
+                            let mut mask = 0;
+                            for trial in 0..28 {
+                                if id == 0 {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                start.wait();
+                                let begin = Instant::now();
+                                for _ in 0..repeats {
+                                    let report =
+                                        pool.apply(&matrix, Kind::Position, &mut data, 65536);
+                                    scheduled += usize::from(report.scheduled);
+                                    helped += report.offloaded;
+                                    mask |= report.cpu_mask;
+                                }
+                                let micros = begin.elapsed().as_micros();
+                                stop.wait();
+                                if trial >= 3 {
+                                    times.push(micros);
+                                }
+                            }
+                            let k = (28 * repeats) as f32;
+                            assert!(data.iter().all(|&p| p == [id as f32 + k, 2. * k, 3. * k]));
+                            (times, scheduled, helped, mask)
+                        })
+                    })
+                    .collect();
+                jobs.into_iter()
+                    .map(|j| j.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let mut wall: Vec<_> = (0..25)
+                .map(|i| samples.iter().map(|s| s.0[i]).max().unwrap())
+                .collect();
+            wall.sort_unstable();
+            let scheduled = samples.iter().map(|s| s.1).sum::<usize>();
+            let helpers: Vec<_> = samples
+                .iter()
+                .map(|s| s.2 as u64 * 100 / (n * repeats * 28) as u64)
+                .collect();
+            let mask = samples.iter().fold(0, |a, s| a | s.3);
+            println!(
+                "producers={producers} vectors={n} median_us={} p95_us={} scheduled={scheduled}/{} percent_offloaded={helpers:?} mask={mask:08X}",
+                wall[12],
+                wall[23],
+                producers * 28 * repeats
+            );
+        }
+    }
+}

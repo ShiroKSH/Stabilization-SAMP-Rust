@@ -236,6 +236,68 @@ mod tests {
         assert_eq!(LIVE.get().unwrap().stats.sample().parallel, 0);
     }
     #[test]
+    #[ignore = "throughput and accounting under concurrent in-place and disjoint transforms"]
+    fn three_renderware_sources_share_helpers() {
+        let engine = Engine {
+            pool: Executor::new(7).unwrap().into(),
+            cutoff: 65536,
+            burst: 8192,
+            fallback: [original as Native; 2],
+            stats: Default::default(),
+        };
+        let matrix = [
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 1., 2., 3., 0.,
+        ];
+        let start = std::sync::Barrier::new(3);
+        let sizes = [65_537, 131_075, 262_151];
+        let calls = 128u32;
+        std::thread::scope(|scope| {
+            for (id, size) in sizes.into_iter().enumerate() {
+                let (engine, start) = (&engine, &start);
+                scope.spawn(move || {
+                    let input = vec![[id as f32, 4., 7.]; size];
+                    let mut data = input.clone();
+                    let kind = if id == 1 {
+                        Kind::Direction
+                    } else {
+                        Kind::Position
+                    };
+                    start.wait();
+                    for _ in 0..calls {
+                        let dst = data.as_mut_ptr();
+                        let src = if id == 0 {
+                            input.as_ptr()
+                        } else {
+                            dst.cast_const()
+                        };
+                        // SAFETY: each thread owns both buffers, with exact aliasing or no overlap.
+                        unsafe { engine.process(kind, dst, src, size as i32, matrix.as_ptr()) };
+                    }
+                    let n = [1., 0., calls as f32][id];
+                    assert!(
+                        data.iter()
+                            .all(|p| *p == [id as f32 + n, 4. + 2. * n, 7. + 3. * n])
+                    );
+                });
+            }
+        });
+        let stats = engine.stats.sample();
+        let activity = engine.pool.activity();
+        let busy = activity.iter().filter(|w| w.items > 0).count();
+        println!("three RenderWare sources busy_helpers={busy} {stats}");
+        assert_eq!(
+            (stats.points, stats.directions, stats.native),
+            (calls * 2, calls, 0)
+        );
+        assert_eq!(stats.helpers, activity.iter().map(|w| w.items).sum::<u64>());
+        assert_eq!(
+            stats.elements + stats.local,
+            u64::from(calls) * sizes.iter().sum::<usize>() as u64
+        );
+        assert!(stats.peak <= 8 && stats.helpers <= stats.elements);
+    }
+
+    #[test]
     fn repeated_transform_reports_actual_help_and_stops_after_idle() {
         if !is_x86_feature_detected!("avx2") {
             return;
