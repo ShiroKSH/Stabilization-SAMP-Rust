@@ -121,6 +121,9 @@ impl Plan {
             if item.output.is_some()
                 || item.custom_vertex()
                 || item.pose.is_some()
+                || item.mesh.lines()
+                || mesh.topology
+                    == windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_POINTLIST
                 || item
                     .program
                     .as_ref()

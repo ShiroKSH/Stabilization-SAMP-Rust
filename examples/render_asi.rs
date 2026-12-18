@@ -203,6 +203,7 @@ enum Scene {
     Stencil,
     DepthLayers,
     Decals,
+    Lines { msaa: bool },
     ShaderDepth,
     Palette,
     Effect(u32),
@@ -224,10 +225,21 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
         )
         .unwrap()
+    } else if matches!(scene, Scene::Lines { msaa: true }) {
+        common::device9_mode(
+            host.0,
+            [128, 64],
+            windows::Win32::Graphics::Direct3D9::D3DMULTISAMPLE_4_SAMPLES,
+        )
+        .unwrap()
     } else {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Lines { .. } => {
+            common::lines::draw(&native, true);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Decals => {
             common::stencil::decals(
                 &native,
@@ -345,6 +357,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::Stencil
                 | Scene::DepthLayers
                 | Scene::Decals
+                | Scene::Lines { .. }
                 | Scene::ShaderDepth
                 | Scene::Palette
                 | Scene::Effect(_)
@@ -381,6 +394,9 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                     true,
                 );
                 ("shader_depth", 5, 4)
+            } else if let Scene::Lines { msaa } = scene {
+                common::lines::draw(&d, true);
+                (if msaa { "lines_msaa4" } else { "lines" }, 4, 4)
             } else if matches!(scene, Scene::Decals) {
                 common::stencil::decals(
                     &d,
@@ -582,6 +598,8 @@ fn main() -> std::io::Result<()> {
                 Scene::Stencil,
                 Scene::DepthLayers,
                 Scene::Decals,
+                Scene::Lines { msaa: false },
+                Scene::Lines { msaa: true },
                 Scene::ShaderDepth,
                 Scene::Palette,
                 Scene::Effect(0),

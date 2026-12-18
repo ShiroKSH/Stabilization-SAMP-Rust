@@ -843,6 +843,7 @@ impl Device {
                 raw.capture(
                     self,
                     material,
+                    state.samples,
                     batch.packets.last(),
                     !self.replay_changed.swap(false, Relaxed),
                 )

@@ -106,6 +106,9 @@ fn span(kind: D3DPRIMITIVETYPE, n: u32) -> Result<u32> {
         return Err(invalid("invalid primitive count"));
     }
     Ok(match kind {
+        D3DPT_POINTLIST => n,
+        D3DPT_LINELIST => 2 * n,
+        D3DPT_LINESTRIP => n + 1,
         D3DPT_TRIANGLELIST => n * 3,
         D3DPT_TRIANGLESTRIP | D3DPT_TRIANGLEFAN => n + 2,
         _ => return Err(invalid("native primitive")),
@@ -263,6 +266,57 @@ fn bound_vertices(
 }
 
 impl RawDraw {
+    fn check_primitive(
+        &self,
+        d: &IDirect3DDevice9,
+        material: &Material,
+        samples: u32,
+    ) -> Result<()> {
+        let (kind, indexed) = match self {
+            Self::Immediate { kind, indexed, .. } => (*kind, indexed.is_some()),
+            Self::Bound { kind, indexed, .. } => (*kind, indexed.is_some()),
+        };
+        let get = |key| -> Result<u32> {
+            let mut value = 0;
+            // SAFETY: the owner thread reads one DWORD from the current device.
+            unsafe {
+                d.GetRenderState(key, &mut value)?;
+            }
+            Ok(value)
+        };
+        match kind {
+            D3DPT_POINTLIST => {
+                if indexed
+                    || material.bias.is_some()
+                    || get(D3DRS_POINTSPRITEENABLE)? != 0
+                    || get(D3DRS_POINTSCALEENABLE)? != 0
+                    || f32::from_bits(get(D3DRS_POINTSIZE)?) != 1.
+                    || !(0.0..=1.0).contains(&f32::from_bits(get(D3DRS_POINTSIZE_MIN)?))
+                    || !(1.0..=f32::MAX).contains(&f32::from_bits(get(D3DRS_POINTSIZE_MAX)?))
+                {
+                    return Err(invalid("native point draw"));
+                }
+            }
+            // Multisampled lines use a pixel shader that outputs coverage.
+            // Leave application pixel programs and face-dependent stencils intact.
+            D3DPT_LINELIST | D3DPT_LINESTRIP
+                if material.bias.is_some()
+                    || get(D3DRS_ANTIALIASEDLINEENABLE)? != 0
+                    || (samples > 1
+                        && (material
+                            .program
+                            .as_ref()
+                            .is_some_and(|p| p.program.custom_pixel())
+                            || (get(D3DRS_STENCILENABLE)? != 0
+                                && get(D3DRS_TWOSIDEDSTENCILMODE)? != 0))) =>
+            {
+                return Err(invalid("native line style"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn immediate(&self) -> Option<bool> {
         match self {
             Self::Immediate { indexed, .. } => Some(indexed.is_some()),
@@ -273,9 +327,11 @@ impl RawDraw {
         self,
         device: &Device,
         material: Material,
+        samples: u32,
         previous: Option<&Packet>,
         pose_only: bool,
     ) -> Result<Packet> {
+        self.check_primitive(&device.native, &material, samples)?;
         let stride = material.stride;
         let prior = previous.map(|p| p.geometry.as_ref());
         // Adjacent draws can share vertex bytes and the list of referenced

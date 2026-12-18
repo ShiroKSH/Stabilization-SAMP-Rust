@@ -447,6 +447,185 @@ fn hardware_ordinary_shader_depth() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_short_and_long_lines() {
+    let host = hidden_window();
+    let native = common::device9_mode(host.0, [128, 64], D3DMULTISAMPLE_4_SAMPLES).unwrap();
+    let paint = |d: &IDirect3DDevice9, n: u32| {
+        common::begin_native(d);
+        let mut v = Vec::new();
+        for row in 0..4 {
+            for column in 0..3 {
+                let x = column * 42 + 2;
+                let y = row * 16 + 1;
+                let t = n * 12 + row * 3 + column;
+                let (dx, dy) = (4 + (t * 17) % 36, 1 + (t * 11 + t / 36) % 14);
+                for (u, w) in [(0, 0), (dx, dy)] {
+                    let a = x + if t & 1 != 0 { dx - u } else { u };
+                    let b = y + if t & 2 != 0 { dy - w } else { w };
+                    v.push([
+                        (a as f32).to_bits(),
+                        (b as f32).to_bits(),
+                        0.5f32.to_bits(),
+                        1f32.to_bits(),
+                        0xffffffff,
+                    ]);
+                }
+            }
+        }
+        unsafe {
+            d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+            d.DrawPrimitiveUP(D3DPT_LINELIST, 12, v.as_ptr().cast(), 20)
+                .unwrap();
+            d.EndScene().unwrap();
+        }
+    };
+    let mut over = 0;
+    let mut under = 0;
+    for n in 0..6 {
+        paint(&native, n);
+        let expected = read_back_buffer(&native).unwrap();
+        let gpu = Renderer::with_samples(Driver::Hardware, 128, 64, 4).unwrap();
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        paint(api.device(), n);
+        unsafe {
+            api.device()
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        assert_eq!(api.totals().accepted_draws, 1);
+        let actual = finish_offscreen(&api).pixels().unwrap();
+        assert_eq!(actual.len(), 8192);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            if a != b {
+                if over + under < 6 {
+                    println!(
+                        "lines grid={n} x={} y={} actual {} expected {}",
+                        i % 128,
+                        i / 128,
+                        a[0],
+                        b[0]
+                    );
+                }
+                over += usize::from(a[0] > b[0]);
+                under += usize::from(a[0] < b[0]);
+            }
+        }
+        assert!(actual == expected, "grid {n}");
+    }
+    println!("over={over} under={under}");
+    assert_eq!(over + under, 0);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_lines_and_points() {
+    for (samples, mode) in [
+        (1, D3DMULTISAMPLE_NONE),
+        (2, D3DMULTISAMPLE_2_SAMPLES),
+        (4, D3DMULTISAMPLE_4_SAMPLES),
+    ] {
+        for last in [true, false] {
+            let host = hidden_window();
+            let native = common::device9_mode(host.0, [128, 64], mode).unwrap();
+            common::lines::draw(&native, last);
+            let reference = read_back_buffer(&native).unwrap();
+            assert_eq!(reference[127], [32, 48, 64, 255]);
+            let gpu = Renderer::with_samples(Driver::Hardware, 128, 64, samples).unwrap();
+            let api =
+                device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+            common::lines::draw(api.device(), last);
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap();
+            }
+            let t = api.totals();
+            assert_eq!(
+                (t.frames, t.accepted_draws, t.rejected_draws),
+                (1, 4, 0),
+                "{:?}",
+                api.last_error()
+            );
+            let actual = finish_offscreen(&api).pixels().unwrap();
+            let channels = |pixels: &[[u8; 4]]| {
+                [0, 1, 2].map(|i| {
+                    pixels
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, p)| k % 128 < 126 && p[i] != 0)
+                        .count()
+                })
+            };
+            let diff = [0, 1, 2].map(|i| {
+                actual
+                    .iter()
+                    .zip(&reference)
+                    .filter(|(p, q)| p[i] != q[i])
+                    .count()
+            });
+            println!(
+                "lines samples={samples} last={last} D3D9={:?} D3D11={:?} differences={diff:?}",
+                channels(&reference),
+                channels(&actual)
+            );
+            assert!(channels(&reference).iter().all(|&n| n > 0));
+            for (i, (a, b)) in actual
+                .iter()
+                .zip(&reference)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(4)
+            {
+                println!("line mismatch {} {} {a:?} {b:?}", i % 128, i / 128);
+            }
+            assert!(actual == reference, "samples={samples} last={last}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_line_then_large_point_replays_both() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let paint = |d: &IDirect3DDevice9| {
+        common::begin_native(d);
+        let points = [16f32, 112., 64.].map(|x| {
+            [
+                x.to_bits(),
+                32f32.to_bits(),
+                0.5f32.to_bits(),
+                1f32.to_bits(),
+                0xffff0080u32,
+            ]
+        });
+        unsafe {
+            d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+            d.DrawPrimitiveUP(D3DPT_LINESTRIP, 1, points.as_ptr().cast(), 20)
+                .unwrap();
+            d.SetRenderState(D3DRS_POINTSIZE, 6f32.to_bits()).unwrap();
+            d.DrawPrimitiveUP(D3DPT_POINTLIST, 1, points[2].as_ptr().cast(), 20)
+                .unwrap();
+            d.EndScene().unwrap();
+        }
+    };
+    paint(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(expected[32 * 128 + 20], [255, 0, 128, 255]);
+    assert_eq!(expected[30 * 128 + 64], [255, 0, 128, 255]);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    paint(api.device());
+    let t = api.totals();
+    assert_eq!(
+        (t.accepted_draws, t.replayed_draws, t.rejected_draws),
+        (1, 1, 1)
+    );
+    assert!(read_back_buffer(api.device()).unwrap() == expected);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_slope_and_constant_depth_bias() {
     for (samples, mode) in [
         (1, D3DMULTISAMPLE_NONE),

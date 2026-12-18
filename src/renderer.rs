@@ -328,6 +328,7 @@ impl Renderer {
             let mut last_detail = None;
             let mut last_program = None;
             let mut last_animated = false;
+            let mut line_view_ready = false;
             let horizon =
                 self.ambient
                     .as_ref()
@@ -367,10 +368,17 @@ impl Renderer {
                     last_detail = sampling;
                     last_program = program;
                 }
-                let biased = item.output.as_ref().and_then(merger::Binding::raster);
-                if last_raster != Some((item.raster, biased)) {
-                    self.pipeline.raster(ctx, item.raster, extent, biased);
-                    last_raster = Some((item.raster, biased));
+                let lines = item.mesh.lines();
+                let expand = lines && self.target.samples > 1;
+                let raster_override = if lines {
+                    Some(self.pipeline.line_raster(expand))
+                } else {
+                    item.output.as_ref().and_then(merger::Binding::raster)
+                };
+                if last_raster != Some((item.raster, raster_override)) {
+                    self.pipeline
+                        .raster(ctx, item.raster, extent, raster_override);
+                    last_raster = Some((item.raster, raster_override));
                 }
                 let output = (item.blend, item.output.as_ref());
                 if last != Some(output) {
@@ -385,6 +393,13 @@ impl Renderer {
                         binding.bind(ctx);
                     }
                     last = Some(output);
+                }
+                if expand {
+                    if !line_view_ready {
+                        self.pipeline.line_viewport(ctx, extent);
+                        line_view_ready = true;
+                    }
+                    self.pipeline.lines(ctx, true, detail.is_some());
                 }
                 let buffers = [
                     Some(mesh.vertices.clone()),
@@ -412,6 +427,9 @@ impl Renderer {
                     } else {
                         ctx.DrawIndexedInstanced(mesh.count, batch.count, 0, 0, batch.base);
                     }
+                }
+                if expand {
+                    self.pipeline.lines(ctx, false, detail.is_some());
                 }
                 if let Some((at, pass, camera)) = horizon
                     && index == at

@@ -22,6 +22,12 @@ pub(super) struct Geometry {
     owner: Arc<()>,
 }
 impl Mesh {
+    pub(super) fn lines(&self) -> bool {
+        matches!(
+            self.0.topology,
+            D3D_PRIMITIVE_TOPOLOGY_LINELIST | D3D_PRIMITIVE_TOPOLOGY_LINESTRIP
+        )
+    }
     pub(super) fn matches(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

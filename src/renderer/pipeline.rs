@@ -211,6 +211,16 @@ pub(super) fn raster_state(
     bias: i32,
     slope: f32,
 ) -> Result<ID3D11RasterizerState> {
+    make_raster(device, cull, bias, slope, true)
+}
+
+fn make_raster(
+    device: &ID3D11Device,
+    cull: Cull,
+    bias: i32,
+    slope: f32,
+    multisample: bool,
+) -> Result<ID3D11RasterizerState> {
     // Both APIs use clockwise fronts. D3D9 names the winding to discard.
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
@@ -222,7 +232,7 @@ pub(super) fn raster_state(
         DepthBias: bias,
         SlopeScaledDepthBias: slope,
         DepthClipEnable: true.into(),
-        MultisampleEnable: true.into(),
+        MultisampleEnable: multisample.into(),
         ScissorEnable: true.into(),
         ..Default::default()
     };
@@ -232,6 +242,10 @@ pub(super) fn raster_state(
 
 pub(super) struct Pipeline {
     layout: ID3D11InputLayout,
+    line_state: ID3D11RasterizerState,
+    line_shader: ID3D11GeometryShader,
+    line_view: ID3D11Buffer,
+    line_pixels: [ID3D11PixelShader; 2],
     vs: ID3D11VertexShader,
     animated: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -250,6 +264,17 @@ impl Pipeline {
         let device = &assets.device;
         let source = include_str!("mesh.hlsl");
         let v = compile(source, s!("project"), s!("vs_5_0"))?;
+        let line = compile(
+            &format!("{source}\n{}", include_str!("line.hlsl")),
+            s!("lineStrip"),
+            s!("gs_5_0"),
+        )?;
+        let line_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
         let animated = compile(source, s!("animate"), s!("vs_5_0"))?;
         let source = if assets.description().is_ok_and(|d| d.VendorId == 0x10de) {
             std::borrow::Cow::Owned(format!("#define NVIDIA_UNORM 1\n{source}"))
@@ -257,6 +282,14 @@ impl Pipeline {
             std::borrow::Cow::Borrowed(source)
         };
         let p = compile(&source, s!("surface"), s!("ps_5_0"))?;
+        let line_pixel = |header: &str| -> Result<ID3D11PixelShader> {
+            let code = compile(
+                &format!("{header}{source}\n{}", include_str!("line.hlsl")),
+                s!("lineSurface"),
+                s!("ps_5_0"),
+            )?;
+            unsafe { output(|out| device.CreatePixelShader(bytes(&code), None, Some(out))) }
+        };
         let layered = compile(
             &format!("#define TWO_STAGES 1\n{source}"),
             s!("surface"),
@@ -317,6 +350,12 @@ impl Pipeline {
         unsafe {
             Ok(Self {
                 layout: output(|out| device.CreateInputLayout(&layout(), bytes(&v), Some(out)))?,
+                line_state: make_raster(device, Cull::None, 0, 0., false)?,
+                line_shader: output(|out| {
+                    device.CreateGeometryShader(bytes(&line), None, Some(out))
+                })?,
+                line_view: output(|out| device.CreateBuffer(&line_desc, None, Some(out)))?,
+                line_pixels: [line_pixel("")?, line_pixel("#define TWO_STAGES 1\n")?],
                 vs: output(|out| device.CreateVertexShader(bytes(&v), None, Some(out)))?,
                 animated: output(|out| {
                     device.CreateVertexShader(bytes(&animated), None, Some(out))
@@ -341,6 +380,36 @@ impl Pipeline {
             })
         }
     }
+    pub fn line_raster(&self, expanded: bool) -> &ID3D11RasterizerState {
+        if expanded {
+            &self.raster[0]
+        } else {
+            &self.line_state
+        }
+    }
+
+    pub fn line_viewport(&self, ctx: &ID3D11DeviceContext, [w, h]: [u32; 2]) {
+        // SAFETY: the four constants fill exactly one owned 16-byte buffer.
+        unsafe {
+            let viewport = [w as f32, h as f32, 1. / w as f32, 1. / h as f32];
+            ctx.UpdateSubresource(&self.line_view, 0, None, viewport.as_ptr().cast(), 0, 0);
+        }
+    }
+
+    pub fn lines(&self, ctx: &ID3D11DeviceContext, enable: bool, layered: bool) {
+        // SAFETY: both pixel variants accept the geometry shader's exact output.
+        unsafe {
+            if enable {
+                ctx.GSSetConstantBuffers(0, Some(&[Some(self.line_view.clone())]));
+                ctx.GSSetShader(&self.line_shader, None);
+                ctx.PSSetShader(&self.line_pixels[usize::from(layered)], None);
+            } else {
+                ctx.GSSetShader(None, None);
+                ctx.PSSetShader(if layered { &self.layered } else { &self.ps }, None);
+                ctx.GSSetConstantBuffers(0, Some(&[None]));
+            }
+        }
+    }
     pub fn bind(&self, ctx: &ID3D11DeviceContext) {
         // SAFETY: all states belong to the immediate context's device.
         unsafe {
@@ -354,7 +423,7 @@ impl Pipeline {
         ctx: &ID3D11DeviceContext,
         mode: RasterState,
         [w, h]: [u32; 2],
-        biased: Option<&ID3D11RasterizerState>,
+        override_state: Option<&ID3D11RasterizerState>,
     ) {
         let [l, t, r, b] = mode.scissor.unwrap_or([0, 0, w, h]);
         let clip = RECT {
@@ -370,7 +439,7 @@ impl Pipeline {
         };
         // SAFETY: draw validation bounds the rectangle and the sampler key.
         unsafe {
-            ctx.RSSetState(biased.unwrap_or(&self.raster[index]));
+            ctx.RSSetState(override_state.unwrap_or(&self.raster[index]));
             ctx.RSSetScissorRects(Some(&[clip]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler(mode.sampling).clone())]));
         }
