@@ -39,6 +39,9 @@ pub enum Blend {
     Alpha,
     Additive,
     Overlay,
+    Copy,
+    LegacyAlpha,
+    LegacyOverlay,
 }
 
 #[derive(Clone)]

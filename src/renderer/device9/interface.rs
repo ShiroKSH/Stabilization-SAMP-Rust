@@ -1,0 +1,401 @@
+//! An owned Direct3D 9 front end. All dispatch slots use the SDK types. The
+//! host chooses this interface explicitly. The original device is never edited.
+#![allow(non_snake_case)]
+use super::{Device, RawDraw};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, HANDLE, HWND, POINT, RECT, S_OK};
+use windows::Win32::Graphics::{
+    Direct3D9::*,
+    Gdi::{PALETTEENTRY, RGNDATA},
+};
+use windows::core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
+use windows_numerics::Matrix4x4;
+
+unsafe extern "system" fn query(
+    this: *mut c_void,
+    id: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if id.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: COM supplies a live interface and a writable result slot.
+    unsafe {
+        *out = ptr::null_mut();
+        if *id != IUnknown::IID && *id != IDirect3DDevice9::IID {
+            return E_NOINTERFACE;
+        }
+        add_ref(this);
+        *out = this;
+    }
+    S_OK
+}
+unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: the caller holds at least one valid reference to our device.
+    unsafe { (*this.cast::<Device>()).refs.fetch_add(1, Relaxed) + 1 }
+}
+unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    // SAFETY: the last COM release exclusively reclaims the original allocation.
+    let left = unsafe { (*this.cast::<Device>()).refs.fetch_sub(1, Release) - 1 };
+    if left == 0 {
+        std::sync::atomic::fence(Acquire);
+        unsafe {
+            drop(Box::from_raw(this.cast::<Device>()));
+        }
+    }
+    left
+}
+
+macro_rules! device_table {
+    (
+        plain {$( $plain:ident ($($a:ident:$t:ty),*) -> $value:ty; )*}
+        barrier {$( $barrier:ident ($($b:ident:$u:ty),*) -> HRESULT; )*}
+        special {$( $special:ident; )*}
+    )=>{
+        pub(super) static METHODS: IDirect3DDevice9_Vtbl=IDirect3DDevice9_Vtbl{
+            base__:IUnknown_Vtbl{QueryInterface:query,AddRef:add_ref,Release:release},
+            $($plain,)* $($barrier,)* $($special,)*
+        };
+        $(
+            unsafe extern "system" fn $plain(this:*mut c_void,$($a:$t),*)->$value {
+                // SAFETY: one-for-one forwarding with the native interface as this.
+                unsafe{
+                    let inner=&(*this.cast::<Device>()).native;
+                    (inner.vtable().$plain)(inner.as_raw(),$($a),*)
+                }
+            }
+        )*
+        $(
+            unsafe extern "system" fn $barrier(this:*mut c_void,$($b:$u),*)->HRESULT {
+                // SAFETY: readback, target changes and unhandled rendering commands
+                // must first see every deferred draw in the original order.
+                unsafe{
+                    let proxy=&*this.cast::<Device>();
+                    if let Err(e)=proxy.fallback(){return e.code();}
+                    let inner=&proxy.native;
+                    (inner.vtable().$barrier)(inner.as_raw(),$($b),*)
+                }
+            }
+        )*
+    }
+}
+
+device_table! {
+plain {
+    TestCooperativeLevel() -> HRESULT;
+    GetAvailableTextureMem() -> u32;
+    EvictManagedResources() -> HRESULT;
+    GetDirect3D(a: *mut *mut c_void) -> HRESULT;
+    GetDeviceCaps(a: *mut D3DCAPS9) -> HRESULT;
+    GetDisplayMode(a: u32, b: *mut D3DDISPLAYMODE) -> HRESULT;
+    GetCreationParameters(a: *mut D3DDEVICE_CREATION_PARAMETERS) -> HRESULT;
+    SetCursorProperties(a: u32, b: u32, c: *mut c_void) -> HRESULT;
+    SetCursorPosition(a: i32, b: i32, c: u32) -> ();
+    ShowCursor(a: BOOL) -> BOOL;
+    GetNumberOfSwapChains() -> u32;
+    GetRasterStatus(a: u32, b: *mut D3DRASTER_STATUS) -> HRESULT;
+    SetDialogBoxMode(a: BOOL) -> HRESULT;
+    SetGammaRamp(a: u32, b: u32, c: *const D3DGAMMARAMP) -> ();
+    GetGammaRamp(a: u32, b: *mut D3DGAMMARAMP) -> ();
+    CreateTexture(a: u32, b: u32, c: u32, d: u32, e: D3DFORMAT, f: D3DPOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
+    CreateVolumeTexture(a: u32, b: u32, c: u32, d: u32, e: u32, f: D3DFORMAT, g: D3DPOOL, h: *mut *mut c_void, i: *mut HANDLE) -> HRESULT;
+    CreateCubeTexture(a: u32, b: u32, c: u32, d: D3DFORMAT, e: D3DPOOL, f: *mut *mut c_void, g: *mut HANDLE) -> HRESULT;
+    CreateVertexBuffer(a: u32, b: u32, c: u32, d: D3DPOOL, e: *mut *mut c_void, f: *mut HANDLE) -> HRESULT;
+    CreateIndexBuffer(a: u32, b: u32, c: D3DFORMAT, d: D3DPOOL, e: *mut *mut c_void, f: *mut HANDLE) -> HRESULT;
+    CreateRenderTarget(a: u32, b: u32, c: D3DFORMAT, d: D3DMULTISAMPLE_TYPE, e: u32, f: BOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
+    CreateDepthStencilSurface(a: u32, b: u32, c: D3DFORMAT, d: D3DMULTISAMPLE_TYPE, e: u32, f: BOOL, g: *mut *mut c_void, h: *mut HANDLE) -> HRESULT;
+    CreateOffscreenPlainSurface(a: u32, b: u32, c: D3DFORMAT, d: D3DPOOL, e: *mut *mut c_void, f: *mut HANDLE) -> HRESULT;
+    SetTransform(a: D3DTRANSFORMSTATETYPE, b: *const Matrix4x4) -> HRESULT;
+    GetTransform(a: D3DTRANSFORMSTATETYPE, b: *mut Matrix4x4) -> HRESULT;
+    MultiplyTransform(a: D3DTRANSFORMSTATETYPE, b: *const Matrix4x4) -> HRESULT;
+    SetViewport(a: *const D3DVIEWPORT9) -> HRESULT;
+    GetViewport(a: *mut D3DVIEWPORT9) -> HRESULT;
+    SetMaterial(a: *const D3DMATERIAL9) -> HRESULT;
+    GetMaterial(a: *mut D3DMATERIAL9) -> HRESULT;
+    SetLight(a: u32, b: *const D3DLIGHT9) -> HRESULT;
+    GetLight(a: u32, b: *mut D3DLIGHT9) -> HRESULT;
+    LightEnable(a: u32, b: BOOL) -> HRESULT;
+    GetLightEnable(a: u32, b: *mut BOOL) -> HRESULT;
+    SetClipPlane(a: u32, b: *const f32) -> HRESULT;
+    GetClipPlane(a: u32, b: *mut f32) -> HRESULT;
+    SetRenderState(a: D3DRENDERSTATETYPE, b: u32) -> HRESULT;
+    GetRenderState(a: D3DRENDERSTATETYPE, b: *mut u32) -> HRESULT;
+    CreateStateBlock(a: D3DSTATEBLOCKTYPE, b: *mut *mut c_void) -> HRESULT;
+    EndStateBlock(a: *mut *mut c_void) -> HRESULT;
+    SetClipStatus(a: *const D3DCLIPSTATUS9) -> HRESULT;
+    GetClipStatus(a: *mut D3DCLIPSTATUS9) -> HRESULT;
+    GetTexture(a: u32, b: *mut *mut c_void) -> HRESULT;
+    SetTexture(a: u32, b: *mut c_void) -> HRESULT;
+    GetTextureStageState(a: u32, b: D3DTEXTURESTAGESTATETYPE, c: *mut u32) -> HRESULT;
+    SetTextureStageState(a: u32, b: D3DTEXTURESTAGESTATETYPE, c: u32) -> HRESULT;
+    GetSamplerState(a: u32, b: D3DSAMPLERSTATETYPE, c: *mut u32) -> HRESULT;
+    SetSamplerState(a: u32, b: D3DSAMPLERSTATETYPE, c: u32) -> HRESULT;
+    ValidateDevice(a: *mut u32) -> HRESULT;
+    SetPaletteEntries(a: u32, b: *const PALETTEENTRY) -> HRESULT;
+    GetPaletteEntries(a: u32, b: *mut PALETTEENTRY) -> HRESULT;
+    SetCurrentTexturePalette(a: u32) -> HRESULT;
+    GetCurrentTexturePalette(a: *mut u32) -> HRESULT;
+    SetScissorRect(a: *const RECT) -> HRESULT;
+    GetScissorRect(a: *mut RECT) -> HRESULT;
+    GetSoftwareVertexProcessing() -> BOOL;
+    SetNPatchMode(a: f32) -> HRESULT;
+    GetNPatchMode() -> f32;
+    CreateVertexDeclaration(a: *const D3DVERTEXELEMENT9, b: *mut *mut c_void) -> HRESULT;
+    SetVertexDeclaration(a: *mut c_void) -> HRESULT;
+    GetVertexDeclaration(a: *mut *mut c_void) -> HRESULT;
+    SetFVF(a: u32) -> HRESULT;
+    GetFVF(a: *mut u32) -> HRESULT;
+    CreateVertexShader(a: *const u32, b: *mut *mut c_void) -> HRESULT;
+    SetVertexShader(a: *mut c_void) -> HRESULT;
+    GetVertexShader(a: *mut *mut c_void) -> HRESULT;
+    SetVertexShaderConstantF(a: u32, b: *const f32, c: u32) -> HRESULT;
+    GetVertexShaderConstantF(a: u32, b: *mut f32, c: u32) -> HRESULT;
+    SetVertexShaderConstantI(a: u32, b: *const i32, c: u32) -> HRESULT;
+    GetVertexShaderConstantI(a: u32, b: *mut i32, c: u32) -> HRESULT;
+    SetVertexShaderConstantB(a: u32, b: *const BOOL, c: u32) -> HRESULT;
+    GetVertexShaderConstantB(a: u32, b: *mut BOOL, c: u32) -> HRESULT;
+    SetStreamSource(a: u32, b: *mut c_void, c: u32, d: u32) -> HRESULT;
+    GetStreamSource(a: u32, b: *mut *mut c_void, c: *mut u32, d: *mut u32) -> HRESULT;
+    SetStreamSourceFreq(a: u32, b: u32) -> HRESULT;
+    GetStreamSourceFreq(a: u32, b: *mut u32) -> HRESULT;
+    SetIndices(a: *mut c_void) -> HRESULT;
+    GetIndices(a: *mut *mut c_void) -> HRESULT;
+    CreatePixelShader(a: *const u32, b: *mut *mut c_void) -> HRESULT;
+    SetPixelShader(a: *mut c_void) -> HRESULT;
+    GetPixelShader(a: *mut *mut c_void) -> HRESULT;
+    SetPixelShaderConstantF(a: u32, b: *const f32, c: u32) -> HRESULT;
+    GetPixelShaderConstantF(a: u32, b: *mut f32, c: u32) -> HRESULT;
+    SetPixelShaderConstantI(a: u32, b: *const i32, c: u32) -> HRESULT;
+    GetPixelShaderConstantI(a: u32, b: *mut i32, c: u32) -> HRESULT;
+    SetPixelShaderConstantB(a: u32, b: *const BOOL, c: u32) -> HRESULT;
+    GetPixelShaderConstantB(a: u32, b: *mut BOOL, c: u32) -> HRESULT;
+    DeletePatch(a: u32) -> HRESULT;
+}
+barrier {
+    CreateAdditionalSwapChain(a: *mut D3DPRESENT_PARAMETERS, b: *mut *mut c_void) -> HRESULT;
+    GetSwapChain(a: u32, b: *mut *mut c_void) -> HRESULT;
+    GetBackBuffer(a: u32, b: u32, c: D3DBACKBUFFER_TYPE, d: *mut *mut c_void) -> HRESULT;
+    UpdateSurface(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const POINT) -> HRESULT;
+    UpdateTexture(a: *mut c_void, b: *mut c_void) -> HRESULT;
+    GetRenderTargetData(a: *mut c_void, b: *mut c_void) -> HRESULT;
+    GetFrontBufferData(a: u32, b: *mut c_void) -> HRESULT;
+    StretchRect(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const RECT, e: D3DTEXTUREFILTERTYPE) -> HRESULT;
+    ColorFill(a: *mut c_void, b: *const RECT, c: u32) -> HRESULT;
+    SetRenderTarget(a: u32, b: *mut c_void) -> HRESULT;
+    GetRenderTarget(a: u32, b: *mut *mut c_void) -> HRESULT;
+    SetDepthStencilSurface(a: *mut c_void) -> HRESULT;
+    GetDepthStencilSurface(a: *mut *mut c_void) -> HRESULT;
+    BeginStateBlock() -> HRESULT;
+    SetSoftwareVertexProcessing(a: BOOL) -> HRESULT;
+    ProcessVertices(a: u32, b: u32, c: u32, d: *mut c_void, e: *mut c_void, f: u32) -> HRESULT;
+    DrawRectPatch(a: u32, b: *const f32, c: *const D3DRECTPATCH_INFO) -> HRESULT;
+    DrawTriPatch(a: u32, b: *const f32, c: *const D3DTRIPATCH_INFO) -> HRESULT;
+    CreateQuery(a: D3DQUERYTYPE, b: *mut *mut c_void) -> HRESULT;
+}
+special {
+    BeginScene;
+    EndScene;
+    Clear;
+    Present;
+    DrawPrimitiveUP;
+    DrawIndexedPrimitiveUP;
+    DrawPrimitive;
+    DrawIndexedPrimitive;
+    Reset;
+}
+}
+
+unsafe extern "system" fn BeginScene(this: *mut c_void) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    let native = &device.native;
+    let hr = unsafe { (native.vtable().BeginScene)(native.as_raw()) };
+    if hr.is_ok() {
+        device.scene(true);
+    }
+    hr
+}
+unsafe extern "system" fn EndScene(this: *mut c_void) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    let native = &device.native;
+    let hr = unsafe { (native.vtable().EndScene)(native.as_raw()) };
+    if hr.is_ok() {
+        device.scene(false);
+    }
+    hr
+}
+unsafe extern "system" fn Reset(this: *mut c_void, params: *mut D3DPRESENT_PARAMETERS) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    if let Err(e) = device.reset() {
+        return e.code();
+    }
+    let native = &device.native;
+    unsafe { (native.vtable().Reset)(native.as_raw(), params) }
+}
+unsafe extern "system" fn Clear(
+    this: *mut c_void,
+    n: u32,
+    rects: *const D3DRECT,
+    flags: u32,
+    color: u32,
+    depth: f32,
+    stencil: u32,
+) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    let native = &device.native;
+    let eligible = n == 0
+        && rects.is_null()
+        && (flags & D3DCLEAR_TARGET as u32) != 0
+        && (flags & D3DCLEAR_ZBUFFER as u32 == 0 || depth == 1.);
+    if let Err(e) = device.fallback() {
+        return e.code();
+    }
+    let hr =
+        unsafe { (native.vtable().Clear)(native.as_raw(), n, rects, flags, color, depth, stencil) };
+    if hr.is_ok() && eligible {
+        device.clear(color, flags);
+    }
+    hr
+}
+unsafe extern "system" fn Present(
+    this: *mut c_void,
+    source: *const RECT,
+    dest: *const RECT,
+    window: HWND,
+    region: *const RGNDATA,
+) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    let full = source.is_null() && dest.is_null() && window.is_invalid() && region.is_null();
+    match device.present(full) {
+        Err(e) => e.code(),
+        Ok(true) => S_OK,
+        Ok(false) => {
+            let native = &device.native;
+            unsafe { (native.vtable().Present)(native.as_raw(), source, dest, window, region) }
+        }
+    }
+}
+
+unsafe extern "system" fn DrawPrimitiveUP(
+    this: *mut c_void,
+    kind: D3DPRIMITIVETYPE,
+    n: u32,
+    vertices: *const c_void,
+    stride: u32,
+) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    // SAFETY: the caller supplies the same contiguous records required by D3D9.
+    let packet = RawDraw::Immediate {
+        kind,
+        n,
+        vertices,
+        stride,
+        indexed: None,
+    };
+    match unsafe { device.record(packet) } {
+        Err(e) => e.code(),
+        Ok(true) => S_OK,
+        Ok(false) => {
+            let native = &device.native;
+            unsafe { (native.vtable().DrawPrimitiveUP)(native.as_raw(), kind, n, vertices, stride) }
+        }
+    }
+}
+unsafe extern "system" fn DrawIndexedPrimitiveUP(
+    this: *mut c_void,
+    kind: D3DPRIMITIVETYPE,
+    first: u32,
+    count: u32,
+    n: u32,
+    indices: *const c_void,
+    format: D3DFORMAT,
+    vertices: *const c_void,
+    stride: u32,
+) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    let packet = RawDraw::Immediate {
+        kind,
+        n,
+        vertices,
+        stride,
+        indexed: Some((first, count, indices, format)),
+    };
+    match unsafe { device.record(packet) } {
+        Err(e) => e.code(),
+        Ok(true) => S_OK,
+        Ok(false) => {
+            let native = &device.native;
+            unsafe {
+                (native.vtable().DrawIndexedPrimitiveUP)(
+                    native.as_raw(),
+                    kind,
+                    first,
+                    count,
+                    n,
+                    indices,
+                    format,
+                    vertices,
+                    stride,
+                )
+            }
+        }
+    }
+}
+unsafe extern "system" fn DrawPrimitive(
+    this: *mut c_void,
+    kind: D3DPRIMITIVETYPE,
+    start: u32,
+    n: u32,
+) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    let packet = RawDraw::Bound {
+        kind,
+        start,
+        n,
+        indexed: None,
+    };
+    match unsafe { device.record(packet) } {
+        Err(e) => e.code(),
+        Ok(true) => S_OK,
+        Ok(false) => {
+            let native = &device.native;
+            unsafe { (native.vtable().DrawPrimitive)(native.as_raw(), kind, start, n) }
+        }
+    }
+}
+unsafe extern "system" fn DrawIndexedPrimitive(
+    this: *mut c_void,
+    kind: D3DPRIMITIVETYPE,
+    base: i32,
+    min: u32,
+    count: u32,
+    start: u32,
+    n: u32,
+) -> HRESULT {
+    let device = unsafe { &*this.cast::<Device>() };
+    let packet = RawDraw::Bound {
+        kind,
+        start,
+        n,
+        indexed: Some((base, min, count)),
+    };
+    match unsafe { device.record(packet) } {
+        Err(e) => e.code(),
+        Ok(true) => S_OK,
+        Ok(false) => {
+            let native = &device.native;
+            unsafe {
+                (native.vtable().DrawIndexedPrimitive)(
+                    native.as_raw(),
+                    kind,
+                    base,
+                    min,
+                    count,
+                    start,
+                    n,
+                )
+            }
+        }
+    }
+}

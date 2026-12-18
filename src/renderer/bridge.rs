@@ -156,7 +156,14 @@ struct Active {
     models: HashMap<u32, Mesh>,
     images: HashMap<u32, Texture>,
 }
-static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+struct Sessions {
+    direct: Option<Active>,
+    device9: bool,
+}
+static ACTIVE: Mutex<Sessions> = Mutex::new(Sessions {
+    direct: None,
+    device9: false,
+});
 
 // Never take ACTIVE from the log thread. Entry points reject a contended
 // session lock to prevent reentrant calls during a window message.
@@ -185,7 +192,14 @@ pub(crate) fn session_status() -> String {
     )
 }
 
-fn select_pool(threads: u32) -> Result<Arc<Executor>> {
+#[cfg(target_arch = "x86")]
+pub(super) fn observe(worker: &RenderWorker) {
+    if let Ok(mut monitor) = MONITOR.lock() {
+        *monitor = Some(worker.observer());
+    }
+}
+
+pub(super) fn select_pool(threads: u32) -> Result<Arc<Executor>> {
     #[cfg(target_arch = "x86")]
     if let Some(engine) = crate::renderware::LIVE.get()
         && (threads == 0 || threads as usize == engine.pool.lanes())
@@ -210,10 +224,19 @@ fn enter(action: impl FnOnce(&mut Option<Active>) -> Result<i32>) -> i32 {
     let Ok(mut session) = ACTIVE.try_lock() else {
         return E_FAIL.0;
     };
-    if session.as_ref().is_some_and(|s| s.owner != caller()) {
+    if session.device9 || session.direct.as_ref().is_some_and(|s| s.owner != caller()) {
         return E_FAIL.0;
     }
-    action(&mut session).unwrap_or_else(|e| e.code().0)
+    action(&mut session.direct).unwrap_or_else(|e| e.code().0)
+}
+pub(super) fn enter_device(action: impl FnOnce(&mut bool) -> Result<i32>) -> i32 {
+    let Ok(mut sessions) = ACTIVE.try_lock() else {
+        return E_FAIL.0;
+    };
+    if sessions.direct.is_some() {
+        return E_FAIL.0;
+    }
+    action(&mut sessions.device9).unwrap_or_else(|e| e.code().0)
 }
 fn run(action: impl FnOnce(&mut Active) -> Result<()>) -> i32 {
     enter(|slot| {
@@ -260,9 +283,7 @@ unsafe fn start(input: *const Options, legacy: Option<&IDirect3DDevice9Ex>) -> i
         let worker =
             RenderWorker::spawn(renderer, pool.clone()).map_err(|_| Error::from_hresult(E_FAIL))?;
         #[cfg(target_arch = "x86")]
-        if let Ok(mut monitor) = MONITOR.lock() {
-            *monitor = Some(worker.observer());
-        }
+        observe(&worker);
         if reader.is_some() {
             READER.replace(reader);
         }

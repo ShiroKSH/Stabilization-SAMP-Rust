@@ -30,6 +30,10 @@ impl Renderer {
     /// The window must not have another swap chain. Continue pumping its messages
     /// while a render worker presents or shuts down.
     pub fn attach_window(&mut self, window: HWND, vsync: bool) -> Result<()> {
+        self.attach_display(window, vsync, false)
+    }
+
+    pub(super) fn attach_display(&mut self, window: HWND, vsync: bool, mixed: bool) -> Result<()> {
         if self.display.is_some() || self.publisher.is_some() || window.is_invalid() {
             return Err(invalid("invalid window or already attached"));
         }
@@ -50,9 +54,14 @@ impl Renderer {
             Format: source.Format,
             SampleDesc: source.SampleDesc,
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            BufferCount: if mixed { 1 } else { 2 },
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            // Alternating D3D9 and DXGI presentation to one HWND requires blit.
+            SwapEffect: if mixed {
+                DXGI_SWAP_EFFECT_DISCARD
+            } else {
+                DXGI_SWAP_EFFECT_FLIP_DISCARD
+            },
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             ..Default::default()
         };

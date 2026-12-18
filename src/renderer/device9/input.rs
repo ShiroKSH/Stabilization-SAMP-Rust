@@ -1,0 +1,310 @@
+use super::super::d3d9::{Indices, Stream};
+use super::super::{Assets, Draw, Mesh, Texture};
+use super::state::Material;
+use super::{Executor, invalid};
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::Arc;
+use windows::Win32::Graphics::Direct3D9::*;
+use windows::core::Result;
+
+pub(super) enum RawDraw {
+    Immediate {
+        kind: D3DPRIMITIVETYPE,
+        n: u32,
+        vertices: *const c_void,
+        stride: u32,
+        indexed: Option<(u32, u32, *const c_void, D3DFORMAT)>,
+    },
+    Bound {
+        kind: D3DPRIMITIVETYPE,
+        start: u32,
+        n: u32,
+        indexed: Option<(i32, u32, u32)>,
+    },
+}
+
+pub(super) struct Packet {
+    pub geometry: Arc<Geometry>,
+    pub material: Material,
+    state: IDirect3DStateBlock9,
+}
+
+#[derive(Hash, Eq, PartialEq)]
+pub(super) struct Geometry {
+    kind: i32,
+    fvf: u32,
+    n: u32,
+    stride: u32,
+    data: Vec<u8>,
+    indices: Vec<u32>,
+}
+
+fn span(kind: D3DPRIMITIVETYPE, n: u32) -> Result<u32> {
+    if n == 0 || n > 1_048_576 {
+        return Err(invalid("invalid primitive count"));
+    }
+    Ok(match kind {
+        D3DPT_TRIANGLELIST => n * 3,
+        D3DPT_TRIANGLESTRIP | D3DPT_TRIANGLEFAN => n + 2,
+        _ => return Err(invalid("native primitive")),
+    })
+}
+
+fn index_size(format: D3DFORMAT) -> Result<u32> {
+    match format {
+        D3DFMT_INDEX16 => Ok(2),
+        D3DFMT_INDEX32 => Ok(4),
+        _ => Err(invalid("invalid index format")),
+    }
+}
+fn checked_range(start: u32, n: u32, stride: u32, offset: u32, limit: u32) -> Result<(u32, u32)> {
+    let low = u64::from(start) * u64::from(stride) + u64::from(offset);
+    let bytes = u64::from(n) * u64::from(stride);
+    if n == 0
+        || stride == 0
+        || low > u64::from(limit)
+        || bytes > u64::from(limit) - low
+        || bytes > 16 << 20
+    {
+        return Err(invalid("draw outside buffer bounds"));
+    }
+    Ok((low as u32, bytes as u32))
+}
+
+fn unpack_indices(input: &[u8], width: u32, min: u32, count: u32) -> Result<Vec<u32>> {
+    input
+        .chunks_exact(width as usize)
+        .map(|p| {
+            let index = if width == 2 {
+                u32::from(u16::from_le_bytes([p[0], p[1]]))
+            } else {
+                u32::from_le_bytes([p[0], p[1], p[2], p[3]])
+            };
+            index
+                .checked_sub(min)
+                .filter(|&v| v < count)
+                .ok_or_else(|| invalid("out of range index"))
+        })
+        .collect()
+}
+unsafe fn copy_input(ptr: *const c_void, offset: u32, bytes: u32) -> Result<Vec<u8>> {
+    if ptr.is_null()
+        || u64::from(offset) + u64::from(bytes) > isize::MAX as u64
+        || ptr
+            .addr()
+            .checked_add(offset as usize + bytes as usize)
+            .is_none()
+    {
+        return Err(invalid("invalid draw pointer"));
+    }
+    // SAFETY: the D3D9 caller supplies complete, initialized, tightly packed vertex
+    // records. The owned copy never outlives its source pointer during this call.
+    Ok(
+        unsafe {
+            std::slice::from_raw_parts(ptr.cast::<u8>().add(offset as usize), bytes as usize)
+        }
+        .to_vec(),
+    )
+}
+
+fn readable(usage: u32) -> Result<()> {
+    if usage & (D3DUSAGE_WRITEONLY as u32) != 0 {
+        return Err(invalid("write-only D3D9 buffer"));
+    }
+    Ok(())
+}
+fn bound_indices(
+    device: &IDirect3DDevice9,
+    start: u32,
+    n: u32,
+    min: u32,
+    count: u32,
+) -> Result<Vec<u32>> {
+    // SAFETY: verify the exact byte range and usage before a read-only lock.
+    // Always unlock, including on invalid input.
+    unsafe {
+        let ib = device.GetIndices()?;
+        let mut desc = D3DINDEXBUFFER_DESC::default();
+        ib.GetDesc(&mut desc)?;
+        readable(desc.Usage)?;
+        let width = index_size(desc.Format)?;
+        let (offset, size) = checked_range(start, n, width, 0, desc.Size)?;
+        let mut buffer = null_mut();
+        ib.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
+        let data = copy_input(buffer, 0, size);
+        ib.Unlock()?;
+        unpack_indices(&data?, width, min, count)
+    }
+}
+
+fn bound_vertices(
+    device: &IDirect3DDevice9,
+    start: u32,
+    count: u32,
+    expected: u32,
+) -> Result<Vec<u8>> {
+    // SAFETY: never request data from an instanced, write-only or partial stream.
+    unsafe {
+        let (mut vertex, mut base, mut stride, mut frequency) = (None, 0, 0, 0);
+        device.GetStreamSourceFreq(0, &mut frequency)?;
+        device.GetStreamSource(0, &mut vertex, &mut base, &mut stride)?;
+        if stride != expected || frequency != 1 {
+            return Err(invalid("nonstandard vertex stream"));
+        }
+        let vb = vertex.ok_or_else(|| invalid("missing vertex buffer"))?;
+        let mut desc = D3DVERTEXBUFFER_DESC::default();
+        vb.GetDesc(&mut desc)?;
+        readable(desc.Usage)?;
+        let (offset, size) = checked_range(start, count, stride, base, desc.Size)?;
+        let mut buffer = null_mut();
+        vb.Lock(offset, size, &mut buffer, D3DLOCK_READONLY as u32)?;
+        let data = copy_input(buffer, 0, size);
+        vb.Unlock()?;
+        data
+    }
+}
+
+impl RawDraw {
+    pub fn immediate(&self) -> Option<bool> {
+        match self {
+            Self::Immediate { indexed, .. } => Some(indexed.is_some()),
+            Self::Bound { .. } => None,
+        }
+    }
+    pub unsafe fn capture(self, device: &IDirect3DDevice9, material: Material) -> Result<Packet> {
+        let stride = material.stride;
+        let (kind, n, data, indices) = match self {
+            Self::Immediate {
+                kind,
+                n,
+                vertices,
+                stride: given,
+                indexed,
+            } => {
+                if stride != given {
+                    return Err(invalid("unsupported vertex stride"));
+                }
+                let elements = span(kind, n)?;
+                let (min, count, indices) = if let Some((min, count, ptr, format)) = indexed {
+                    if min != 0 {
+                        return Err(invalid("nonzero first vertex in immediate draw"));
+                    }
+                    let width = index_size(format)?;
+                    let (_, len) = checked_range(0, elements, width, 0, u32::MAX)?;
+                    // SAFETY: DrawIndexedPrimitiveUP promises a complete index list.
+                    let bytes = unsafe { copy_input(ptr, 0, len)? };
+                    (min, count, unpack_indices(&bytes, width, min, count)?)
+                } else {
+                    (0, elements, Vec::new())
+                };
+                let (offset, len) = checked_range(min, count, stride, 0, u32::MAX)?;
+                let data = unsafe { copy_input(vertices, offset, len)? };
+                (kind, n, data, indices)
+            }
+            Self::Bound {
+                kind,
+                start,
+                n,
+                indexed,
+            } => {
+                let elements = span(kind, n)?;
+                let (first, count, indices) = if let Some((base, min, count)) = indexed {
+                    let first = u32::try_from(i64::from(base) + i64::from(min))
+                        .map_err(|_| invalid("invalid base vertex"))?;
+                    (
+                        first,
+                        count,
+                        bound_indices(device, start, elements, min, count)?,
+                    )
+                } else {
+                    (start, elements, Vec::new())
+                };
+                (
+                    kind,
+                    n,
+                    bound_vertices(device, first, count, stride)?,
+                    indices,
+                )
+            }
+        };
+        // SAFETY: this snapshot stays on the owning device thread. If a later
+        // unsupported command occurs, restore it before replaying this packet.
+        let state = unsafe { device.CreateStateBlock(D3DSBT_ALL)? };
+        Ok(Packet {
+            geometry: Arc::new(Geometry {
+                kind: kind.0,
+                fvf: material.fvf,
+                n,
+                stride,
+                data,
+                indices,
+            }),
+            material,
+            state,
+        })
+    }
+}
+impl Geometry {
+    pub fn upload(&self, assets: &Assets, extent: [u32; 2], pool: &Executor) -> Result<Mesh> {
+        let stream = Stream {
+            fvf: self.fvf,
+            stride: self.stride as usize,
+            vertices: &self.data,
+            primitive: D3DPRIMITIVETYPE(self.kind),
+            extent,
+            palette: &[],
+            indices: if self.indices.is_empty() {
+                Indices::Sequential
+            } else {
+                Indices::Long(&self.indices)
+            },
+        };
+        stream.upload(assets, pool).map(|(mesh, _)| mesh)
+    }
+}
+impl Packet {
+    pub fn bytes(&self) -> usize {
+        self.geometry.data.len()
+            + self.geometry.indices.len() * size_of::<u32>()
+            + self.material.texture.as_ref().map_or(0, |t| t.data.len())
+    }
+    pub fn draw(&self, mesh: Mesh, texture: Option<Texture>) -> Draw {
+        let mut draw = Draw::new(mesh);
+        draw.world = self.material.world;
+        draw.blend = self.material.blend;
+        draw.alpha_test = self.material.cutoff;
+        draw.texture = texture;
+        draw
+    }
+    pub fn replay(&self, device: &IDirect3DDevice9) -> Result<()> {
+        // SAFETY: the owned buffers retain every referenced record. Indices
+        // have been rebased and checked against the captured vertex count.
+        unsafe {
+            self.state.Apply()?;
+            if let Some(texture) = &self.material.texture {
+                texture.replay(device)?;
+            }
+            let g = &self.geometry;
+            if g.indices.is_empty() {
+                device.DrawPrimitiveUP(
+                    D3DPRIMITIVETYPE(g.kind),
+                    g.n,
+                    g.data.as_ptr().cast(),
+                    g.stride,
+                )
+            } else {
+                device.DrawIndexedPrimitiveUP(
+                    D3DPRIMITIVETYPE(g.kind),
+                    0,
+                    g.data.len() as u32 / g.stride,
+                    g.n,
+                    g.indices.as_ptr().cast(),
+                    D3DFMT_INDEX32,
+                    g.data.as_ptr().cast(),
+                    g.stride,
+                )
+            }
+        }
+    }
+}

@@ -1,5 +1,9 @@
 //! Load an x86 build and exercise the exported renderer without starting a game.
 mod common;
+use samp_stabilizer::renderer::device9::{
+    Totals,
+    host::{DeviceApi, DeviceEntry},
+};
 use samp_stabilizer::renderer::{IDENTITY, bridge::*};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
@@ -181,6 +185,90 @@ fn exercise_output(api: &Api, output: &Output9) {
     }
 }
 
+fn exercise_device(api: &Api, device_api: &DeviceApi, tiles: bool) {
+    use windows::Win32::Graphics::Direct3D9::IDirect3DDevice9;
+    use windows::core::Interface;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    let host = common::hidden_window();
+    let mut points = common::screen_vertices();
+    let native = common::device9(host.0).unwrap();
+    let expected = if tiles {
+        common::tiles(&native, true);
+        common::read_back_buffer(&native).unwrap()
+    } else {
+        common::reference_image(host.0, &points).unwrap()
+    };
+    let mut record = Totals::default();
+    let mut output = vec![[0u8; 4]; expected.len()];
+    let mut ptr = null_mut();
+    // SAFETY: all interfaces belong to this window thread. Drop the returned
+    // device and finish its render worker before unloading the ASI.
+    unsafe {
+        assert!((device_api.open)(null_mut(), 0, &mut ptr) < 0);
+        assert!((device_api.open)(native.as_raw(), 33, &mut ptr) < 0);
+        ok((device_api.open)(native.as_raw(), 0, &mut ptr));
+        let d = IDirect3DDevice9::from_raw(ptr);
+        assert!(
+            (api.open)(&Options {
+                size: [128, 64],
+                ..Default::default()
+            }) < 0
+        );
+        assert!((device_api.open)(native.as_raw(), 0, &mut ptr) < 0 && ptr.is_null());
+        std::thread::scope(|s| {
+            s.spawn(|| assert!((device_api.stop)() < 0)).join().unwrap();
+        });
+        if tiles {
+            for (change, count) in [(false, 512), (false, 512), (true, 513)] {
+                common::tiles(&d, change);
+                d.Present(null(), null(), Default::default(), null())
+                    .unwrap();
+                ok((device_api.poll)(&mut record));
+                assert_eq!(record.uploads, count);
+            }
+            assert_eq!(record.accepted_draws, 1536);
+            assert_eq!(record.frames, 3);
+            println!("D3D9 tiles {record:?}");
+        } else {
+            common::begin_native(&d);
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+                .unwrap();
+            points.fill(0);
+            d.EndScene().unwrap();
+            d.Present(null(), null(), Default::default(), null())
+                .unwrap();
+            ok((device_api.poll)(&mut record));
+            assert_eq!(
+                (record.frames, record.native_frames, record.accepted_draws),
+                (1, 0, 1)
+            );
+        }
+        ok((device_api.stop)());
+        assert_eq!((device_api.finish)(null_mut(), 0), PENDING);
+        drop(d);
+        assert!((device_api.finish)(output.as_mut_ptr(), 1) < 0);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let hr = (device_api.finish)(output.as_mut_ptr(), output.len() as u32);
+            if hr != PENDING {
+                ok(hr);
+                break;
+            }
+            PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!((device_api.poll)(&mut record) < 0);
+    }
+    let differences = output.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!(
+        "D3D9 window frames={} compared={} differences={differences}",
+        record.frames,
+        expected.len()
+    );
+    assert_eq!(differences, 0);
+}
+
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = std::fs::canonicalize(
@@ -219,6 +307,13 @@ fn main() -> std::io::Result<()> {
             let output = &*entry();
             assert_eq!(output.bytes as usize, size_of::<Output9>());
             exercise_output(api, output);
+            let raw =
+                GetProcAddress(dll, c"SampD3D9V1".as_ptr().cast()).expect("missing D3D9 export");
+            let entry: DeviceEntry = std::mem::transmute(raw);
+            let device_api = &*entry();
+            assert_eq!(device_api.bytes as usize, size_of::<DeviceApi>());
+            exercise_device(api, device_api, false);
+            exercise_device(api, device_api, true);
         }
         if FreeLibrary(dll) == 0 {
             return Err(std::io::Error::last_os_error());

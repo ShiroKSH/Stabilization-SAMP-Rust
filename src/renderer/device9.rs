@@ -1,0 +1,383 @@
+//! A host-owned IDirect3DDevice9 interface for applications submitting ordinary
+//! D3D9 calls. Supported frames feed the Rust renderer at Present. A native
+//! barrier replays earlier packets on the original device before forwarding.
+pub mod host;
+mod input;
+mod interface;
+mod resources;
+mod state;
+use super::{Assets, Driver, Frame, Progress, RenderWorker, Renderer, invalid};
+use crate::executor::Executor;
+use input::{Packet, RawDraw};
+use state::Material;
+use std::cell::{RefCell, RefMut};
+use std::sync::{Arc, atomic::AtomicU32};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Graphics::Direct3D9::*;
+use windows::core::{Error, Interface, Result};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetWindowThreadProcessId, MSG, PM_QS_SENDMESSAGE, PeekMessageW,
+};
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Totals {
+    pub frames: u64,
+    pub native_frames: u64,
+    pub accepted_draws: u64,
+    pub replayed_draws: u64,
+    pub rejected_draws: u64,
+    pub uploads: u64,
+    pub helper_uploads: u64,
+    pub upload_mask: u32,
+    pub upload_peak: u32,
+}
+
+const CAPTURE_BYTES: usize = 32 << 20;
+struct Batch {
+    clear: [f32; 4],
+    depth: bool,
+    packets: Vec<Packet>,
+    bytes: usize,
+}
+struct State {
+    cache: resources::Cache,
+    pool: Arc<Executor>,
+    assets: Assets,
+    worker: Option<RenderWorker>,
+    size: [u32; 2],
+    scene: bool,
+    closing: bool,
+    batch: Option<Batch>,
+    totals: Totals,
+    reason: Option<Error>,
+}
+
+#[repr(C)]
+struct Device {
+    table: &'static IDirect3DDevice9_Vtbl,
+    refs: AtomicU32,
+    owner: u32,
+    state: RefCell<State>,
+    native: IDirect3DDevice9,
+}
+
+/// Pass device() to the owner of the drawing commands instead of passing the
+/// backing device. Keep COM calls on the creation thread. Use a window-bound
+/// renderer for presentation or an offscreen renderer for frame verification.
+pub struct Adapter {
+    device: IDirect3DDevice9,
+}
+impl Adapter {
+    /// Alternate D3D9 and D3D11 presentation on the window's owning thread.
+    /// Use a fresh adapter after a device reset or change of display mode.
+    pub fn windowed(native: &IDirect3DDevice9, pool: Arc<Executor>) -> Result<Self> {
+        let mut p = D3DPRESENT_PARAMETERS::default();
+        // SAFETY: query only the application's own device and its primary HWND.
+        unsafe {
+            if native.GetNumberOfSwapChains() != 1 {
+                return Err(invalid("requires one D3D9 swap chain"));
+            }
+            native.GetSwapChain(0)?.GetPresentParameters(&mut p)?;
+            if !p.Windowed.as_bool()
+                || p.SwapEffect != D3DSWAPEFFECT_DISCARD
+                || p.hDeviceWindow.is_invalid()
+                || GetWindowThreadProcessId(p.hDeviceWindow.0, std::ptr::null_mut())
+                    != GetCurrentThreadId()
+                || ![
+                    D3DPRESENT_INTERVAL_IMMEDIATE,
+                    D3DPRESENT_INTERVAL_ONE,
+                    D3DPRESENT_INTERVAL_DEFAULT,
+                ]
+                .contains(&(p.PresentationInterval as i32))
+            {
+                return Err(invalid("unsupported D3D9 presentation settings"));
+            }
+        }
+        let mut gpu = Renderer::new(Driver::Hardware, p.BackBufferWidth, p.BackBufferHeight)?;
+        gpu.attach_display(
+            p.hDeviceWindow,
+            p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
+            true,
+        )?;
+        Self::new(native, gpu, pool)
+    }
+
+    pub fn new(native: &IDirect3DDevice9, renderer: Renderer, pool: Arc<Executor>) -> Result<Self> {
+        let mut creation = D3DDEVICE_CREATION_PARAMETERS::default();
+        // SAFETY: query a caller-owned live device on its owner thread.
+        unsafe {
+            native.GetCreationParameters(&mut creation)?;
+        }
+        if creation.BehaviorFlags & (D3DCREATE_PUREDEVICE | D3DCREATE_MULTITHREADED) as u32 != 0 {
+            return Err(invalid("requires a single-threaded non-pure D3D9 device"));
+        }
+        let size = renderer.size();
+        if !state::full_target(native, size)? {
+            return Err(invalid("unexpected initial back buffer"));
+        }
+        let assets = renderer.assets();
+        let worker =
+            RenderWorker::spawn(renderer, pool.clone()).map_err(|_| Error::from_hresult(E_FAIL))?;
+        #[cfg(target_arch = "x86")]
+        super::bridge::observe(&worker);
+        let state = State {
+            cache: Default::default(),
+            pool,
+            assets,
+            worker: Some(worker),
+            size,
+            scene: false,
+            closing: false,
+            batch: None,
+            totals: Totals::default(),
+            reason: None,
+        };
+        let proxy = Box::new(Device {
+            table: &interface::METHODS,
+            refs: AtomicU32::new(1),
+            owner: unsafe { GetCurrentThreadId() },
+            state: RefCell::new(state),
+            native: native.clone(),
+        });
+        // SAFETY: Device begins with a static SDK-typed vtable. Its single initial
+        // COM reference is transferred into the wrapper and reclaimed by Release.
+        Ok(Self {
+            device: unsafe { IDirect3DDevice9::from_raw(Box::into_raw(proxy).cast()) },
+        })
+    }
+    fn inner(&self) -> &Device {
+        // SAFETY: only new constructs an Adapter, and self owns a COM reference.
+        unsafe { &*self.device.as_raw().cast::<Device>() }
+    }
+    pub fn device(&self) -> &IDirect3DDevice9 {
+        &self.device
+    }
+    pub fn totals(&self) -> Totals {
+        self.inner().state.borrow().totals
+    }
+    pub fn last_error(&self) -> Option<Error> {
+        self.inner().state.borrow().reason.clone()
+    }
+    pub fn progress(&self) -> Option<Progress> {
+        self.inner()
+            .state
+            .borrow()
+            .worker
+            .as_ref()
+            .map(RenderWorker::progress)
+    }
+    pub fn close(&self) -> Result<()> {
+        self.inner().fallback()?;
+        self.inner().borrow()?.stop();
+        Ok(())
+    }
+    /// Pump the application's messages until the worker has finished. Once
+    /// closed, outstanding device references continue to use native rendering.
+    pub fn finish(&self) -> Result<Option<(Renderer, Progress)>> {
+        let mut state = self.inner().borrow()?;
+        if state.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            return Ok(None);
+        }
+        let worker = state
+            .worker
+            .take()
+            .ok_or_else(|| invalid("renderer already returned"))?;
+        drop(state);
+        Ok(Some(
+            worker.join().map_err(|_| Error::from_hresult(E_FAIL))?,
+        ))
+    }
+}
+
+impl State {
+    fn stop(&mut self) {
+        self.closing = true;
+        if let Some(worker) = &self.worker {
+            worker.close();
+        }
+    }
+
+    fn drain(&self) -> Result<()> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let p = worker.progress();
+            if p.completed == p.submitted || worker.is_finished() {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return Err(Error::from_hresult(E_FAIL));
+            }
+            // DXGI may send synchronous messages while presenting. Dispatch only
+            // sent messages, without consuming any posted window/input events.
+            unsafe {
+                PeekMessageW(
+                    &mut MSG::default(),
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    PM_QS_SENDMESSAGE,
+                );
+            }
+            std::thread::yield_now();
+        }
+    }
+    fn flush(&mut self, d: &IDirect3DDevice9) -> Result<()> {
+        let Some(batch) = self.batch.take() else {
+            return Ok(());
+        };
+        if batch.packets.is_empty() {
+            return Ok(());
+        }
+        // An unsupported draw or target dependency must observe the old
+        // commands before it runs. Restore the caller's state even on error.
+        unsafe {
+            let current = d.CreateStateBlock(D3DSBT_ALL)?;
+            if !self.scene {
+                d.BeginScene()?;
+            }
+            let mut answer = Ok(());
+            for packet in batch.packets {
+                if let Err(e) = packet.replay(d) {
+                    answer = Err(e);
+                    break;
+                }
+                self.totals.replayed_draws += 1;
+            }
+            let restored = current.Apply();
+            let ended = if !self.scene { d.EndScene() } else { Ok(()) };
+            answer.and(restored).and(ended)
+        }
+    }
+
+    fn send(&mut self) -> Result<()> {
+        let worker = self
+            .worker
+            .as_ref()
+            .ok_or_else(|| invalid("missing render worker"))?;
+        let batch = self
+            .batch
+            .as_ref()
+            .ok_or_else(|| invalid("no complete scene"))?;
+        let frame =
+            self.cache
+                .prepare(batch, &self.assets, self.size, &self.pool, &mut self.totals)?;
+        worker.submit(frame)?;
+        Ok(())
+    }
+}
+impl Device {
+    fn borrow(&self) -> Result<RefMut<'_, State>> {
+        if unsafe { GetCurrentThreadId() } != self.owner {
+            return Err(invalid("wrong device thread"));
+        }
+        self.state
+            .try_borrow_mut()
+            .map_err(|_| Error::from_hresult(E_FAIL))
+    }
+    fn scene(&self, live: bool) {
+        if let Ok(mut state) = self.borrow() {
+            state.scene = live;
+        }
+    }
+    fn clear(&self, color: u32, flags: u32) {
+        let Ok(mut state) = self.borrow() else { return };
+        if state.closing
+            || state.worker.as_ref().is_none_or(RenderWorker::is_finished)
+            || !state::full_target(&self.native, state.size).unwrap_or(false)
+        {
+            return;
+        }
+        let [b, g, r, a] = color.to_le_bytes();
+        state.batch = Some(Batch {
+            clear: [r, g, b, a].map(|x| f32::from(x) / 255.),
+            depth: flags & D3DCLEAR_ZBUFFER as u32 != 0,
+            packets: Vec::new(),
+            bytes: 0,
+        });
+    }
+    fn reset(&self) -> Result<()> {
+        let mut state = self.borrow()?;
+        state.batch = None;
+        state.scene = false;
+        state.stop();
+        state.drain()
+    }
+    fn fallback(&self) -> Result<()> {
+        self.borrow()?.flush(&self.native)
+    }
+    unsafe fn record(&self, raw: RawDraw) -> Result<bool> {
+        let mut state = self.borrow()?;
+        let Some(batch) = &state.batch else {
+            return Ok(false);
+        };
+        if !state.scene || batch.packets.len() >= 4096 || batch.bytes >= CAPTURE_BYTES {
+            state.flush(&self.native)?;
+            return Ok(false);
+        }
+        let immediate = raw.immediate();
+        let available = CAPTURE_BYTES - batch.bytes;
+        let result = Material::read(&self.native, state.size, available, batch.depth)
+            .and_then(|material| unsafe { raw.capture(&self.native, material) })
+            .and_then(|packet| {
+                if packet.bytes() > available {
+                    Err(invalid("draw exceeds frame budget"))
+                } else {
+                    Ok(packet)
+                }
+            });
+        let packet = match result {
+            Ok(packet) => packet,
+            Err(error) => {
+                state.reason = Some(error);
+                state.totals.rejected_draws += 1;
+                state.flush(&self.native)?;
+                return Ok(false);
+            }
+        };
+        // Both UP variants clear stream zero. Indexed UP also clears the current
+        // index buffer. Preserve those observable side effects on the native device.
+        if let Some(indexed) = immediate {
+            unsafe {
+                self.native.SetStreamSource(0, None, 0, 0)?;
+                if indexed {
+                    self.native.SetIndices(None)?;
+                }
+            }
+        }
+        let batch = state
+            .batch
+            .as_mut()
+            .ok_or_else(|| invalid("lost draw batch"))?;
+        batch.bytes += packet.bytes();
+        batch.packets.push(packet);
+        state.totals.accepted_draws += 1;
+        Ok(true)
+    }
+    fn present(&self, full: bool) -> Result<bool> {
+        let mut state = self.borrow()?;
+        if full
+            && !state.scene
+            && state.batch.as_ref().is_some_and(|b| !b.packets.is_empty())
+            && unsafe { self.native.TestCooperativeLevel().is_ok() }
+        {
+            match state.send() {
+                Ok(()) => {
+                    state.batch = None;
+                    state.totals.frames += 1;
+                    return Ok(true);
+                }
+                Err(error) => state.reason = Some(error),
+            }
+        }
+        state.flush(&self.native)?;
+        state.drain()?;
+        state.totals.native_frames += 1;
+        Ok(false)
+    }
+}

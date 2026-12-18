@@ -217,6 +217,20 @@ impl Executor {
         function: Run,
         argument: *const c_void,
     ) -> Report {
+        // SAFETY: the same lifetime and range contract applies for all grain sizes.
+        unsafe { self.dispatch_tiled(n, threshold, 128, function, argument) }
+    }
+
+    /// Same contract as dispatch. Independent uploads use a much smaller
+    /// minimum tile than the array kernels.
+    pub(crate) unsafe fn dispatch_tiled(
+        &self,
+        n: usize,
+        threshold: usize,
+        grain: usize,
+        function: Run,
+        argument: *const c_void,
+    ) -> Report {
         if n == 0 {
             return Report::default();
         }
@@ -224,7 +238,7 @@ impl Executor {
             function,
             argument,
             size: n,
-            step: n.div_ceil(self.lanes() * 4).max(128),
+            step: n.div_ceil(self.lanes() * 4).max(grain),
             next: AtomicUsize::new(0),
             helpers: AtomicUsize::new(0),
             processors: AtomicUsize::new(0),

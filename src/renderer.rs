@@ -2,6 +2,7 @@
 mod assets;
 pub mod bridge;
 pub mod d3d9;
+pub mod device9;
 mod display;
 mod pipeline;
 mod scene;

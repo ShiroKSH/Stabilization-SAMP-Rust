@@ -89,7 +89,7 @@ fn depth(device: &ID3D11Device, test: bool, write: bool) -> Result<ID3D11DepthSt
     // SAFETY: all descriptors are synchronous, and the output owns the state.
     unsafe { output(|out| device.CreateDepthStencilState(&desc, Some(out))) }
 }
-fn blending(device: &ID3D11Device, add: bool) -> Result<ID3D11BlendState> {
+fn blending(device: &ID3D11Device, add: bool, legacy_alpha: bool) -> Result<ID3D11BlendState> {
     let rt = D3D11_RENDER_TARGET_BLEND_DESC {
         BlendEnable: true.into(),
         SrcBlend: D3D11_BLEND_SRC_ALPHA,
@@ -99,7 +99,11 @@ fn blending(device: &ID3D11Device, add: bool) -> Result<ID3D11BlendState> {
             D3D11_BLEND_INV_SRC_ALPHA
         },
         BlendOp: D3D11_BLEND_OP_ADD,
-        SrcBlendAlpha: D3D11_BLEND_ONE,
+        SrcBlendAlpha: if legacy_alpha {
+            D3D11_BLEND_SRC_ALPHA
+        } else {
+            D3D11_BLEND_ONE
+        },
         DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
         BlendOpAlpha: D3D11_BLEND_OP_ADD,
         RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
@@ -122,6 +126,7 @@ pub(super) struct Pipeline {
     overlay: ID3D11DepthStencilState,
     alpha: ID3D11BlendState,
     additive: ID3D11BlendState,
+    legacy_alpha: ID3D11BlendState,
 }
 impl Pipeline {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
@@ -155,8 +160,9 @@ impl Pipeline {
                 opaque: depth(device, true, true)?,
                 transparent: depth(device, true, false)?,
                 overlay: depth(device, false, false)?,
-                alpha: blending(device, false)?,
-                additive: blending(device, true)?,
+                alpha: blending(device, false, false)?,
+                additive: blending(device, true, false)?,
+                legacy_alpha: blending(device, false, true)?,
             })
         }
     }
@@ -176,6 +182,9 @@ impl Pipeline {
             Blend::Alpha => (&self.transparent, Some(&self.alpha)),
             Blend::Additive => (&self.transparent, Some(&self.additive)),
             Blend::Overlay => (&self.overlay, Some(&self.alpha)),
+            Blend::Copy => (&self.overlay, None),
+            Blend::LegacyAlpha => (&self.transparent, Some(&self.legacy_alpha)),
+            Blend::LegacyOverlay => (&self.overlay, Some(&self.legacy_alpha)),
         };
         // SAFETY: a null blend state requests the default opaque blend.
         unsafe {

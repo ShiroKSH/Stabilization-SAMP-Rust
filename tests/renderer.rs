@@ -160,7 +160,10 @@ use windows::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 #[path = "../examples/common/mod.rs"]
 mod common;
-use common::{device9ex, hidden_window, read_back_buffer};
+use common::{
+    SCREEN, begin_native, device9ex, hidden_window, read_back_buffer, reference_image,
+    screen_vertices,
+};
 
 #[test]
 #[ignore = "requires a desktop session and physical D3D11 hardware"]
@@ -220,74 +223,6 @@ fn hardware_swap_chain() {
 
 use samp_stabilizer::renderer::d3d9::{Indices, Stream};
 use windows::Win32::Graphics::Direct3D9::*;
-
-const SCREEN: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
-fn screen_vertices() -> Vec<u8> {
-    let mut out = Vec::new();
-    for (x, y, color) in [
-        (12.5f32, 8.5f32, 0xffff0000u32),
-        (109.5, 8.5, 0xff00ff00),
-        (109.5, 47.5, 0xff0000ff),
-        (12.5, 47.5, 0xffe6d5bd),
-    ] {
-        for value in [
-            x.to_bits(),
-            y.to_bits(),
-            0.25f32.to_bits(),
-            1f32.to_bits(),
-            color,
-            0,
-            0,
-        ] {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    out
-}
-
-fn reference_image(window: HWND, vertices: &[u8]) -> windows::core::Result<Vec<[u8; 4]>> {
-    use std::ptr::null;
-    assert_eq!(vertices.len(), 4 * 28);
-    // SAFETY: the hardware test owns the hidden window, device and complete FVF
-    // records. All D3D9 operations run on the window thread.
-    unsafe {
-        let d3d = Direct3DCreate9(D3D_SDK_VERSION).expect("D3D9 runtime");
-        let mut settings = D3DPRESENT_PARAMETERS {
-            BackBufferWidth: 128,
-            BackBufferHeight: 64,
-            BackBufferFormat: D3DFMT_A8R8G8B8,
-            BackBufferCount: 1,
-            hDeviceWindow: window,
-            Windowed: true.into(),
-            SwapEffect: D3DSWAPEFFECT_DISCARD,
-            PresentationInterval: D3DPRESENT_INTERVAL_IMMEDIATE as u32,
-            ..Default::default()
-        };
-        let mut device = None;
-        d3d.CreateDevice(
-            0,
-            D3DDEVTYPE_HAL,
-            window,
-            D3DCREATE_HARDWARE_VERTEXPROCESSING as u32,
-            &mut settings,
-            &mut device,
-        )?;
-        let device = device.unwrap();
-        device.SetFVF(SCREEN)?;
-        device.SetRenderState(D3DRS_LIGHTING, 0)?;
-        device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32)?;
-        device.SetRenderState(D3DRS_ZENABLE, 0)?;
-        device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32)?;
-        device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE)?;
-        device.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)?;
-        device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE)?;
-        device.Clear(0, null(), D3DCLEAR_TARGET as u32, 0xff000000, 1., 0)?;
-        device.BeginScene()?;
-        device.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices.as_ptr().cast(), 28)?;
-        device.EndScene()?;
-        read_back_buffer(&device)
-    }
-}
 
 #[test]
 #[ignore = "requires physical D3D9 and D3D11 devices"]
@@ -537,4 +472,504 @@ fn hardware_shared_output() {
     renderer.detach_shared();
     drop(reader);
     renderer.resize(64, 32).unwrap();
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_device_routes_draws() {
+    use std::{
+        ptr::null,
+        time::{Duration, Instant},
+    };
+    use windows::core::{IUnknown, Interface};
+    let host = hidden_window();
+    let mut vertices = screen_vertices();
+    let reference = reference_image(host.0, &vertices).unwrap();
+    let device = common::device9(host.0).unwrap();
+    let renderer = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&device, renderer, Executor::new(7).unwrap().into()).unwrap();
+    let d = api.device();
+    let identity = d.cast::<IUnknown>().unwrap();
+    assert_eq!(identity.cast::<IDirect3DDevice9>().unwrap(), *d);
+    assert_ne!(d.as_raw(), device.as_raw());
+    assert!(d.cast::<IDirect3DDevice9Ex>().is_err());
+    begin_native(d);
+    unsafe {
+        d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices.as_ptr().cast(), 28)
+            .unwrap();
+        vertices.fill(0);
+        d.EndScene().unwrap();
+        d.Present(null(), null(), HWND::default(), null()).unwrap();
+    }
+    println!("adapter {:?} {:?}", api.totals(), api.last_error());
+    assert_eq!(api.totals().frames, 1);
+    api.close().unwrap();
+    let start = Instant::now();
+    let (mut output, progress) = loop {
+        if let Some(result) = api.finish().unwrap() {
+            break result;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(progress.rendered, 1);
+    let pixels = output.pixels().unwrap();
+    let differences = pixels
+        .iter()
+        .zip(&reference)
+        .filter(|(p, q)| p != q)
+        .count();
+    println!(
+        "standard9 compared={} differences={differences}",
+        pixels.len()
+    );
+    assert_eq!(differences, 0);
+}
+
+fn mix_native(device: &IDirect3DDevice9) -> Vec<[u8; 4]> {
+    use windows::Win32::Foundation::RECT;
+    let mut points = screen_vertices();
+    let indices = [0u16, 1, 2, 2, 3, 0];
+    begin_native(device);
+    // SAFETY: four 28-byte FVF vertices, six checked indices. Change both the
+    // input array and the scissor state to make the earlier draw observable.
+    unsafe {
+        device
+            .DrawIndexedPrimitiveUP(
+                D3DPT_TRIANGLELIST,
+                0,
+                4,
+                2,
+                indices.as_ptr().cast(),
+                D3DFMT_INDEX16,
+                points.as_ptr().cast(),
+                28,
+            )
+            .unwrap();
+        for vertex in points.chunks_exact_mut(28) {
+            vertex[16..20].copy_from_slice(&0xff5a3281u32.to_le_bytes());
+        }
+        let clip = RECT {
+            left: 60,
+            top: 0,
+            right: 128,
+            bottom: 64,
+        };
+        device.SetScissorRect(&clip).unwrap();
+        device.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        device
+            .DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+            .unwrap();
+        device.EndScene().unwrap();
+        let mut enabled = 0;
+        device
+            .GetRenderState(D3DRS_SCISSORTESTENABLE, &mut enabled)
+            .unwrap();
+        assert_eq!(enabled, 1);
+        let mut seen = RECT::default();
+        device.GetScissorRect(&mut seen).unwrap();
+        assert_eq!(seen, clip);
+    }
+    read_back_buffer(device).unwrap()
+}
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_fallback_preserves_state() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let device = common::device9(host.0).unwrap();
+    let reference = mix_native(&device);
+    unsafe {
+        device.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+    }
+    let renderer = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&device, renderer, Executor::new(2).unwrap().into()).unwrap();
+    let pixels = mix_native(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let stats = api.totals();
+    println!("fallback {stats:?} {:?}", api.last_error());
+    assert_eq!(
+        (
+            stats.frames,
+            stats.native_frames,
+            stats.accepted_draws,
+            stats.replayed_draws,
+            stats.rejected_draws
+        ),
+        (0, 1, 1, 1, 1)
+    );
+    let differences = pixels
+        .iter()
+        .zip(&reference)
+        .filter(|(p, q)| p != q)
+        .count();
+    println!(
+        "fallback compared={} differences={differences}",
+        pixels.len()
+    );
+    assert_eq!(differences, 0);
+    assert_eq!(pixels[32 * 128 + 90], [90, 50, 129, 255]);
+    assert_ne!(pixels[32 * 128 + 30], [0, 0, 0, 255]);
+    api.close().unwrap();
+}
+
+fn buffered_scene(d: &IDirect3DDevice9, usage: u32) {
+    use std::ptr::{null, null_mut};
+    let format = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+    let mut bytes = vec![0u8; 2 * 24];
+    for start in [-0.75f32, 0.125] {
+        for [u, v] in [[0f32, 0f32], [1., 0.], [1., 1.], [0., 1.]] {
+            let pos = [start + u * 0.625, 0.75 - v * 1.5, 0.25];
+            bytes.extend(
+                [
+                    pos[0].to_bits(),
+                    pos[1].to_bits(),
+                    pos[2].to_bits(),
+                    0xfff0f0f0,
+                    (u * 0.5 + 0.25).to_bits(),
+                    (v * 0.5 + 0.25).to_bits(),
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+            );
+        }
+    }
+    let indices = [0u16, 0, 0, 1, 2, 3, 3, 4, 1];
+    let colors = [0xffe42060u32, 0xff1860ea, 0xff44952b, 0xff888888];
+    // SAFETY: all CPU writes and both draw ranges fit the allocated buffers.
+    // The test uses a real nonzero stream offset, first vertex and start index.
+    unsafe {
+        let mut vb = None;
+        d.CreateVertexBuffer(
+            bytes.len() as u32,
+            usage,
+            format,
+            D3DPOOL_MANAGED,
+            &mut vb,
+            null_mut(),
+        )
+        .unwrap();
+        let vb = vb.unwrap();
+        let mut dst = null_mut();
+        vb.Lock(0, 0, &mut dst, 0).unwrap();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast(), bytes.len());
+        vb.Unlock().unwrap();
+        let mut ib = None;
+        d.CreateIndexBuffer(
+            size_of_val(&indices) as u32,
+            0,
+            D3DFMT_INDEX16,
+            D3DPOOL_MANAGED,
+            &mut ib,
+            null_mut(),
+        )
+        .unwrap();
+        let ib = ib.unwrap();
+        ib.Lock(0, 0, &mut dst, 0).unwrap();
+        std::ptr::copy_nonoverlapping(indices.as_ptr(), dst.cast(), indices.len());
+        ib.Unlock().unwrap();
+        let mut tex = None;
+        d.CreateTexture(
+            2,
+            2,
+            1,
+            0,
+            D3DFMT_A8R8G8B8,
+            D3DPOOL_MANAGED,
+            &mut tex,
+            null_mut(),
+        )
+        .unwrap();
+        let tex = tex.unwrap();
+        let mut locked = D3DLOCKED_RECT::default();
+        tex.LockRect(0, &mut locked, null(), 0).unwrap();
+        for row in 0..2 {
+            std::ptr::copy_nonoverlapping(
+                colors.as_ptr().add(2 * row),
+                locked
+                    .pBits
+                    .cast::<u8>()
+                    .add(locked.Pitch as usize * row)
+                    .cast(),
+                2,
+            );
+        }
+        tex.UnlockRect(0).unwrap();
+        begin_native(d);
+        d.SetFVF(format).unwrap();
+        d.SetStreamSource(0, &vb, 24, 24).unwrap();
+        d.SetIndices(&ib).unwrap();
+        d.SetTexture(0, &tex).unwrap();
+        d.SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR.0 as u32)
+            .unwrap();
+        d.SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR.0 as u32)
+            .unwrap();
+        for (op, a, b) in [
+            (D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_COLORARG2),
+            (D3DTSS_ALPHAOP, D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2),
+        ] {
+            d.SetTextureStageState(0, op, D3DTOP_MODULATE.0 as u32)
+                .unwrap();
+            d.SetTextureStageState(0, a, D3DTA_TEXTURE).unwrap();
+            d.SetTextureStageState(0, b, D3DTA_CURRENT).unwrap();
+        }
+        d.DrawPrimitive(D3DPT_TRIANGLEFAN, 1, 2).unwrap();
+        d.DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 4, 1, 4, 3, 2)
+            .unwrap();
+        d.EndScene().unwrap();
+    }
+}
+
+fn finish_offscreen(api: &device9::Adapter) -> Renderer {
+    use std::time::{Duration, Instant};
+    api.close().unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some((gpu, progress)) = api.finish().unwrap() {
+            assert_eq!(progress.rendered, 1);
+            return gpu;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_buffers_and_texture() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let device = common::device9(host.0).unwrap();
+    buffered_scene(&device, 0);
+    let reference = read_back_buffer(&device).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let proxy = device9::Adapter::new(&device, gpu, Executor::new(7).unwrap().into()).unwrap();
+    buffered_scene(proxy.device(), 0);
+    unsafe {
+        proxy
+            .device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let totals = proxy.totals();
+    println!("buffers {totals:?} {:?}", proxy.last_error());
+    assert_eq!((totals.frames, totals.accepted_draws), (1, 2));
+    let actual = finish_offscreen(&proxy).pixels().unwrap();
+    let count = reference.iter().filter(|p| p[..3] != [0; 3]).count();
+    let max = actual
+        .iter()
+        .flatten()
+        .zip(reference.iter().flatten())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap();
+    let diff = actual
+        .iter()
+        .zip(&reference)
+        .filter(|(p, q)| p != q)
+        .count();
+    println!("buffered colored={count} differences={diff} max={max}");
+    assert_eq!(count, 3840);
+    assert!(max <= 1);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_write_only_stays_native() {
+    let host = hidden_window();
+    let device = common::device9(host.0).unwrap();
+    buffered_scene(&device, D3DUSAGE_WRITEONLY as u32);
+    let reference = read_back_buffer(&device).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let proxy = device9::Adapter::new(&device, gpu, Executor::new(2).unwrap().into()).unwrap();
+    buffered_scene(proxy.device(), D3DUSAGE_WRITEONLY as u32);
+    let actual = read_back_buffer(proxy.device()).unwrap();
+    assert_eq!(proxy.totals().rejected_draws, 1);
+    assert_eq!(proxy.totals().accepted_draws, 0);
+    assert_eq!(actual, reference);
+    proxy.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_alternating_window() {
+    use std::{
+        ptr::{null, null_mut},
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    let host = hidden_window();
+    let points = screen_vertices();
+    let expected = reference_image(host.0, &points).unwrap();
+    let native = common::device9(host.0).unwrap();
+    let adapter = device9::Adapter::windowed(&native, Executor::new(7).unwrap().into()).unwrap();
+    let d = adapter.device();
+    let show = || unsafe { d.Present(null(), null(), HWND::default(), null()).unwrap() };
+    for _ in 0..3 {
+        begin_native(d);
+        unsafe {
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+                .unwrap();
+            d.EndScene().unwrap();
+        }
+        show();
+        let pixels = mix_native(d);
+        assert_eq!(pixels[32 * 128 + 90], [90, 50, 129, 255]);
+        show();
+        let progress = adapter.progress().unwrap();
+        assert_eq!(progress.submitted, progress.rendered);
+        unsafe { d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap() };
+    }
+    let stats = adapter.totals();
+    println!("alternating {stats:?}");
+    assert_eq!(
+        (stats.frames, stats.native_frames, stats.replayed_draws),
+        (3, 3, 3)
+    );
+    adapter.close().unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some((mut gpu, progress)) = adapter.finish().unwrap() {
+            assert_eq!(progress.rendered, 3);
+            assert_eq!(gpu.pixels().unwrap(), expected);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        unsafe {
+            PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_parallel_upload_and_reuse() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let device = common::device9(host.0).unwrap();
+    common::tiles(&device, true);
+    let expected = read_back_buffer(&device).unwrap();
+    assert_eq!(expected[36 * 128 + 12], [36, 57, 96, 255]);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let adapter = device9::Adapter::new(&device, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let d = adapter.device();
+    for (change, count) in [(false, 512), (false, 512), (true, 513)] {
+        common::tiles(d, change);
+        unsafe {
+            d.Present(null(), null(), HWND::default(), null()).unwrap();
+        }
+        let stats = adapter.totals();
+        assert_eq!(stats.uploads, count);
+        assert_eq!(stats.native_frames, 0);
+    }
+    let stats = adapter.totals();
+    println!("tile draws {stats:?}");
+    assert_eq!(stats.accepted_draws, 1536);
+    adapter.close().unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some((mut gpu, progress)) = adapter.finish().unwrap() {
+            assert_eq!(progress.completed, 3);
+            assert_eq!(progress.replaced + progress.rendered, 3);
+            let actual = gpu.pixels().unwrap();
+            assert_eq!(
+                actual.iter().zip(&expected).filter(|(p, q)| p != q).count(),
+                0
+            );
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(8));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_replay_keeps_previous_texture() {
+    use windows::core::Interface;
+    let host = hidden_window();
+    let device = common::device9(host.0).unwrap();
+    buffered_scene(&device, 0);
+    let expected = read_back_buffer(&device).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let adapter = device9::Adapter::new(&device, gpu, Executor::new(1).unwrap().into()).unwrap();
+    let d = adapter.device();
+    buffered_scene(d, 0);
+    // SAFETY: the test texture is a 2x2 managed BGRA surface. Update it after
+    // both draws, then force a native readback before presentation.
+    unsafe {
+        let tex = d
+            .GetTexture(0)
+            .unwrap()
+            .cast::<IDirect3DTexture9>()
+            .unwrap();
+        let mut map = D3DLOCKED_RECT::default();
+        tex.LockRect(0, &mut map, std::ptr::null(), 0).unwrap();
+        assert!(!map.pBits.is_null() && map.Pitch >= 8);
+        for y in 0..2 {
+            std::ptr::write_bytes(map.pBits.cast::<u8>().add(y * map.Pitch as usize), 0, 8);
+        }
+        tex.UnlockRect(0).unwrap();
+        let output = read_back_buffer(d).unwrap();
+        assert_eq!(
+            output.iter().zip(&expected).filter(|(p, q)| p != q).count(),
+            0
+        );
+        assert_eq!(
+            d.GetTexture(0)
+                .unwrap()
+                .cast::<IDirect3DTexture9>()
+                .unwrap(),
+            tex
+        );
+    }
+    assert_eq!(adapter.totals().replayed_draws, 2);
+    adapter.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_reset_reverts_to_native() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut params = D3DPRESENT_PARAMETERS::default();
+    unsafe {
+        native
+            .GetSwapChain(0)
+            .unwrap()
+            .GetPresentParameters(&mut params)
+            .unwrap();
+    }
+    let api = device9::Adapter::windowed(&native, Executor::new(1).unwrap().into()).unwrap();
+    let d = api.device();
+    let draw = || {
+        begin_native(d);
+        unsafe {
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, screen_vertices().as_ptr().cast(), 28)
+                .unwrap();
+            d.EndScene().unwrap();
+            d.Present(null(), null(), HWND::default(), null()).unwrap();
+        }
+    };
+    draw();
+    unsafe {
+        d.Reset(&mut params).unwrap();
+    }
+    draw();
+    assert_eq!((api.totals().frames, api.totals().native_frames), (1, 1));
+    api.close().unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if api.finish().unwrap().is_some() {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(8));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
