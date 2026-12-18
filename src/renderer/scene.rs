@@ -243,6 +243,7 @@ impl AlphaComparison {
 
 #[derive(Clone)]
 pub struct Draw {
+    pub(super) depth_pass: Option<super::merger::Clear<f32>>,
     pub(super) output: Option<super::merger::Binding>,
     pub(super) program: Option<super::shaders::Binding>,
     pub(super) pose: Option<std::sync::Arc<[[f32; 4]]>>,
@@ -267,6 +268,7 @@ impl Draw {
     pub fn new(mesh: Mesh) -> Self {
         Self {
             output: None,
+            depth_pass: None,
             program: None,
             pose: None,
             mesh,
@@ -297,6 +299,7 @@ impl Draw {
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
         self.mesh.matches(&next.mesh)
+            && self.depth_pass == next.depth_pass
             && self.pose.is_some() == next.pose.is_some()
             && self.output == next.output
             && match (&self.program, &next.program) {

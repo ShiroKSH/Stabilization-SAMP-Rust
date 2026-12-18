@@ -284,8 +284,9 @@ unsafe extern "system" fn Clear(
     let device = unsafe { &*this.cast::<Device>() };
     let native = &device.native;
     let eligible = ((n == 0 && rects.is_null()) || (n == 1 && !rects.is_null()))
-        && (flags & (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) as u32) != 0
-        && (flags & D3DCLEAR_ZBUFFER as u32 == 0 || depth == 1.);
+        && flags != 0
+        && flags & !((D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) as u32) == 0
+        && (flags & D3DCLEAR_ZBUFFER as u32 == 0 || (0.0..=1.0).contains(&depth));
     // SAFETY: for one rectangle the D3D9 caller supplies a readable D3DRECT
     // through the return of Clear. All other rectangle lists stay native.
     let area = (eligible && n == 1).then(|| unsafe { rects.read_unaligned() });
@@ -293,8 +294,8 @@ unsafe extern "system" fn Clear(
         (native.vtable().Clear)(native.as_raw(), n, rects, flags, color, depth, stencil)
     };
     if eligible
-        && flags == D3DCLEAR_STENCIL as u32
-        && let Some(hr) = device.stencil_pass(area, stencil, forward)
+        && flags & D3DCLEAR_TARGET as u32 == 0
+        && let Some(hr) = device.subpass(area, flags, depth, stencil, forward)
     {
         return hr;
     }
@@ -304,7 +305,7 @@ unsafe extern "system" fn Clear(
     };
     let hr = forward();
     if hr.is_ok() && eligible {
-        device.clear(color, flags, stencil, area, previous);
+        device.clear(color, flags, depth, stencil, area, previous);
     }
     hr
 }

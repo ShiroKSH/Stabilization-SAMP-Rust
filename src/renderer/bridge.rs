@@ -479,6 +479,7 @@ unsafe extern "C" fn submit(input: *const Snapshot) -> i32 {
             }
             frame.draws.push(Draw {
                 output: None,
+                depth_pass: None,
                 program: None,
                 pose: None,
                 mesh,

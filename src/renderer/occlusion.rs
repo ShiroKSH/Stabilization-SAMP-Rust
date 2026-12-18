@@ -81,9 +81,16 @@ impl Plan {
             return;
         }
         let state = |g: &Group| &frame.draws[g.state];
+        // A clear can expose previously hidden objects. Only build a
+        // hierarchy from a prefix of the last visible depth pass.
+        let last = state(groups.last().unwrap()).depth_pass;
+        let begin = groups
+            .iter()
+            .rposition(|g| state(g).depth_pass != last)
+            .map_or(0, |i| i + 1);
         // A non-monotone depth write can remove an occluder. Never use a
         // hierarchy that is older than such a write.
-        if groups
+        if groups[begin..]
             .iter()
             .any(|g| state(g).output.as_ref().is_some_and(|o| o.can_recede()))
         {
@@ -95,6 +102,7 @@ impl Plan {
         let mut writers = groups
             .iter()
             .enumerate()
+            .skip(begin)
             .filter_map(|(i, g)| depth(state(g).blend).1.then_some(i));
         let runs = if auto { writers.clone().count() / 4 } else { 1 };
         let Some(prefix) = writers.nth(runs.saturating_sub(1)) else {

@@ -321,6 +321,10 @@ impl Renderer {
             let mut last = None;
             let mut last_raster = None;
             let mut last_clear = None;
+            let mut last_depth = merger::Clear {
+                after: 0,
+                value: 1.0,
+            };
             let mut last_detail = None;
             let mut last_program = None;
             let mut last_animated = false;
@@ -335,8 +339,14 @@ impl Renderer {
                         Some((last_writer, pass, camera))
                     });
             for (index, batch) in self.commands.groups.iter().enumerate() {
-                let indirect = self.occlusion.draw(ctx, &self.target, index);
                 let item = &frame.draws[batch.state];
+                if let Some(stamp) = item.depth_pass
+                    && stamp != last_depth
+                {
+                    self.target.clear_depth(ctx, stamp.value);
+                    last_depth = stamp;
+                }
+                let indirect = self.occlusion.draw(ctx, &self.target, index);
                 let mesh = &item.mesh.0;
                 let image = &item.texture.as_ref().unwrap_or(&self.white).0.view;
                 let detail = item.detail.as_ref();

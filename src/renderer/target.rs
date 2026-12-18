@@ -178,7 +178,14 @@ impl Target {
             ctx.OMSetRenderTargets(Some(&[Some(self.view.clone())]), &self.depth);
             ctx.RSSetViewports(Some(&[viewport]));
             ctx.ClearRenderTargetView(&self.view, clear);
-            ctx.ClearDepthStencilView(&self.depth, D3D11_CLEAR_DEPTH.0, 1., 0);
+        }
+        self.clear_depth(ctx, 1.);
+    }
+
+    pub fn clear_depth(&self, ctx: &ID3D11DeviceContext, depth: f32) {
+        // SAFETY: this view belongs to the active target. Preserve stencil.
+        unsafe {
+            ctx.ClearDepthStencilView(&self.depth, D3D11_CLEAR_DEPTH.0, depth, 0);
         }
     }
 

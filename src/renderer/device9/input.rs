@@ -469,6 +469,7 @@ impl Material {
         detail: Option<Texture>,
     ) -> Draw {
         let mut draw = Draw::new(mesh);
+        draw.depth_pass = self.depth;
         draw.output = self.output.clone();
         draw.program = self.program.clone();
         draw.world = self.clip_matrix(extent);

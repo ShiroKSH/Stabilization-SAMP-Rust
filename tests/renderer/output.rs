@@ -447,6 +447,67 @@ fn hardware_ordinary_shader_depth() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_same_draw_across_depth_reset() {
+    for width in [128, 64] {
+        let host = hidden_window();
+        let native = common::device9(host.0).unwrap();
+        let paint = |d: &IDirect3DDevice9| {
+            begin(d, 0);
+            let area = D3DRECT {
+                x1: 0,
+                y1: 0,
+                x2: width,
+                y2: 64,
+            };
+            unsafe {
+                d.SetRenderState(D3DRS_ZFUNC, D3DCMP_LESS.0 as u32).unwrap();
+                d.SetRenderState(D3DRS_ALPHABLENDENABLE, 1).unwrap();
+                d.SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE.0 as u32)
+                    .unwrap();
+                d.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE.0 as u32)
+                    .unwrap();
+                rect(d, 0, 128, 0.5, 0xff2a1832, false);
+                d.Clear(1, &area, D3DCLEAR_ZBUFFER as u32, 0, 1., 0)
+                    .unwrap();
+                rect(d, 0, 128, 0.5, 0xff2a1832, false);
+                d.EndScene().unwrap();
+            }
+        };
+        paint(&native);
+        let reference = read_back_buffer(&native).unwrap();
+        assert_eq!(
+            &reference[12][..3],
+            &[0x23 + 2 * 0x2a, 0x45 + 2 * 0x18, 0x67 + 2 * 0x32]
+        );
+        assert_eq!(reference[12] == reference[106], width == 128);
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        paint(api.device());
+        let actual = if width == 128 {
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap();
+            }
+            let t = api.totals();
+            assert_eq!(
+                (t.frames, t.accepted_draws, t.replayed_draws, t.uploads),
+                (1, 2, 0, 1)
+            );
+            finish_offscreen(&api).pixels().unwrap()
+        } else {
+            let t = api.totals();
+            assert_eq!((t.frames, t.accepted_draws, t.replayed_draws), (0, 1, 1));
+            let pixels = read_back_buffer(api.device()).unwrap();
+            api.close().unwrap();
+            pixels
+        };
+        assert!(reference == actual);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_shader_loops_restore_previous_draws() {
     let host = hidden_window();
     let native = common::device9(host.0).unwrap();
@@ -667,5 +728,71 @@ fn hardware_ordinary_pose_four_bones_reuses_mesh_outside_original_bounds() {
             actual.len()
         );
         assert_eq!(diff, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_layered_depth_clears_and_native_tail() {
+    for (count, mode) in [
+        (1, D3DMULTISAMPLE_NONE),
+        (2, D3DMULTISAMPLE_2_SAMPLES),
+        (4, D3DMULTISAMPLE_4_SAMPLES),
+    ] {
+        for tail in [false, true] {
+            let host = hidden_window();
+            let native = common::device9_mode(host.0, [128, 64], mode).unwrap();
+            common::stencil::layers(&native, mode, tail);
+            let expected = read_back_buffer(&native).unwrap();
+            assert_eq!(expected[8], [0, 0, 0, 255]);
+            assert_eq!(expected[24], [0, 255, 0, 255]);
+            assert_eq!(expected[40], [0, 0, 255, 255]);
+            assert_eq!(expected[72], [255, 0, 0, 255]);
+            assert!(expected[88][0] > 120 && expected[88][2] > 120);
+            assert_eq!(
+                expected[104],
+                if tail {
+                    [0x8a, 0x61, 0x2a, 255]
+                } else {
+                    [255, 0, 0, 255]
+                }
+            );
+            assert_eq!(expected[120], [0x13, 7, 0x49, 255]);
+            let mut gpu = Renderer::with_samples(Driver::Hardware, 128, 64, count).unwrap();
+            gpu.set_occlusion(Occlusion::On);
+            let api =
+                device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+            common::stencil::layers(api.device(), mode, tail);
+            let actual = if tail {
+                let pixels = read_back_buffer(api.device()).unwrap();
+                api.close().unwrap();
+                pixels
+            } else {
+                unsafe {
+                    api.device()
+                        .Present(null(), null(), HWND::default(), null())
+                        .unwrap();
+                }
+                finish_offscreen(&api).pixels().unwrap()
+            };
+            let t = api.totals();
+            let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+            println!(
+                "layers samples={count} tail={tail} pixels={} differences={diff} {t:?} {:?}",
+                actual.len(),
+                api.last_error()
+            );
+            assert_eq!(
+                (
+                    t.frames,
+                    t.accepted_draws,
+                    t.replayed_draws,
+                    t.rejected_draws
+                ),
+                (u64::from(!tail), 7, 7 * u64::from(tail), 0)
+            );
+            assert_eq!(actual.len(), 8192);
+            assert_eq!(diff, 0);
+        }
     }
 }

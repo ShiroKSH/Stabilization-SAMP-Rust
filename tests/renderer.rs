@@ -1278,9 +1278,9 @@ fn hardware_ordinary_split_clears_require_complete_colour() {
         let api = device9::Adapter::new(&native, gpu, pool.clone()).unwrap();
         let d = api.device();
         draw(d);
-        let translated = width == 128 && !between;
+        let translated = width == 128;
+        assert_eq!(api.totals().replayed_draws, 0);
         if !translated {
-            assert_eq!(api.totals().replayed_draws, u64::from(between));
             assert!(read_back_buffer(&native).unwrap() == expected);
         }
         unsafe {
@@ -1298,6 +1298,7 @@ fn hardware_ordinary_split_clears_require_complete_colour() {
             api.last_error()
         );
         if translated {
+            assert_eq!(t.accepted_draws, 1 + u64::from(between));
             assert!(finish_offscreen(&api).pixels().unwrap() == expected);
         } else {
             api.close().unwrap();

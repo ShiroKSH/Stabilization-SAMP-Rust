@@ -96,3 +96,70 @@ pub fn volume(d: &IDirect3DDevice9, mode: D3DMULTISAMPLE_TYPE) {
         d.EndScene().unwrap();
     }
 }
+
+// Reset depth between layers without clearing existing color. A native
+// consumer after the final clear must see that clear even without a packet.
+pub fn layers(d: &IDirect3DDevice9, mode: D3DMULTISAMPLE_TYPE, native_tail: bool) {
+    attach(d, mode);
+    begin_native(d);
+    let set = |key, value| unsafe { d.SetRenderState(key, value).unwrap() };
+    let both = (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) as u32;
+    let z = D3DCLEAR_ZBUFFER as u32;
+    unsafe {
+        d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+        d.Clear(0, null(), both, 0, 0.5, 6).unwrap();
+    }
+    set(D3DRS_ZENABLE, 1);
+    set(D3DRS_ZWRITEENABLE, 1);
+    set(D3DRS_ZFUNC, D3DCMP_LESSEQUAL.0 as u32);
+    set(D3DRS_ALPHABLENDENABLE, 0);
+    set(D3DRS_STENCILENABLE, 0);
+    rect(d, 0, 128, 0.75, 0xffffff00, false);
+    rect(d, 16, 128, 0.125, 0xffff0000, false);
+    let area = D3DRECT {
+        x1: 0,
+        y1: 0,
+        x2: 128,
+        y2: 64,
+    };
+    unsafe {
+        d.Clear(1, &area, z, 0, 0.875, 0).unwrap();
+    }
+    set(D3DRS_STENCILENABLE, 1);
+    set(D3DRS_STENCILFUNC, D3DCMP_EQUAL.0 as u32);
+    set(D3DRS_STENCILREF, 6);
+    rect(d, 16, 64, 0.75, 0xff00ff00, false);
+    unsafe {
+        d.Clear(0, null(), both, 0, 0.875, 1).unwrap();
+    }
+    set(D3DRS_STENCILREF, 1);
+    rect(d, 32, 48, 0.8125, 0xff0000ff, false);
+    set(D3DRS_STENCILENABLE, 0);
+    unsafe {
+        d.Clear(0, null(), z, 0, 0.25, 0).unwrap();
+    }
+    rect(d, 0, 128, 0.5, 0xffffffff, false);
+    unsafe {
+        d.Clear(0, null(), z, 0, 1., 0).unwrap();
+    }
+    set(D3DRS_ALPHABLENDENABLE, 1);
+    set(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA.0 as u32);
+    set(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32);
+    rect(d, 80, 96, 0.75, 0x800000ff, false);
+    set(D3DRS_ALPHABLENDENABLE, 0);
+    rect(d, 112, 128, 0.875, 0xff130749, false);
+    if native_tail {
+        unsafe {
+            d.Clear(0, null(), both, 0, 0.375, 9).unwrap();
+            let _target = d.GetRenderTarget(0).unwrap();
+        }
+        set(D3DRS_STENCILENABLE, 1);
+        set(D3DRS_STENCILREF, 9);
+        rect(d, 96, 112, 0.25, 0xff8a612a, false);
+        rect(d, 112, 128, 0.5, 0xffffffff, false);
+        set(D3DRS_STENCILENABLE, 0);
+    }
+    unsafe {
+        d.EndScene().unwrap();
+    }
+}

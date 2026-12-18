@@ -62,7 +62,7 @@ struct Batch {
     mouse: Option<super::camera::Sample>,
     clear: Option<[f32; 4]>,
     filtering: Anisotropy,
-    depth: bool,
+    depth: Option<Clear<f32>>,
     stencil: Option<Clear>,
     packets: Vec<Packet>,
     state_blocks: usize,
@@ -483,13 +483,16 @@ impl State {
             }
             let answer = (|| -> Result<()> {
                 let mut images = HashMap::new();
-                // Clear already ran on D3D9. Rewind only if a draw needs an
-                // earlier stencil value. Preserve the final clear for the caller.
-                let mut active = batch.stencil;
-                let mut reset = |stamp: Option<Clear>| -> Result<()> {
-                    if let Some(stamp) = stamp
-                        && Some(stamp) != active
-                    {
+                // Clear calls already reached D3D9. Restore depth and stencil
+                // independently, including a final clear with no consumer.
+                let mut active_depth = batch.depth;
+                let mut active_stencil = batch.stencil;
+                let mut reset = |z: Option<Clear<f32>>, s: Option<Clear>| -> Result<()> {
+                    let z = z.filter(|stamp| Some(*stamp) != active_depth);
+                    let s = s.filter(|stamp| Some(*stamp) != active_stencil);
+                    if z.is_some() || s.is_some() {
+                        let flags = (if z.is_some() { D3DCLEAR_ZBUFFER } else { 0 })
+                            | (if s.is_some() { D3DCLEAR_STENCIL } else { 0 });
                         d.SetViewport(&D3DVIEWPORT9 {
                             Width: self.size[0],
                             Height: self.size[1],
@@ -500,23 +503,26 @@ impl State {
                         d.Clear(
                             0,
                             std::ptr::null(),
-                            D3DCLEAR_STENCIL as u32,
+                            flags as u32,
                             0,
-                            1.,
-                            u32::from(stamp.value),
+                            z.map_or(1., |stamp| stamp.value),
+                            s.map_or(0, |stamp| u32::from(stamp.value)),
                         )?;
-                        active = Some(stamp);
+                        active_depth = z.or(active_depth);
+                        active_stencil = s.or(active_stencil);
                     }
                     Ok(())
                 };
                 for packet in &batch.packets {
-                    // A change of stencil pass also starts a fresh state block
-                    // which restores the packet's viewport and scissor.
-                    reset(packet.material.output.as_ref().and_then(|b| b.initial))?;
+                    // Pass changes start a state block restoring viewport and scissor.
+                    reset(
+                        packet.material.depth,
+                        packet.material.output.as_ref().and_then(|b| b.initial),
+                    )?;
                     packet.replay(d, &mut images)?;
                     self.totals.replayed_draws += 1;
                 }
-                reset(batch.stencil)
+                reset(batch.depth, batch.stencil)
             })();
             let restored = current.Apply();
             let ended = if !self.scene { d.EndScene() } else { Ok(()) };
@@ -588,10 +594,12 @@ impl Device {
                 .is_ok_and(|area| area.is_none_or(|r| r == [0, 0, w, h]))
     }
 
-    fn stencil_pass(
+    fn subpass(
         &self,
         area: Option<D3DRECT>,
-        value: u32,
+        flags: u32,
+        depth: f32,
+        stencil: u32,
         clear: impl FnOnce() -> windows::core::HRESULT,
     ) -> Option<windows::core::HRESULT> {
         let mut state = self.borrow().ok()?;
@@ -599,11 +607,26 @@ impl Device {
         if count == 0 || !self.full_clear(&state, area) {
             return None;
         }
-        let stamp = merger::stencil_clear(&self.native, state.size, state.samples, value, count)?;
+        let has_stencil = flags & D3DCLEAR_STENCIL as u32 != 0;
+        if !merger::matching_depth(&self.native, state.size, state.samples, has_stencil) {
+            return None;
+        }
         let batch = state.batch.as_mut()?;
         let hr = clear();
         if hr.is_ok() {
-            batch.stencil = Some(stamp);
+            self.replay_changed.store(true, Relaxed);
+            if flags & D3DCLEAR_ZBUFFER as u32 != 0 {
+                batch.depth = Some(Clear {
+                    after: count,
+                    value: depth,
+                });
+            }
+            if has_stencil {
+                batch.stencil = Some(Clear {
+                    after: count,
+                    value: stencil as u8,
+                });
+            }
         }
         Some(hr)
     }
@@ -620,6 +643,7 @@ impl Device {
         &self,
         color: u32,
         flags: u32,
+        depth: f32,
         stencil: u32,
         area: Option<D3DRECT>,
         previous: Option<Batch>,
@@ -653,7 +677,7 @@ impl Device {
             mouse: None,
             filtering: Anisotropy::Off,
             clear: None,
-            depth: false,
+            depth: None,
             stencil: None,
             packets: Vec::new(),
             state_blocks: 0,
@@ -663,10 +687,23 @@ impl Device {
         });
         // A depth-only clear cannot start an independent colour frame. Merge
         // full clears only until the first draw or a native target barrier.
-        batch.depth |= flags & D3DCLEAR_ZBUFFER as u32 != 0;
+        if flags & D3DCLEAR_ZBUFFER as u32 != 0 {
+            if depth != 1.
+                && !merger::matching_depth(&self.native, state.size, state.samples, false)
+            {
+                return;
+            }
+            batch.depth = Some(Clear {
+                after: 0,
+                value: depth,
+            });
+        }
         if flags & D3DCLEAR_STENCIL as u32 != 0 {
-            batch.stencil =
-                merger::stencil_clear(&self.native, state.size, state.samples, stencil, 0);
+            batch.stencil = merger::matching_depth(&self.native, state.size, state.samples, true)
+                .then_some(Clear {
+                    after: 0,
+                    value: stencil as u8,
+                });
         }
         if flags & D3DCLEAR_TARGET as u32 != 0 {
             batch.clear = Some([r, g, b, a].map(|x| f32::from(x) / 255.));

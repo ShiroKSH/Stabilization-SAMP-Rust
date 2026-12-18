@@ -8,37 +8,37 @@ use windows::Win32::Graphics::{Direct3D9::*, Direct3D11::*};
 use windows::core::Result;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Clear {
+pub(super) struct Clear<T = u8> {
     // Two clears with the same value still separate writes from later reads.
     pub after: usize,
-    pub value: u8,
+    pub value: T,
 }
 
-pub(super) fn stencil_clear(
+pub(super) fn matching_depth(
     d: &IDirect3DDevice9,
     size: [u32; 2],
     samples: u32,
-    value: u32,
-    after: usize,
-) -> Option<Clear> {
+    stencil: bool,
+) -> bool {
     let mut desc = D3DSURFACE_DESC::default();
     // SAFETY: query only the current attachment on its owning device thread.
-    unsafe {
-        d.GetDepthStencilSurface().ok()?.GetDesc(&mut desc).ok()?;
+    if unsafe {
+        d.GetDepthStencilSurface()
+            .and_then(|surface| surface.GetDesc(&mut desc))
+    }
+    .is_err()
+    {
+        return false;
     }
     let count = if desc.MultiSampleType == D3DMULTISAMPLE_NONE {
         1
     } else {
         desc.MultiSampleType.0 as u32
     };
-    (desc.Format == D3DFMT_D24S8
+    (desc.Format == D3DFMT_D24S8 || (!stencil && desc.Format == D3DFMT_D24X8))
         && [desc.Width, desc.Height] == size
         && count == samples
-        && desc.MultiSampleQuality == 0)
-        .then_some(Clear {
-            after,
-            value: value as u8,
-        })
+        && desc.MultiSampleQuality == 0
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]

@@ -201,6 +201,7 @@ enum Scene {
     Dense,
     Perspective,
     Stencil,
+    DepthLayers,
     ShaderDepth,
     Palette,
     Effect(u32),
@@ -226,6 +227,14 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::DepthLayers => {
+            common::stencil::layers(
+                &native,
+                windows::Win32::Graphics::Direct3D9::D3DMULTISAMPLE_NONE,
+                false,
+            );
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Palette => {
             common::palette::draw(&native, true, false);
             common::read_back_buffer(&native).unwrap()
@@ -326,6 +335,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             scene,
             Scene::Lights
                 | Scene::Stencil
+                | Scene::DepthLayers
                 | Scene::ShaderDepth
                 | Scene::Palette
                 | Scene::Effect(_)
@@ -362,6 +372,13 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                     true,
                 );
                 ("shader_depth", 5, 4)
+            } else if matches!(scene, Scene::DepthLayers) {
+                common::stencil::layers(
+                    &d,
+                    windows::Win32::Graphics::Direct3D9::D3DMULTISAMPLE_NONE,
+                    false,
+                );
+                ("depth_layers", 7, 7)
             } else if matches!(scene, Scene::Stencil) {
                 common::stencil::volume(
                     &d,
@@ -548,6 +565,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Dense,
                 Scene::Perspective,
                 Scene::Stencil,
+                Scene::DepthLayers,
                 Scene::ShaderDepth,
                 Scene::Palette,
                 Scene::Effect(0),

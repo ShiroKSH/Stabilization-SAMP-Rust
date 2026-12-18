@@ -12,6 +12,7 @@ use windows::core::{IUnknown, Interface, Result};
 use windows_numerics::Matrix4x4;
 
 pub(super) struct Material {
+    pub depth: Option<super::super::merger::Clear<f32>>,
     pub output: Option<super::super::merger::Binding>,
     pub program: Option<super::super::shaders::Binding>,
     pub channels: super::super::d3d9::Channels,
@@ -54,6 +55,13 @@ impl Layer {
 }
 impl Batch {
     pub(super) fn projection(&self, extent: [u32; 2], all_tested: bool) -> Option<Matrix> {
+        // A later pass may use a different camera and leave gaps in its depth.
+        if self
+            .depth
+            .is_some_and(|stamp| stamp.after != 0 || stamp.value != 1.)
+        {
+            return None;
+        }
         let mut common = None;
         for packet in &self.packets {
             let m = &packet.material;
@@ -492,6 +500,7 @@ impl Material {
     // Check the state actually read for this draw before sharing a snapshot.
     pub fn same_pose_state(&self, previous: &Self) -> bool {
         self.skin == previous.skin
+            && self.depth == previous.depth
             && self.output == previous.output
             && match (&self.program, &previous.program) {
                 (Some(a), Some(b)) => a.same(b),
@@ -599,7 +608,7 @@ impl Material {
         let z = get(D3DRS_ZENABLE)?;
         let alpha = get(D3DRS_ALPHABLENDENABLE)? != 0;
         if z != 0
-            && (!batch.depth
+            && (batch.depth.is_none()
                 || z != 1
                 || get(D3DRS_DEPTHBIAS)? != 0
                 || get(D3DRS_SLOPESCALEDEPTHBIAS)? != 0)
@@ -719,6 +728,7 @@ impl Material {
         Ok(Self {
             output: None,
             program,
+            depth: batch.depth,
             skin,
             channels: input.channels,
             fvf,
