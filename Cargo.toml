@@ -12,6 +12,10 @@ description = "Parallel geometry processing and frame diagnostics for SA-MP on W
 name = "samp_stabilizer"
 crate-type = ["cdylib", "rlib"]
 
+[[example]]
+name = "measure"
+test = true
+
 [dependencies]
 windows-core = "=0.62.2"
 windows-numerics = "=0.3.1"

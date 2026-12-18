@@ -6,21 +6,49 @@ use samp_stabilizer::{
 };
 use std::hint::black_box;
 use std::time::{Duration, Instant};
-fn measure(mut run: impl FnMut() -> Report, period: u64) -> (f64, f64, Report) {
+
+#[derive(Default)]
+struct Totals {
+    items: u64,
+    offloaded: u64,
+    cpu_mask: usize,
+    peak: u32,
+}
+impl Totals {
+    fn add(&mut self, r: Report) {
+        self.cpu_mask |= r.cpu_mask;
+        self.peak = self.peak.max(r.peak);
+        self.offloaded += r.offloaded as u64;
+        self.items += r.items as u64;
+    }
+}
+
+#[test]
+fn counts_more_than_four_billion_vectors_on_x86() {
+    let mut total = Totals::default();
+    for _ in 0..16385 {
+        total.add(Report {
+            items: 262144,
+            offloaded: 229376,
+            ..Default::default()
+        });
+    }
+    assert_eq!(total.items, (1u64 << 32) + 262144);
+    assert_eq!(total.offloaded * 8, total.items * 7);
+}
+
+fn measure(mut run: impl FnMut() -> Report, period: u64) -> (f64, f64, Totals) {
     for _ in 0..10 {
         black_box(run());
     }
-    let mut acc = Report::default();
+    let mut acc = Totals::default();
     let mut iterations = 0;
     let mut meter = ProcessMeter::start();
     let start = Instant::now();
     loop {
         let r = black_box(run());
         iterations += 1;
-        acc.cpu_mask |= r.cpu_mask;
-        acc.peak = acc.peak.max(r.peak);
-        acc.offloaded += r.offloaded;
-        acc.items += r.items;
+        acc.add(r);
         if iterations % 8 == 0 && start.elapsed() >= Duration::from_millis(period) {
             break;
         }
@@ -66,16 +94,16 @@ fn spaced(pool: &Executor, m: &Axes) {
     }
 }
 
-fn bursts(pool: &Executor, m: &Axes) {
+fn bursts(pool: &Executor, m: &Axes, cutoff: usize) {
     println!(
         "points calls serial_us adaptive_us p95_serial p95_adaptive parallel_calls helpers% cpus"
     );
-    for n in [16384, 32768] {
+    for n in [8192, 12288, 16384, 32768] {
         let input: Vec<_> = (0..n).map(|i| [i as f32, -(i as f32), 0.5]).collect();
         let mut a = vec![[0.; 3]; n];
         let mut b = a.clone();
         let mut series = Series::new();
-        for count in [1, 4, 8, 12, 16, 32, 64] {
+        for count in [1, 4, 8, 12, 16, 32, 64, 128, 256] {
             let mut pairs = [[0u64; 2]; 40];
             let mut offloaded = 0;
             let mut mask = 0;
@@ -88,7 +116,7 @@ fn bursts(pool: &Executor, m: &Axes) {
                     let start = Instant::now();
                     for _ in 0..count {
                         let r =
-                            series.run(n, 65536, if kind == 0 { 0 } else { 16384 }, |threshold| {
+                            series.run(n, 65536, if kind == 0 { 0 } else { cutoff }, |threshold| {
                                 pool.transform(black_box(m), Kind::Position, &input, out, threshold)
                             });
                         if r.scheduled {
@@ -140,7 +168,11 @@ fn main() {
         return spaced(&pool, &m);
     }
     if std::env::args().nth(1).as_deref() == Some("--bursts") {
-        return bursts(&pool, &m);
+        return bursts(
+            &pool,
+            &m,
+            samp_stabilizer::settings::Settings::default().burst_batch,
+        );
     }
     println!("  points   serial_us    pool_us    ratio    CPUs    peak    helpers%  mean_cores");
     for n in [

@@ -15,7 +15,7 @@ pub struct Series {
     end: Option<Instant>,
     consecutive: u8,
     elements: usize,
-    recent_long_run: bool,
+    previous_elements: usize,
 }
 
 impl Series {
@@ -24,23 +24,27 @@ impl Series {
             end: None,
             consecutive: 0,
             elements: 0,
-            recent_long_run: false,
+            previous_elements: 0,
         }
     }
     fn advance(&mut self, now: Instant, count: usize) -> bool {
-        const LONG_RUN: usize = 524288;
+        // Smaller batches need a longer series to offset the first wake-up.
+        let minimum = if count < 12288 { 1048576 } else { 524288 };
         if let Some(end) = self.end {
             let gap = now.saturating_duration_since(end);
             if gap > Duration::from_micros(2) {
-                self.recent_long_run =
-                    gap <= Duration::from_millis(100) && self.elements >= LONG_RUN;
+                self.previous_elements = if gap <= Duration::from_millis(100) {
+                    self.elements
+                } else {
+                    0
+                };
                 self.consecutive = 0;
                 self.elements = 0;
             }
         }
         self.consecutive = self.consecutive.saturating_add(1);
         self.elements = self.elements.saturating_add(count);
-        self.consecutive > 8 && (self.recent_long_run || self.elements > LONG_RUN)
+        self.consecutive > 8 && (self.previous_elements >= minimum || self.elements > minimum)
     }
 
     /// Apply the lower threshold only to sustained runs of eligible arrays.
@@ -63,6 +67,28 @@ impl Series {
         let output = run(threshold);
         self.end = Some(Instant::now());
         output
+    }
+}
+
+#[test]
+fn small_series_need_more_work_before_waking_the_pool() {
+    let mut series = Series::new();
+    let mut now = Instant::now();
+    for (n, length, first) in [
+        (8192, 64, 129),
+        (8192, 129, 129),
+        (8192, 64, 9),
+        (8192, 64, 129),
+        (12288, 16, 9),
+        (12288, 48, 43),
+        (8192, 64, 129),
+    ] {
+        for i in 1..=length {
+            assert_eq!(series.advance(now, n), i >= first);
+            series.end = Some(now);
+            now += Duration::from_micros(1);
+        }
+        now += Duration::from_millis(4);
     }
 }
 
@@ -215,8 +241,10 @@ impl Executor {
             transform,
             kind,
         };
+        // Avoid spending most of a short AVX2 batch claiming new ranges.
+        let grain = if n >= 8192 { 1024 } else { 128 };
         // SAFETY: the range kernel does not unwind or retain pointers.
-        unsafe { self.dispatch(n, threshold, tile, std::ptr::from_ref(&b).cast()) }
+        unsafe { self.dispatch_tiled(n, threshold, grain, tile, std::ptr::from_ref(&b).cast()) }
     }
 }
 

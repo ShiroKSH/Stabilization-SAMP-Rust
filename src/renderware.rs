@@ -80,30 +80,33 @@ impl Engine {
             }))
         };
         let count = n as usize;
-        if count < self.cutoff && (self.burst == 0 || count < self.burst) {
-            // SAFETY: the same accepted buffers remain owned by this caller.
-            unsafe { crate::geometry::local(frame, which, src, dst, count) };
-            self.stats.local(count as u32);
-            return dst;
-        }
-        let calculate = |threshold| unsafe {
-            self.pool
-                .raw_transform(frame, which, src, dst, count, threshold)
+        let calculate = |threshold| {
+            // SAFETY: both paths complete before the engine reuses either buffer.
+            if count < threshold {
+                unsafe { crate::geometry::local(frame, which, src, dst, count) };
+                self.stats.local(count as u32);
+                false
+            } else {
+                let report = unsafe {
+                    self.pool
+                        .raw_transform(frame, which, src, dst, count, threshold)
+                };
+                self.stats.record(report);
+                report.scheduled
+            }
         };
-        let result = if self.burst != 0 && (self.burst..self.cutoff).contains(&count) {
+        if self.burst != 0 && (self.burst..self.cutoff).contains(&count) {
             SERIES.with(|slot| {
                 let mut history = slot.get();
-                let r = history.run(count, self.cutoff, self.burst, calculate);
+                let scheduled = history.run(count, self.cutoff, self.burst, calculate);
                 slot.set(history);
-                if r.scheduled {
+                if scheduled {
                     self.stats.burst();
                 }
-                r
-            })
+            });
         } else {
-            calculate(self.cutoff)
-        };
-        self.stats.record(result);
+            calculate(self.cutoff);
+        }
         dst
     }
 }
@@ -237,43 +240,48 @@ mod tests {
         if !is_x86_feature_detected!("avx2") {
             return;
         }
-        let engine = Engine {
-            pool: Executor::new(7).unwrap().into(),
-            cutoff: 65536,
-            burst: 16384,
-            fallback: [original as Native; 2],
-            stats: Default::default(),
-        };
-        let matrix = [
-            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 4., 5., 6., 0.,
-        ];
-        let input = vec![[1., 2., 3.]; 16384];
-        let mut output = vec![[0.; 3]; input.len()];
-        let mut draw = || unsafe {
-            engine.process(
-                Kind::Position,
-                output.as_mut_ptr(),
-                input.as_ptr(),
-                input.len() as i32,
-                matrix.as_ptr(),
-            )
-        };
-        SERIES.set(Series::new());
-        for _ in 0..96 {
+        for (size, calls, warmup) in [(8192, 256, 128), (12288, 128, 42), (16384, 96, 32)] {
+            let engine = Engine {
+                pool: Executor::new(7).unwrap().into(),
+                cutoff: 65536,
+                burst: 8192,
+                fallback: [original as Native; 2],
+                stats: Default::default(),
+            };
+            let matrix = [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 4., 5., 6., 0.,
+            ];
+            let input = vec![[1., 2., 3.]; size];
+            let mut output = vec![[0.; 3]; input.len()];
+            let mut draw = || unsafe {
+                engine.process(
+                    Kind::Position,
+                    output.as_mut_ptr(),
+                    input.as_ptr(),
+                    input.len() as i32,
+                    matrix.as_ptr(),
+                )
+            };
+            SERIES.set(Series::new());
+            for _ in 0..calls {
+                draw();
+            }
+            let work = engine.stats.sample();
+            println!("repeated RenderWare {work}");
+            assert_eq!(work.points, calls);
+            assert_eq!(work.parallel, work.bursts);
+            assert!(work.parallel <= calls - warmup);
+            assert_eq!(work.elements + work.local, u64::from(calls) * size as u64);
+            assert!(work.helpers <= work.elements);
+            std::thread::sleep(std::time::Duration::from_millis(4));
             draw();
+            let cold = engine.stats.sample();
+            assert_eq!(
+                (cold.bursts, cold.parallel, cold.local),
+                (0, 0, size as u64)
+            );
+            assert!(output.iter().all(|v| *v == [5., 7., 9.]));
         }
-        let work = engine.stats.sample();
-        println!("repeated RenderWare {work}");
-        assert_eq!(work.points, 96);
-        assert_eq!(work.parallel, work.bursts);
-        assert!(work.parallel <= 64);
-        assert_eq!(work.elements + work.local, 96 * 16384);
-        assert!(work.helpers <= work.elements);
-        std::thread::sleep(std::time::Duration::from_millis(4));
-        draw();
-        let cold = engine.stats.sample();
-        assert_eq!((cold.bursts, cold.parallel, cold.local), (0, 0, 16384));
-        assert!(output.iter().all(|v| *v == [5., 7., 9.]));
     }
 
     #[test]

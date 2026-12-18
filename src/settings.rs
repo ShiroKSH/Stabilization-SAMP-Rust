@@ -24,7 +24,7 @@ impl Default for Settings {
             threads: 0,
             expand: true,
             batch: 65536,
-            burst_batch: 16384,
+            burst_batch: 8192,
             log_seconds: 5,
             windowed_d3d9: false,
             adaptive_filtering: false,
@@ -74,7 +74,7 @@ impl Settings {
                 "threads" if n <= 32 => result.threads = n,
                 "expandsinglecpu" if n <= 1 => result.expand = n == 1,
                 "minbatch" if (512..=4194304).contains(&n) => result.batch = n as usize,
-                "burstbatch" if n == 0 || (16384..=4194304).contains(&n) => {
+                "burstbatch" if n == 0 || (8192..=4194304).contains(&n) => {
                     result.burst_batch = n as usize
                 }
                 "logseconds" if n <= 600 => result.log_seconds = n,
@@ -147,7 +147,7 @@ fn factory_settings_and_bounds() {
         "LateMouse=5001",
         "Enabled=-1",
         "MinBatch=0",
-        "BurstBatch=16383",
+        "BurstBatch=8191",
         "BurstBatch=4194305",
         "Threads=400",
         "LogSeconds=700",
