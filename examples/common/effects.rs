@@ -102,13 +102,19 @@ fn texture(d: &IDirect3DDevice9, shift: u32) -> IDirect3DTexture9 {
 pub struct Effect {
     vertex: Option<IDirect3DVertexShader9>,
     matrix: bool,
-    pixel: IDirect3DPixelShader9,
+    pixel: Option<IDirect3DPixelShader9>,
     images: [IDirect3DTexture9; 2],
 }
 impl Effect {
     /// 0 uses fixed vertices and ps_2_0. 2 and 3 use matching shader pairs.
     /// 11 through 14 use the original fixed-length pixel instruction format.
+    /// 101 and 102 leave texture operations on the fixed pixel path.
     pub fn new(device: &IDirect3DDevice9, version: u32) -> Self {
+        if matches!(version, 101 | 102) {
+            let mut effect = Self::new(device, version - 100);
+            effect.pixel = None;
+            return effect;
+        }
         if version == 1 {
             // vs_1_1, dcl position/colour/UV, m4x4 oPos,v0,c4, pass colour and UV.
             let words = [
@@ -159,7 +165,7 @@ impl Effect {
             return Self {
                 vertex: None,
                 matrix: false,
-                pixel: unsafe { device.CreatePixelShader(words.as_ptr()).unwrap() },
+                pixel: Some(unsafe { device.CreatePixelShader(words.as_ptr()).unwrap() }),
                 images: [texture(device, 16), texture(device, 8)],
             };
         }
@@ -186,7 +192,7 @@ impl Effect {
             Self {
                 vertex: v.map(|v| device.CreateVertexShader(v.as_ptr()).unwrap()),
                 matrix: false,
-                pixel: device.CreatePixelShader(p.as_ptr()).unwrap(),
+                pixel: Some(device.CreatePixelShader(p.as_ptr()).unwrap()),
                 images: [texture(device, 16), texture(device, 8)],
             }
         }
@@ -200,7 +206,23 @@ impl Effect {
                 d.SetTexture(i as u32, image).unwrap();
             }
             d.SetVertexShader(self.vertex.as_ref()).unwrap();
-            d.SetPixelShader(&self.pixel).unwrap();
+            d.SetPixelShader(self.pixel.as_ref()).unwrap();
+            if self.pixel.is_none() {
+                d.SetTexture(1, None).unwrap();
+                for (i, a, b) in [
+                    (0, D3DTA_TEXTURE, D3DTA_DIFFUSE),
+                    (1, D3DTA_CURRENT, D3DTA_TFACTOR),
+                ] {
+                    d.SetTextureStageState(i, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
+                        .unwrap();
+                    d.SetTextureStageState(i, D3DTSS_COLORARG1, a).unwrap();
+                    d.SetTextureStageState(i, D3DTSS_COLORARG2, b).unwrap();
+                }
+                d.SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)
+                    .unwrap();
+                d.SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT)
+                    .unwrap();
+            }
             let programmable = self.vertex.is_some();
             let pos = if programmable {
                 D3DFVF_XYZ
@@ -225,7 +247,15 @@ impl Effect {
                 } else {
                     d.SetVertexShaderConstantF(4, offset.as_ptr(), 1).unwrap();
                 }
-                d.SetPixelShaderConstantF(3, tint.as_ptr(), 1).unwrap();
+                if self.pixel.is_none() {
+                    d.SetRenderState(
+                        D3DRS_TEXTUREFACTOR,
+                        0xff00ffff | ((tint[0] * 255.) as u32) << 16,
+                    )
+                    .unwrap();
+                } else {
+                    d.SetPixelShaderConstantF(3, tint.as_ptr(), 1).unwrap();
+                }
                 let mut data = Vec::new();
                 for [u, v] in [[0f32, 0f32], [1., 0.], [1., 1.], [0., 1.]] {
                     if programmable {
@@ -256,6 +286,16 @@ impl Effect {
             d.SetVertexShader(None).unwrap();
             d.SetTexture(0, None).unwrap();
             d.SetTexture(1, None).unwrap();
+            if self.pixel.is_none() {
+                d.SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE.0 as u32)
+                    .unwrap();
+                d.SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE.0 as u32)
+                    .unwrap();
+                d.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32)
+                    .unwrap();
+                d.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE)
+                    .unwrap();
+            }
             d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
             let marker = [[60f32, 24f32], [68., 24.], [68., 40.], [60., 40.]].map(|[x, y]| {
                 [

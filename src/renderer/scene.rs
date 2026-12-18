@@ -505,7 +505,15 @@ impl Commands {
             let mut item = *instance;
             let draw = &frame.draws[index];
             if let Some(binding) = &draw.program {
-                item.stage = binding.append(&mut self.parameters);
+                let offsets = binding.append(&mut self.parameters);
+                // A custom vertex stage replaces fixed lighting. Keep both
+                // texture operations intact when the pixel stage is fixed.
+                if binding.program.custom_vertex() {
+                    item.light_base = offsets.operations;
+                }
+                if binding.program.custom_pixel() {
+                    item.stage = offsets;
+                }
             }
             if let Some(light) = &draw.lighting {
                 // Row count is capped at 2^22. Reserve the high bits for

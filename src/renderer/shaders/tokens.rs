@@ -227,7 +227,7 @@ impl Writer {
                             constants.len() - 1
                         });
                     if self.kind == Kind::Vertex {
-                        format!("parameters[v.material.y+{k}u]")
+                        format!("parameters[v.material.x+{k}u]")
                     } else {
                         format!("coefficients[p.stage.y+{k}u]")
                     }
@@ -570,21 +570,26 @@ fn parse(words: &[u32], kind: Kind) -> Option<Stage> {
     None
 }
 
-pub(super) fn translate(vs: Option<&[u32]>, ps: &[u32]) -> Option<(Option<Stage>, Stage)> {
-    if let Some(words) = vs {
-        let vertex = parse(words, Kind::Vertex)?;
-        let pixel = parse(ps, Kind::Pixel)?;
-        if vertex.version != pixel.version
-            || pixel
-                .inputs
-                .iter()
-                .zip(vertex.outputs)
-                .any(|(&used, written)| used != 0 && written == 0)
-        {
-            return None;
-        }
-        Some((Some(vertex), pixel))
-    } else {
-        Some((None, parse(ps, Kind::FixedPixel)?))
+pub(super) fn translate(
+    vs: Option<&[u32]>,
+    ps: Option<&[u32]>,
+) -> Option<(Option<Stage>, Option<Stage>)> {
+    let Some(words) = vs else {
+        return Some((None, Some(parse(ps?, Kind::FixedPixel)?)));
+    };
+    let vertex = parse(words, Kind::Vertex)?;
+    let Some(words) = ps else {
+        return (vertex.version < 3 && vertex.outputs[COLOR] == 15).then_some((Some(vertex), None));
+    };
+    let pixel = parse(words, Kind::Pixel)?;
+    if vertex.version != pixel.version
+        || pixel
+            .inputs
+            .iter()
+            .zip(vertex.outputs)
+            .any(|(&used, written)| used != 0 && written == 0)
+    {
+        return None;
     }
+    Some((Some(vertex), Some(pixel)))
 }

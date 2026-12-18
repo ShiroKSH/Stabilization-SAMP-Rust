@@ -382,8 +382,8 @@ impl Pipeline {
                 None,
             );
             ctx.PSSetShader(
-                if let Some(pair) = program {
-                    &pair.pixel
+                if let Some(shader) = program.and_then(|p| p.pixel.as_ref()) {
+                    shader
                 } else if sample.is_some() {
                     &self.layered
                 } else {

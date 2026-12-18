@@ -10,17 +10,17 @@ fn annotated(id: u32) -> Vec<u32> {
 
 #[test]
 fn comments_are_opaque_and_truncation_is_rejected() {
-    let plain = Program::decode(None, &MOV).unwrap().pixel;
+    let plain = Program::decode(None, Some(&MOV)).unwrap().pixel.unwrap();
     assert_eq!(plain.constants, [3]);
     let code = annotated(0xdeadbeef);
-    let trimmed = Program::decode(None, &code).unwrap().pixel;
+    let trimmed = Program::decode(None, Some(&code)).unwrap().pixel.unwrap();
     assert_eq!(trimmed.body, plain.body);
     for n in 0..code.len() {
-        assert!(Program::decode(None, &code[..n]).is_none());
+        assert!(Program::decode(None, Some(&code[..n])).is_none());
     }
     let mut trailing = code;
     trailing.push(0);
-    assert!(Program::decode(None, &trailing).is_none());
+    assert!(Program::decode(None, Some(&trailing)).is_none());
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn malformed_programs_and_unsupported_registers_fall_back() {
     ] {
         let mut code = MOV;
         code[index] = word;
-        assert!(Program::decode(None, &code).is_none(), "{code:x?}");
+        assert!(Program::decode(None, Some(&code)).is_none(), "{code:x?}");
     }
     for prefix in [
         vec![0x05000051, 0xa00f0000, f32::NAN.to_bits(), 0, 0, 0],
@@ -52,8 +52,24 @@ fn malformed_programs_and_unsupported_registers_fall_back() {
         let mut code = vec![MOV[0]];
         code.extend(prefix);
         code.extend_from_slice(&MOV[1..]);
-        assert!(Program::decode(None, &code).is_none());
+        assert!(Program::decode(None, Some(&code)).is_none());
     }
+}
+
+#[test]
+fn fixed_pixel_input_requires_a_complete_diffuse_output() {
+    let mut vertex = [
+        0xfffe0200, 0x02000001, 0xc00f0000, 0xa0e40000, 0x02000001, 0xd00f0000, 0xa0e40001, 0xffff,
+    ];
+    let valid = Program::decode(Some(&vertex), None).unwrap();
+    assert!(valid.custom_vertex() && !valid.custom_pixel());
+    assert!(!valid.outputs_uv(0) && !valid.outputs_uv(1));
+    assert!(Program::decode(None, None).is_none());
+    assert!(Program::decode(Some(&vertex), Some(&[])).is_none());
+    vertex[5] = 0xd0070000;
+    assert!(Program::decode(Some(&vertex), None).is_none());
+    vertex[5] = 0xe0030000;
+    assert!(Program::decode(Some(&vertex), None).is_none());
 }
 
 #[test]
@@ -81,16 +97,26 @@ fn byte_count_must_be_bounded_aligned_and_stable() {
 fn bytecode_cache_reuses_only_exact_pairs_and_recovers_after_pressure() {
     let mut cache = Cache::default();
     let mut pinned: Vec<_> = (0..MAX_PROGRAMS)
-        .map(|n| cache.find(None, annotated(n as u32)).unwrap().unwrap())
+        .map(|n| {
+            cache
+                .find(None, Some(annotated(n as u32)))
+                .unwrap()
+                .unwrap()
+        })
         .collect();
     cache.reset();
-    let hit = cache.find(None, annotated(0)).unwrap().unwrap();
+    let hit = cache.find(None, Some(annotated(0))).unwrap().unwrap();
     assert!(Arc::ptr_eq(&pinned[0], &hit));
     assert!(!Arc::ptr_eq(&pinned[1], &hit));
-    assert!(cache.find(Some(vec![0]), annotated(0)).unwrap().is_none());
-    assert!(cache.find(None, MOV.to_vec()).is_err());
+    assert!(
+        cache
+            .find(Some(vec![0]), Some(annotated(0)))
+            .unwrap()
+            .is_none()
+    );
+    assert!(cache.find(None, Some(MOV.to_vec())).is_err());
     pinned.pop();
-    let new = cache.find(None, MOV.to_vec()).unwrap().unwrap();
+    let new = cache.find(None, Some(MOV.to_vec())).unwrap().unwrap();
     assert!(!Arc::ptr_eq(&new, &hit));
     assert_eq!(cache.programs.len(), MAX_PROGRAMS);
 }

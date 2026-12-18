@@ -16,11 +16,11 @@ use windows::core::{Interface, Result, s};
 pub(super) struct Pair {
     pub device: ID3D11Device,
     pub vertex: Option<ID3D11VertexShader>,
-    pub pixel: ID3D11PixelShader,
+    pub pixel: Option<ID3D11PixelShader>,
 }
 pub(super) struct Program {
     vertex: Option<tokens::Stage>,
-    pixel: tokens::Stage,
+    pixel: Option<tokens::Stage>,
     gpu: OnceLock<Result<Pair>>,
 }
 
@@ -45,7 +45,7 @@ impl Binding {
 }
 
 impl Program {
-    fn decode(vertex: Option<&[u32]>, pixel: &[u32]) -> Option<Self> {
+    fn decode(vertex: Option<&[u32]>, pixel: Option<&[u32]>) -> Option<Self> {
         let (vertex, pixel) = tokens::translate(vertex, pixel)?;
         Some(Self {
             vertex,
@@ -56,11 +56,25 @@ impl Program {
     pub fn custom_vertex(&self) -> bool {
         self.vertex.is_some()
     }
+    pub fn custom_pixel(&self) -> bool {
+        self.pixel.is_some()
+    }
+    pub fn outputs_uv(&self, index: usize) -> bool {
+        self.vertex
+            .as_ref()
+            .is_some_and(|v| v.outputs[4 + index] & 3 == 3)
+    }
     pub fn samples(&self, index: u32) -> bool {
-        self.pixel.samplers & (1 << index) != 0
+        self.pixel
+            .as_ref()
+            .is_some_and(|p| p.samplers & (1 << index) != 0)
     }
     pub fn coordinate(&self, index: u32) -> bool {
-        self.vertex.is_none() && self.pixel.inputs[4 + index as usize] != 0
+        self.vertex.is_none()
+            && self
+                .pixel
+                .as_ref()
+                .is_some_and(|p| p.inputs[4 + index as usize] != 0)
     }
 
     pub fn pending(&self) -> bool {
@@ -114,11 +128,39 @@ struct Varying {
 }
 ",
             );
-            let code = compile(&source, s!("transform9"), s!("vs_5_0"))?;
+            let entry = if self.custom_pixel() {
+                s!("transform9")
+            } else {
+                source.push_str(
+                    "
+Pixel fixedSurfaceInput(Input v) {
+    Varying o=transform9(v);
+    Pixel p=(Pixel)0;
+    p.position=o.position;
+    p.color=saturate(o.c0);
+    p.uv=float4(o.uv0.xy,o.uv1.xy);
+    p.divisor=1;
+    p.threshold=o.threshold;
+    p.stage=o.stage;
+    p.detail=v.layer.xy;
+    return p;
+}
+",
+                );
+                s!("fixedSurfaceInput")
+            };
+            let code = compile(&source, entry, s!("vs_5_0"))?;
             // SAFETY: the compiler produced native bytecode for this device.
             Some(unsafe { output(|out| device.CreateVertexShader(bytes(&code), None, Some(out)))? })
         } else {
             None
+        };
+        let Some(pixel) = &self.pixel else {
+            return Ok(Pair {
+                device: device.clone(),
+                vertex,
+                pixel: None,
+            });
         };
         let input = if vertex.is_some() { "Varying" } else { "Pixel" };
         let _ = writeln!(
@@ -126,7 +168,7 @@ struct Varying {
             "float4 shade9({input} p):SV_Target {{\nfloat4 result=0;"
         );
         source.push_str(&locals);
-        source.push_str(&self.pixel.body);
+        source.push_str(&pixel.body);
         source.push_str("testAlpha(p.threshold,saturate(result));\nreturn result;\n}\n");
         let code = compile(&source, s!("shade9"), s!("ps_5_0"))?;
         let pixel =
@@ -134,7 +176,7 @@ struct Varying {
         Ok(Pair {
             device: device.clone(),
             vertex,
-            pixel,
+            pixel: Some(pixel),
         })
     }
 }
@@ -143,13 +185,13 @@ struct Varying {
 // references alongside the keys prevents pointer reuse across shader changes.
 struct Entry {
     _vs: Option<IDirect3DVertexShader9>,
-    _ps: IDirect3DPixelShader9,
+    _ps: Option<IDirect3DPixelShader9>,
     program: Option<Arc<Program>>,
 }
 const MAX_PROGRAMS: usize = 64;
 struct Recipe {
     vertex: Option<Vec<u32>>,
-    pixel: Vec<u32>,
+    pixel: Option<Vec<u32>>,
     program: Arc<Program>,
 }
 #[derive(Default)]
@@ -179,7 +221,11 @@ impl Cache {
         self.handles.clear();
     }
 
-    fn find(&mut self, vertex: Option<Vec<u32>>, pixel: Vec<u32>) -> Result<Option<Arc<Program>>> {
+    fn find(
+        &mut self,
+        vertex: Option<Vec<u32>>,
+        pixel: Option<Vec<u32>>,
+    ) -> Result<Option<Arc<Program>>> {
         if let Some(i) = self
             .programs
             .iter()
@@ -193,7 +239,7 @@ impl Cache {
             self.programs.push_back(hit);
             return Ok(Some(shader));
         }
-        let Some(decoded) = Program::decode(vertex.as_deref(), &pixel) else {
+        let Some(decoded) = Program::decode(vertex.as_deref(), pixel.as_deref()) else {
             return Ok(None);
         };
         if self.programs.len() >= MAX_PROGRAMS {
@@ -227,16 +273,12 @@ impl Cache {
             let ps = (!raw.is_null()).then(|| IDirect3DPixelShader9::from_raw(raw));
             (vs, ps)
         };
-        let Some(ps) = ps else {
-            return if vs.is_none() {
-                Ok(None)
-            } else {
-                Err(invalid("native vertex program"))
-            };
-        };
+        if vs.is_none() && ps.is_none() {
+            return Ok(None);
+        }
         let id = (
             vs.as_ref().map_or(0, |v| v.as_raw().addr()),
-            ps.as_raw().addr(),
+            ps.as_ref().map_or(0, |p| p.as_raw().addr()),
         );
         let entry = if let Some(entry) = self.handles.get(&id) {
             entry
@@ -251,7 +293,9 @@ impl Cache {
                     vs.as_ref()
                         .map(|shader| words(|ptr, len| shader.GetFunction(ptr, len)))
                         .transpose()?,
-                    words(|ptr, len| ps.GetFunction(ptr, len))?,
+                    ps.as_ref()
+                        .map(|shader| words(|ptr, len| shader.GetFunction(ptr, len)))
+                        .transpose()?,
                 )
             };
             let program = self.find(v, p)?;
@@ -291,12 +335,15 @@ impl Cache {
             .vertex
             .as_ref()
             .map_or(&[][..], |s| s.constants.as_slice());
-        let pixel = &program.pixel.constants;
+        let pixel = program
+            .pixel
+            .as_ref()
+            .map_or(&[][..], |s| s.constants.as_slice());
         let split = vertex.len();
         let mut values = vec![[0f32; 4]; split + pixel.len()];
         // SAFETY: read only referenced float4 registers from this device.
         // Consecutive indices share one call, bounded by the snapshot size.
-        for (is_vertex, indices, offset) in [(true, vertex, 0), (false, pixel.as_slice(), split)] {
+        for (is_vertex, indices, offset) in [(true, vertex, 0), (false, pixel, split)] {
             let mut start = offset;
             for run in indices.chunk_by(|a, b| *b == *a + 1) {
                 unsafe {

@@ -260,7 +260,9 @@ fn stage_texture(
         }
         Ok(v)
     };
-    let (base, operations, uv, uv_transform) = if let Some(shader) = program {
+    let (base, operations, uv, uv_transform) = if let Some(shader) =
+        program.filter(|p| p.custom_pixel())
+    {
         // Pixel programs select samplers independently of the input UVs.
         // The fixed vertex front end supplies only unmodified two-component sets.
         let coordinate = shader.coordinate(index);
@@ -304,10 +306,16 @@ fn stage_texture(
             }));
         };
         let uv = stage(D3DTSS_TEXCOORDINDEX)?;
-        if uv >= coords {
+        let flags = stage(D3DTSS_TEXTURETRANSFORMFLAGS)?;
+        if let Some(vs) = program {
+            // These coordinates come from the vertex program, not the mesh.
+            if uv != index || flags != D3DTTFF_DISABLE.0 as u32 || !vs.outputs_uv(index as usize) {
+                return Err(invalid("native vertex output mapping"));
+            }
+        } else if uv >= coords {
             return Err(invalid("unsupported texture coordinates"));
         }
-        let mapping = texture_transform(d, index, stage(D3DTSS_TEXTURETRANSFORMFLAGS)?, world)?;
+        let mapping = texture_transform(d, index, flags, world)?;
         (base, operations, uv, mapping)
     };
     if sampler(D3DSAMP_MAXMIPLEVEL)? != 0
@@ -637,6 +645,11 @@ impl Material {
             return Err(invalid("native programmable fog"));
         }
         let secondary = input.channels.specular.is_some();
+        if program.as_ref().is_some_and(|p| !p.program.custom_pixel())
+            && get(D3DRS_SPECULARENABLE)? != 0
+        {
+            return Err(invalid("native vertex program specular"));
+        }
         let vertex_specular = program.is_none() && secondary && get(D3DRS_SPECULARENABLE)? != 0;
         let mut lighting = None;
         let mut model = None;
