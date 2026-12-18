@@ -1,5 +1,6 @@
 //! Conversion of geometry submitted by a Direct3D 9
 //! producer. Ownership of the original stream ends at the synchronous upload.
+mod luminance;
 use super::lighting::LightVertex;
 use super::{Assets, Matrix, Mesh, Texture, Vertex, invalid};
 use crate::executor::{Executor, Report};
@@ -468,7 +469,7 @@ impl Stream<'_> {
 }
 
 impl Assets {
-    /// Upload one D3D9 mip level without CPU decompression or channel swaps.
+    /// Upload one D3D9 mip level. Block-compressed textures stay compressed.
     pub fn raster(
         &self,
         extent: [u32; 2],
@@ -487,7 +488,21 @@ impl Assets {
         format: D3DFORMAT,
         levels: &[(u32, &[u8])],
     ) -> Result<Texture> {
+        self.upload_levels(extent, format, levels, None)
+    }
+
+    pub(super) fn upload_levels(
+        &self,
+        extent: [u32; 2],
+        format: D3DFORMAT,
+        levels: &[(u32, &[u8])],
+        pool: Option<&Executor>,
+    ) -> Result<Texture> {
         let target = match format {
+            D3DFMT_L8 | D3DFMT_A8L8 => {
+                return luminance::upload(self, extent, format == D3DFMT_A8L8, levels, pool);
+            }
+            D3DFMT_A8 => DXGI_FORMAT_A8_UNORM,
             D3DFMT_A8R8G8B8 => DXGI_FORMAT_B8G8R8A8_UNORM,
             D3DFMT_X8R8G8B8 => DXGI_FORMAT_B8G8R8X8_UNORM,
             D3DFMT_A8B8G8R8 => DXGI_FORMAT_R8G8B8A8_UNORM,

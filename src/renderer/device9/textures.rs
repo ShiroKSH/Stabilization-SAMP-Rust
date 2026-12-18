@@ -31,13 +31,13 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-    pub fn upload(&self, assets: &Assets) -> Result<Texture> {
+    pub fn upload(&self, assets: &Assets, pool: &crate::executor::Executor) -> Result<Texture> {
         let levels: Vec<_> = self
             .levels
             .iter()
             .map(|l| (l.row as u32, l.data.as_slice()))
             .collect();
-        assets.raster_levels(self.size, D3DFORMAT(self.format), &levels)
+        assets.upload_levels(self.size, D3DFORMAT(self.format), &levels, Some(pool))
     }
 
     // State blocks retain references, but a later draw may have overwritten
@@ -99,6 +99,8 @@ fn dimensions(desc: &D3DSURFACE_DESC, level: u32) -> Result<(usize, usize)> {
     let w = (desc.Width >> level).max(1) as usize;
     let h = (desc.Height >> level).max(1) as usize;
     Ok(match desc.Format {
+        D3DFMT_A8 | D3DFMT_L8 => (w, h),
+        D3DFMT_A8L8 => (w * 2, h),
         D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 | D3DFMT_A8B8G8R8 => (w * 4, h),
         D3DFMT_R5G6B5 | D3DFMT_A1R5G5B5 | D3DFMT_A4R4G4B4 => (w * 2, h),
         D3DFMT_DXT1 => (w.div_ceil(4) * 8, h.div_ceil(4)),

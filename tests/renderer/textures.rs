@@ -196,3 +196,51 @@ fn dynamic_texture_edits_and_copy() {
         assert!(pixels == expected, "replay={replay}");
     }
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn compact_alpha_and_luminance() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::masks::draw(&native);
+    let reference = read_back_buffer(&native).unwrap();
+    assert_eq!(
+        [2, 22, 42].map(|y| reference[y * 128 + 36]),
+        [[72, 72, 72, 255], [0, 0, 0, 183], [72, 72, 72, 183]]
+    );
+    for replay in [false, true] {
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        common::masks::draw(api.device());
+        let t = api.totals();
+        assert_eq!(
+            (t.accepted_draws, t.rejected_draws, t.replayed_draws),
+            (3, 0, 0),
+            "{:?}",
+            api.last_error()
+        );
+        let pixels = if replay {
+            read_back_buffer(api.device()).unwrap()
+        } else {
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap();
+            }
+            finish_offscreen(&api).pixels().unwrap()
+        };
+        let totals = api.totals();
+        assert_eq!(totals.replayed_draws, if replay { 3 } else { 0 });
+        let diff = pixels
+            .iter()
+            .zip(&reference)
+            .filter(|(p, q)| p != q)
+            .count();
+        println!(
+            "masks replay={replay} pixels={} differences={diff}",
+            pixels.len()
+        );
+        assert_eq!(pixels.len(), 8192);
+        assert_eq!(diff, 0);
+    }
+}

@@ -141,7 +141,7 @@ unsafe fn upload(ptr: *const c_void, range: Range<usize>) {
                 let _ = dest.set(g.upload(work.assets, work.extent, work.pool));
             }
             Task::Texture(t, dest) => {
-                let _ = dest.set(t.upload(work.assets));
+                let _ = dest.set(t.upload(work.assets, work.pool));
             }
         }
     }

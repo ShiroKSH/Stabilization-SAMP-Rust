@@ -4,6 +4,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub mod dynamic_map;
 pub mod effects;
 pub mod lines;
+pub mod masks;
 pub mod palette;
 pub mod shader_depth;
 pub mod stencil;
