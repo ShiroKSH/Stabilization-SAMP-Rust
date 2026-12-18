@@ -46,6 +46,13 @@ enum Status {
     Info(&'static str),
     Running(Weak<Metrics>),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    Translated,
+    Native(&'static str),
+    Waiting,
+    Stopped,
+}
 #[derive(Default)]
 struct Sample {
     totals: Totals,
@@ -53,6 +60,8 @@ struct Sample {
     textures: WorkTotals,
     assembly: WorkTotals,
     consecutive_native: u32,
+    retries: u64,
+    last_native: Option<&'static str>,
     resets: u64,
     reset_errors: u64,
     lost: bool,
@@ -74,7 +83,7 @@ impl Metrics {
     pub fn record(
         &self,
         totals: Totals,
-        closing: bool,
+        output: Output,
         lookup: Report,
         texture: Report,
         assembly: Report,
@@ -82,18 +91,27 @@ impl Metrics {
         let Ok(mut snapshot) = self.0.lock() else {
             return true;
         };
-        snapshot.consecutive_native = if snapshot.totals.frames == totals.frames {
-            snapshot.consecutive_native.saturating_add(1)
-        } else {
-            snapshot.lookups.add(lookup);
-            snapshot.textures.add(texture);
-            snapshot.assembly.add(assembly);
-            0
-        };
+        if snapshot.consecutive_native >= 120
+            && matches!(output, Output::Translated | Output::Native(_))
+        {
+            snapshot.retries += 1;
+        }
+        match output {
+            Output::Native(reason) => {
+                snapshot.last_native = Some(reason);
+                snapshot.consecutive_native = snapshot.consecutive_native.saturating_add(1);
+            }
+            Output::Translated => {
+                snapshot.lookups.add(lookup);
+                snapshot.textures.add(texture);
+                snapshot.assembly.add(assembly);
+                snapshot.consecutive_native = 0;
+            }
+            Output::Waiting => {}
+            Output::Stopped => snapshot.stopped = true,
+        }
         snapshot.totals = totals;
-        // A scene that never translates should not keep paying capture costs.
-        snapshot.stopped |= closing || snapshot.consecutive_native >= 120;
-        snapshot.stopped
+        snapshot.stopped || snapshot.consecutive_native >= 120
     }
 }
 fn set(value: Status) {
@@ -118,6 +136,8 @@ pub(crate) fn status() -> String {
                 "native"
             } else if s.lost {
                 "waiting_reset"
+            } else if s.consecutive_native >= 120 {
+                "retry_wait"
             } else {
                 "tracking"
             };
@@ -130,7 +150,7 @@ pub(crate) fn status() -> String {
             };
             let t = s.totals;
             format!(
-                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse}",
+                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} retries_total={} last_native={}",
                 s.resets,
                 s.reset_errors,
                 t.frames,
@@ -152,7 +172,9 @@ pub(crate) fn status() -> String {
                 s.assembly.items,
                 s.assembly.helpers,
                 s.assembly.mask,
-                s.assembly.peak
+                s.assembly.peak,
+                s.retries,
+                s.last_native.unwrap_or("none")
             )
         }
     }
@@ -412,17 +434,53 @@ fn stops_paying_for_unsupported_scenes() {
     };
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(t, false, lookup, texture, Report::default()));
+        assert!(!metrics.record(
+            t,
+            Output::Native("material"),
+            lookup,
+            texture,
+            Report::default()
+        ));
     }
     t.frames += 1;
-    assert!(!metrics.record(t, false, lookup, texture, lookup));
+    assert!(!metrics.record(t, Output::Translated, lookup, texture, lookup));
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(t, false, lookup, texture, Report::default()));
+        assert!(!metrics.record(
+            t,
+            Output::Native("material"),
+            lookup,
+            texture,
+            Report::default()
+        ));
     }
     t.native_frames += 1;
-    assert!(metrics.record(t, false, lookup, texture, Report::default()));
+    assert!(metrics.record(
+        t,
+        Output::Native("material"),
+        lookup,
+        texture,
+        Report::default()
+    ));
+    for _ in 0..2000 {
+        t.native_frames += 1;
+        assert!(metrics.record(t, Output::Waiting, lookup, texture, lookup));
+    }
+    assert_eq!(metrics.0.lock().unwrap().retries, 0);
+    t.native_frames += 1;
+    assert!(metrics.record(t, Output::Native("StretchRect"), lookup, texture, lookup));
+    t.frames += 1;
+    assert!(!metrics.record(
+        t,
+        Output::Translated,
+        Report::default(),
+        Report::default(),
+        Report::default()
+    ));
     let counts = metrics.0.lock().unwrap();
+    assert_eq!(counts.retries, 2);
+    assert_eq!(counts.last_native, Some("StretchRect"));
+    assert_eq!(counts.consecutive_native, 0);
     assert_eq!((counts.assembly.items, counts.assembly.helpers), (192, 168));
     assert_eq!(
         (
@@ -573,11 +631,40 @@ fn hardware_owner_thread_transfer() {
             d.Present(null(), null(), Default::default(), null())
                 .unwrap();
         }
-        assert!(metrics.0.lock().unwrap().stopped);
+        assert!(!metrics.0.lock().unwrap().stopped);
         assert!(status().contains(
-            "d3d9=native resets_total=5 reset_errors_total=1 translated_total=5 native_total=120 "
+            "d3d9=retry_wait resets_total=5 reset_errors_total=1 translated_total=5 native_total=120 "
         ));
+        assert!(status().contains("retries_total=0 last_native=no_scene"));
         assert!(status().contains(" lookups_total=518 "));
+        let show = || {
+            d.Present(null(), null(), Default::default(), null())
+                .unwrap()
+        };
+        fixture::horizon_scene(&d, false, false);
+        show();
+        assert!(status().contains("translated_total=5 native_total=121 "));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2010) {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        show();
+        assert!(status().contains("retries_total=0 "));
+        fixture::horizon_scene(&d, false, false);
+        show();
+        println!("automatic retry {}", status());
+        assert!(status().contains("d3d9=tracking "));
+        assert!(status().contains("translated_total=6 native_total=122 "));
+        assert!(status().contains("retries_total=1 last_native=no_scene"));
+        fixture::horizon_scene(&d, false, false);
+        drop(d.GetRenderTarget(0).unwrap());
+        show();
+        assert!(status().contains("last_native=GetRenderTarget"));
+        assert!(status().contains("translated_total=6 native_total=123 "));
         drop(metrics);
         drop(d);
         assert!(info.upgrade().is_none());

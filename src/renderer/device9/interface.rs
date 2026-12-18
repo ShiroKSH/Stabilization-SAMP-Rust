@@ -76,7 +76,7 @@ macro_rules! device_table {
                 // must first see every deferred draw in the original order.
                 unsafe{
                     let proxy=&*this.cast::<Device>();
-                    if let Err(e)=proxy.fallback(){return e.code();}
+                    if let Err(e)=proxy.fallback(stringify!($barrier)){return e.code();}
                     let inner=&proxy.native;
                     (inner.vtable().$barrier)(inner.as_raw(),$($b),*)
                 }
@@ -484,7 +484,7 @@ unsafe extern "system" fn ProcessVertices(
     // old staging bytes must no longer be used to prepare a future frame.
     unsafe {
         let device = &*this.cast::<Device>();
-        if let Err(e) = device.fallback() {
+        if let Err(e) = device.fallback("ProcessVertices") {
             return e.code();
         }
         let d = &device.native;

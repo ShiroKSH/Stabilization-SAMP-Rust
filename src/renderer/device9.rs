@@ -94,6 +94,8 @@ struct State {
     samples: u32,
     scene: bool,
     phase: Phase,
+    retry_at: Option<Instant>,
+    native_reason: Option<&'static str>,
     has_output: bool,
     batch: Option<Batch>,
     totals: Totals,
@@ -243,6 +245,8 @@ impl Adapter {
             samples,
             scene: false,
             phase: Phase::Ready,
+            retry_at: None,
+            native_reason: None,
             has_output: false,
             batch: None,
             totals: Totals::default(),
@@ -350,7 +354,7 @@ impl Adapter {
     }
 
     pub fn close(&self) -> Result<()> {
-        self.inner().fallback()?;
+        self.inner().fallback("close")?;
         self.inner().borrow()?.stop();
         Ok(())
     }
@@ -373,24 +377,43 @@ impl Adapter {
 }
 
 impl State {
-    fn report_frame(&mut self) {
+    fn report_frame(&mut self, translated: bool) {
         #[cfg(target_arch = "x86")]
         if let Some(game) = &self.game {
-            let stop = game.record(
+            use crate::game_device::Output;
+            let output = if self.phase == Phase::Closed
+                || self.worker.as_ref().is_none_or(RenderWorker::is_finished)
+            {
+                Output::Stopped
+            } else if translated {
+                Output::Translated
+            } else if self.retry_at.is_some() || self.phase != Phase::Ready {
+                Output::Waiting
+            } else {
+                Output::Native(self.native_reason.unwrap_or("no_scene"))
+            };
+            let defer = game.record(
                 self.totals,
-                self.phase == Phase::Closed,
+                output,
                 self.cache.lookup,
                 self.cache.texture_work,
                 self.cache.assembly,
             );
-            if stop && self.worker.is_some() {
+            if output == Output::Stopped && self.worker.is_some() {
                 self.stop();
                 self.cache = Default::default();
                 // The in-game module stays pinned. Allow the worker to release
                 // its GPU objects without blocking the window's message loop.
                 self.worker.take();
+            } else if defer && self.phase == Phase::Ready && self.retry_at.is_none() {
+                // A long menu or loading screen can end at any time. Drop
+                // scene resources but keep the same device and idle worker.
+                self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+                self.cache = Default::default();
+                self.layout = Default::default();
             }
         }
+        self.native_reason = None;
     }
     fn stop(&mut self) {
         self.mouse = None;
@@ -519,6 +542,7 @@ impl Device {
     fn before_clear(&self) -> Result<Option<Batch>> {
         let mut state = self.borrow()?;
         if state.batch.as_ref().is_some_and(|b| !b.packets.is_empty()) {
+            state.native_reason = Some("clear");
             state.flush(&self.native)?;
         }
         Ok(state.batch.take())
@@ -526,6 +550,9 @@ impl Device {
     fn clear(&self, color: u32, flags: u32, area: Option<D3DRECT>, previous: Option<Batch>) {
         let Ok(mut state) = self.borrow() else { return };
         if state.phase != Phase::Ready
+            || state
+                .retry_at
+                .is_some_and(|deadline| Instant::now() < deadline)
             || area.is_some_and(|r| {
                 [r.x1, r.y1, r.x2, r.y2] != [0, 0, state.size[0] as i32, state.size[1] as i32]
             })
@@ -537,6 +564,12 @@ impl Device {
             return;
         }
         let [b, g, r, a] = color.to_le_bytes();
+        // Only a valid clear can start a retry. Repeated Present calls
+        // without geometry must not push the deadline into the future.
+        state.retry_at = None;
+        if flags & D3DCLEAR_TARGET as u32 != 0 {
+            state.native_reason = None;
+        }
         if state
             .filter
             .is_some_and(|(t, _)| t.elapsed() >= Duration::from_secs(2))
@@ -578,6 +611,8 @@ impl Device {
         // Release all native state blocks and vertex declarations before Reset.
         // The application owns the managed buffers, which survive a reset.
         state.phase = Phase::Resetting;
+        state.retry_at = None;
+        state.native_reason = None;
         state.batch = None;
         state.scene = false;
         state.has_output = false;
@@ -637,8 +672,12 @@ impl Device {
         state.samples = samples;
         Ok(())
     }
-    fn fallback(&self) -> Result<()> {
-        self.borrow()?.flush(&self.native)
+    fn fallback(&self, reason: &'static str) -> Result<()> {
+        let mut state = self.borrow()?;
+        if state.batch.is_some() {
+            state.native_reason = Some(reason);
+        }
+        state.flush(&self.native)
     }
     unsafe fn record(&self, raw: RawDraw) -> Result<bool> {
         let mut state = self.borrow()?;
@@ -647,14 +686,23 @@ impl Device {
             return Ok(false);
         };
         if batch.clear.is_none() || !state.scene || batch.packets.len() >= MAX_PACKETS {
+            state.native_reason = Some(if batch.clear.is_none() {
+                "missing_colour"
+            } else if !state.scene {
+                "outside_scene"
+            } else {
+                "draw_limit"
+            });
             state.flush(&self.native)?;
             return Ok(false);
         }
         let immediate = raw.immediate();
+        let mut stage = "declaration";
         let result = state
             .layout
             .read(&self.native)
             .and_then(|input| {
+                stage = "material";
                 Material::read(
                     &self.native,
                     input,
@@ -665,6 +713,7 @@ impl Device {
                 )
             })
             .and_then(|material| unsafe {
+                stage = "geometry";
                 raw.capture(
                     self,
                     material,
@@ -677,6 +726,7 @@ impl Device {
                 if bytes > CAPTURE_BYTES - batch.bytes
                     || (packet.has_state() && batch.state_blocks >= MAX_STATE_BLOCKS)
                 {
+                    stage = "budget";
                     Err(invalid("draw exceeds frame budget"))
                 } else {
                     Ok((packet, bytes))
@@ -685,6 +735,7 @@ impl Device {
         let (packet, bytes) = match result {
             Ok(packet) => packet,
             Err(error) => {
+                state.native_reason = Some(stage);
                 state.reason = Some(error);
                 state.totals.rejected_draws += 1;
                 state.flush(&self.native)?;
@@ -719,17 +770,22 @@ impl Device {
                     state.batch = None;
                     state.has_output = true;
                     state.totals.frames += 1;
-                    state.report_frame();
+                    state.report_frame(true);
                     return Ok(true);
                 }
-                Err(error) => state.reason = Some(error),
+                Err(error) => {
+                    state.native_reason = Some("submit");
+                    state.reason = Some(error);
+                }
             }
+        } else if !full {
+            state.native_reason = Some("partial_present");
         }
         state.flush(&self.native)?;
         state.drain()?;
         state.history = Default::default();
         state.totals.native_frames += 1;
-        state.report_frame();
+        state.report_frame(false);
         Ok(false)
     }
 }
