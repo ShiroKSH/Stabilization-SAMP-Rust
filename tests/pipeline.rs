@@ -193,3 +193,109 @@ fn producer_load() {
         }
     }
 }
+
+#[test]
+#[ignore = "isolated process CPU time and throughput for three concurrent producers"]
+fn sustained_producer_load() {
+    use samp_stabilizer::counters::{ProcessMeter, WorkerDelta};
+    use std::{
+        sync::Barrier,
+        time::{Duration, Instant},
+    };
+    const N: usize = 262144;
+    let layout = Layout::discover(false, 8).unwrap();
+    let pool = Executor::new(layout.helpers()).unwrap();
+    let matrix = Axes::new([
+        [0.5, 0.25, 1.],
+        [-1., 0.5, 0.],
+        [1., 1., 0.25],
+        [12., -7., 3.],
+    ]);
+    for parallel in [false, true] {
+        let start = Barrier::new(4);
+        let cutoff = if parallel { 65536 } else { usize::MAX };
+        let (results, elapsed, cores, activity, after) = std::thread::scope(|scope| {
+            let producers = [Kind::Position, Kind::Direction, Kind::Position]
+                .into_iter()
+                .enumerate()
+                .map(|(id, kind)| {
+                    let (pool, start) = (&pool, &start);
+                    scope.spawn(move || {
+                        let input: Vec<_> = (0..N)
+                            .map(|i| [id as f32, (i % 1024) as f32, (i / 1024) as f32])
+                            .collect();
+                        let mut out = vec![[0.; 3]; N];
+                        let run = |output: &mut [_]| {
+                            pool.transform(&matrix, kind, &input, output, cutoff)
+                        };
+                        run(&mut out);
+                        start.wait();
+                        start.wait();
+                        let begin = Instant::now();
+                        let mut calls = 0u64;
+                        let mut helped = 0u64;
+                        let mut mask = 0;
+                        while begin.elapsed() < Duration::from_millis(500) {
+                            let report = run(&mut out);
+                            helped += report.offloaded as u64;
+                            mask |= report.cpu_mask;
+                            calls += 1;
+                        }
+                        (kind, input, out, calls, helped, mask)
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Warm-up and output comparisons are outside the measured interval.
+            start.wait();
+            let activity = pool.activity();
+            let mut clock = ProcessMeter::start();
+            let begin = Instant::now();
+            start.wait();
+            let results = producers
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>();
+            (
+                results,
+                begin.elapsed(),
+                clock.read().unwrap(),
+                activity,
+                pool.activity(),
+            )
+        });
+        let helpers = WorkerDelta::new(&activity, &after);
+        let occupied = helpers.occupancy(elapsed).unwrap();
+        let mut count = 0;
+        let mut mask = 0;
+        let mut share = Vec::new();
+        let mut contributed = 0;
+        for (kind, input, out, calls, helped, cpus) in results {
+            assert!(
+                input
+                    .iter()
+                    .zip(out)
+                    .all(|(p, got)| matrix.map(*p, kind) == got)
+            );
+            let work = calls * N as u64;
+            assert!(calls > 0 && helped <= work);
+            count += work;
+            contributed += helped;
+            mask |= cpus;
+            share.push(helped * 100 / work);
+        }
+        let accounted: u64 = after
+            .iter()
+            .zip(&activity)
+            .map(|(end, begin)| end.items - begin.items)
+            .sum();
+        assert_eq!(contributed, accounted);
+        if !parallel {
+            assert_eq!(contributed, 0);
+        }
+        let rate = count as f64 / elapsed.as_secs_f64() * 1e-6;
+        println!(
+            "sustained sources=3 parallel={parallel} n={N} elapsed_ms={} mvec_s={rate:.1} process_cores={cores:.2} helper_cores={occupied:.2} mask={mask:08X} offloaded_pct={share:?} {helpers}",
+            elapsed.as_millis()
+        );
+    }
+}
