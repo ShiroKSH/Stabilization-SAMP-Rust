@@ -111,3 +111,52 @@ pub fn scaled(
         d.EndScene().unwrap();
     }
 }
+
+pub fn patch(d: &IDirect3DDevice9, phase: u32) {
+    let source = texture(d, [64, 64], D3DFMT_A8R8G8B8);
+    let [base, next, unused] = std::array::from_fn(|_| texture(d, [32, 32], D3DFMT_A8R8G8B8));
+    // SAFETY: all four transfers refer to different source and destination
+    // surfaces. Only the first draw to the main surface precedes the patch.
+    unsafe {
+        let back = d.GetRenderTarget(0).unwrap();
+        let image = source.GetSurfaceLevel(0).unwrap();
+        let a = base.GetSurfaceLevel(0).unwrap();
+        let b = next.GetSurfaceLevel(0).unwrap();
+        d.SetRenderTarget(0, &image).unwrap();
+        begin_native(d);
+        face(d, 0., 0., 32., 64., 0xaaf03100 | (phase & 255));
+        face(d, 32., 0., 32., 64., 0xbb1132cd);
+        d.EndScene().unwrap();
+        d.SetRenderTarget(0, &back).unwrap();
+        d.StretchRect(
+            &image,
+            null(),
+            &unused.GetSurfaceLevel(0).unwrap(),
+            null(),
+            D3DTEXF_POINT,
+        )
+        .unwrap();
+        d.StretchRect(&image, null(), &a, null(), D3DTEXF_LINEAR)
+            .unwrap();
+        d.StretchRect(&a, null(), &b, null(), D3DTEXF_NONE).unwrap();
+        begin_native(d);
+        face(d, 0., 0., 64., 64., 0x7f6534ac);
+        d.EndScene().unwrap();
+        let left = RECT {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 32,
+        };
+        let inset = RECT {
+            left: 19,
+            top: 4,
+            right: 29,
+            bottom: 28,
+        };
+        d.StretchRect(&b, &left, &a, &inset, D3DTEXF_POINT).unwrap();
+        d.BeginScene().unwrap();
+        panel(d, &base, 64., 64.);
+        d.EndScene().unwrap();
+    }
+}

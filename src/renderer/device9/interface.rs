@@ -271,33 +271,51 @@ unsafe extern "system" fn StretchRect(
     };
     proxy.replay_changed.store(true, Relaxed);
     let native = &proxy.native;
-    let mut batch = match state.sync_native(native) {
-        Ok(batch) => batch,
-        Err(e) => return e.code(),
+    let snapshot = if state.scene {
+        None
+    } else {
+        unsafe { IDirect3DSurface9::from_raw_borrowed(&source) }
+            .zip(unsafe { IDirect3DSurface9::from_raw_borrowed(&dest) })
+            .and_then(|(src, dst)| {
+                state.targets.capture(
+                    proxy,
+                    state.batch.as_ref(),
+                    (
+                        src,
+                        (!from.is_null()).then(|| unsafe { from.read_unaligned() }),
+                    ),
+                    (dst, (!to.is_null()).then(|| unsafe { to.read_unaligned() })),
+                    filter,
+                )
+            })
     };
+    if let Some(batch) = &state.batch
+        && snapshot
+            .as_ref()
+            .is_none_or(|copy| copy.needs_replay(batch))
+    {
+        state.batch = match state.sync_native(native) {
+            Ok(b) => b,
+            Err(e) => return e.code(),
+        };
+    }
     let hr =
         unsafe { (native.vtable().StretchRect)(native.as_raw(), source, from, dest, to, filter) };
     if hr.is_ok()
-        && !state.scene
-        && let Some(prefix) = &mut batch
-        && let Some(src) = unsafe { IDirect3DSurface9::from_raw_borrowed(&source) }
-        && let Some(dst) = unsafe { IDirect3DSurface9::from_raw_borrowed(&dest) }
-        && let Some(snapshot) = super::targets::Snapshot::capture(
-            proxy,
-            prefix,
-            src,
-            (!from.is_null()).then(|| unsafe { from.read_unaligned() }),
-            dst,
-            (!to.is_null()).then(|| unsafe { to.read_unaligned() }),
-            filter,
-        )
+        && let Some(copy) = snapshot
     {
-        snapshot.commit(prefix);
-        state.batch = batch;
+        if let Some(batch) = &mut state.batch {
+            copy.commit(batch);
+        } else {
+            state.targets.before_scene(copy);
+        }
         state.native_reason = None;
     } else {
         state.targets.forget();
         state.native_reason = Some("StretchRect");
+        if let Err(e) = state.flush(native) {
+            return e.code();
+        }
     }
     hr
 }

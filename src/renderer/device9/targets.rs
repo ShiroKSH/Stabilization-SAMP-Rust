@@ -114,86 +114,172 @@ impl Attachment {
     }
 }
 
+type Version = (usize, u8);
+
 pub(super) struct Snapshot {
     output: Attachment,
+    source: Option<Version>,
+    previous: Option<Version>,
     after: usize,
     region: blit::Region,
 }
 
-impl Snapshot {
+fn bounds(area: Option<RECT>, [width, height]: [u32; 2]) -> Option<([u32; 2], [u32; 2])> {
+    let Some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }) = area
+    else {
+        return Some(([0; 2], [width, height]));
+    };
+    if left < 0
+        || top < 0
+        || right <= left
+        || bottom <= top
+        || right as u32 > width
+        || bottom as u32 > height
+    {
+        return None;
+    }
+    Some((
+        [left as u32, top as u32],
+        [(right - left) as u32, (bottom - top) as u32],
+    ))
+}
+
+impl Targets {
     pub fn capture(
+        &self,
         d: &Device,
-        batch: &Batch,
-        source: &IDirect3DSurface9,
-        from: Option<RECT>,
-        dest: &IDirect3DSurface9,
-        to: Option<RECT>,
+        batch: Option<&Batch>,
+        (source, from): (&IDirect3DSurface9, Option<RECT>),
+        (dest, to): (&IDirect3DSurface9, Option<RECT>),
         filter: D3DTEXTUREFILTERTYPE,
-    ) -> Option<Self> {
-        if batch.copies.len() >= 4
-            || batch.packets.is_empty()
-            || batch.clear.is_none()
-            || !matches!(filter, D3DTEXF_NONE | D3DTEXF_POINT | D3DTEXF_LINEAR)
-            || source.cast::<IUnknown>().ok()? != batch.target.cast::<IUnknown>().ok()?
+    ) -> Option<Snapshot> {
+        if !matches!(filter, D3DTEXF_NONE | D3DTEXF_POINT | D3DTEXF_LINEAR)
+            || batch.is_some_and(|b| b.offscreen.is_some() || b.clear.is_none())
+            || (batch.is_none() && self.saved.is_empty())
         {
             return None;
         }
+        let copies = batch.map_or(&self.early, |b| &b.copies);
+        if copies.len() >= 4 {
+            return None;
+        }
         let output = Attachment::from_surface(d, dest)?;
-        let [w, h] = output.size;
-        // Never overwrite the version of an earlier offscreen pass. The
-        // native fallback can still service a dependency on that image.
-        if to.is_some_and(|r| [r.left, r.top, r.right, r.bottom] != [0, 0, w as i32, h as i32])
-            || batch
-                .textures
-                .get(&output.key())
-                .is_some_and(|s| matches!(s.target, Some((_, 0))))
-            || batch
-                .copies
+        let version = |key| {
+            copies
                 .iter()
-                .map(|c| c.output.pixels())
-                .sum::<usize>()
-                + output.pixels()
+                .rposition(|c| c.output.key() == key)
+                .map(|i| (key, (i + 1) as u8))
+                .or_else(|| {
+                    self.saved
+                        .iter()
+                        .any(|b| b.offscreen.as_ref().is_some_and(|t| t.key() == key))
+                        .then_some((key, 0))
+                })
+        };
+        // A saved render pass can have consumers outside this copy list.
+        // Leave overwrites of these textures to the native device.
+        let prior = version(output.key());
+        if matches!(prior, Some((_, 0)))
+            || copies.iter().map(|c| c.output.pixels()).sum::<usize>() + output.pixels()
                 > 16 * 1024 * 1024
         {
             return None;
         }
-        let mut desc = D3DSURFACE_DESC::default();
-        let mut params = D3DPRESENT_PARAMETERS::default();
-        // A caller can edit a lockable back buffer without another device
-        // call. Such pixels cannot be reconstructed from the draw list.
-        unsafe {
-            d.native
-                .GetSwapChain(0)
-                .ok()?
-                .GetPresentParameters(&mut params)
-                .ok()?;
-            source.GetDesc(&mut desc).ok()?;
-        }
-        if params.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER != 0 {
-            return None;
-        }
-        let rect = from.unwrap_or(RECT {
-            left: 0,
-            top: 0,
-            right: desc.Width as i32,
-            bottom: desc.Height as i32,
-        });
-        let [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom];
-        if l < 0 || t < 0 || r <= l || b <= t || r as u32 > desc.Width || b as u32 > desc.Height {
-            return None;
-        }
+        let (offset, patch) = bounds(to, output.size)?;
+        let previous = if patch != output.size {
+            Some(prior?)
+        } else {
+            None
+        };
+        let primary = if let Some(b) = batch {
+            source.cast::<IUnknown>().ok()? == b.target.cast::<IUnknown>().ok()?
+        } else {
+            // Before the main clear, only accept copies after the game has
+            // finished rendering to textures and rebound its back buffer.
+            unsafe {
+                if d.native.GetRenderTarget(0).ok()?.cast::<IUnknown>().ok()?
+                    != d.native
+                        .GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO)
+                        .ok()?
+                        .cast::<IUnknown>()
+                        .ok()?
+                {
+                    return None;
+                }
+            }
+            false
+        };
+        let (input, size, format) = if primary {
+            let b = batch?;
+            if b.packets.is_empty() {
+                return None;
+            }
+            let mut desc = D3DSURFACE_DESC::default();
+            let mut params = D3DPRESENT_PARAMETERS::default();
+            // The caller can edit a lockable back buffer without another
+            // device call. These pixels cannot be rebuilt from the draw list.
+            unsafe {
+                d.native
+                    .GetSwapChain(0)
+                    .ok()?
+                    .GetPresentParameters(&mut params)
+                    .ok()?;
+                source.GetDesc(&mut desc).ok()?;
+            }
+            if params.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER != 0 {
+                return None;
+            }
+            (None, [desc.Width, desc.Height], desc.Format)
+        } else {
+            let src = Attachment::from_surface(d, source)?;
+            if src.key() == output.key() || batch.is_some_and(|b| b.awaiting_copy) {
+                return None;
+            }
+            (Some(version(src.key())?), src.size, src.format)
+        };
+        let (origin, extent) = bounds(from, size)?;
         let region = blit::Region {
-            origin: [l as u32, t as u32],
-            extent: [(r - l) as u32, (b - t) as u32],
+            origin,
+            extent,
+            offset,
+            patch,
             size: output.size,
             linear: u32::from(filter == D3DTEXF_LINEAR),
-            opaque: u32::from(output.format == D3DFMT_X8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8),
+            opaque: u32::from(output.format == D3DFMT_X8R8G8B8 || format == D3DFMT_X8R8G8B8),
         };
-        Some(Self {
+        Some(Snapshot {
             output,
-            after: batch.packets.len(),
+            source: input,
+            previous,
+            after: batch.map_or(0, |b| b.packets.len()),
             region,
         })
+    }
+
+    pub fn before_scene(&mut self, snapshot: Snapshot) {
+        self.early.push(snapshot);
+    }
+}
+
+impl Snapshot {
+    pub fn needs_replay(&self, batch: &Batch) -> bool {
+        // A texture-to-texture transfer is independent of queued main draws
+        // unless one still needs the old native destination during replay.
+        if self.source.is_none() {
+            return true;
+        }
+        let dest = self.output.key();
+        batch.textures.contains_key(&dest)
+            && batch.packets[batch.replayed..]
+                .iter()
+                .flat_map(|p| p.material.textures())
+                .flatten()
+                .any(|s| s.target.is_some_and(|(key, _)| key == dest))
     }
 
     pub fn commit(self, batch: &mut Batch) {
@@ -218,6 +304,7 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct Targets {
     saved: Vec<Batch>,
+    early: Vec<Snapshot>,
     slots: Vec<Slot>,
     copies: blit::Cache,
 }
@@ -243,10 +330,12 @@ impl FrameWork {
 
 impl Targets {
     pub fn forget(&mut self) {
+        self.early.clear();
         self.saved.clear();
     }
 
     pub fn switched(&mut self, recorded: Option<Batch>, current: &IDirect3DSurface9) {
+        self.early.clear();
         // Rebinding makes the previous version unusable, even if the
         // upcoming write is only a partial clear or unsupported native draw.
         let Ok(current) = current.cast::<IUnknown>() else {
@@ -298,13 +387,18 @@ impl Targets {
         self.saved.iter().map(|b| b.packets.len()).sum()
     }
 
-    pub fn expose(&self, batch: &mut Batch) {
+    pub fn expose(&mut self, batch: &mut Batch) {
         for target in self.saved.iter().filter_map(|b| b.offscreen.as_ref()) {
             let key = target.key();
             batch.textures.insert(
                 key,
                 textures::Surface::rendered(key, 0, target.size, target.format),
             );
+        }
+        if batch.offscreen.is_none() {
+            for snapshot in self.early.drain(..) {
+                snapshot.commit(batch);
+            }
         }
     }
 
@@ -321,6 +415,14 @@ impl Targets {
             return Ok(out);
         }
         let mut needed: HashSet<_> = inputs(scene).collect();
+        // A copy may be the sole consumer of an earlier image. Walk the
+        // ordered versions backwards before pruning either copies or passes.
+        for (i, snapshot) in scene.copies.iter().enumerate().rev() {
+            if needed.contains(&(snapshot.output.key(), (i + 1) as u8)) {
+                needed.extend(snapshot.source);
+                needed.extend(snapshot.previous);
+            }
+        }
         for batch in self.saved.iter().rev() {
             if batch
                 .offscreen
@@ -381,9 +483,20 @@ impl Targets {
             if !needed.contains(&key) {
                 continue;
             }
-            let (action, created) =
-                self.copies
-                    .prepare(assets, out.copies.len(), snapshot.after, snapshot.region)?;
+            let resolve = |key| {
+                out.images
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| invalid("missing colour copy input"))
+            };
+            let (action, created) = self.copies.prepare(
+                assets,
+                out.copies.len(),
+                snapshot.after,
+                snapshot.region,
+                snapshot.source.map(resolve).transpose()?,
+                snapshot.previous.map(resolve).transpose()?,
+            )?;
             totals.uploads += u64::from(created);
             out.images.insert(key, action.image());
             out.copies.push(action);

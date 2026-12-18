@@ -1,24 +1,32 @@
-// The destination is a complete single-level image. Use pixel centres
-// in the selected source rectangle, including for non-integral scale factors.
+// Each operation writes a new image. A partial write samples the previous
+// version outside the patch, so later readers cannot modify earlier results.
 cbuffer Region : register(b0) {
     uint2 origin;
     uint2 extent;
     uint2 outputSize;
     uint bilinear;
     uint opaque;
+    uint2 offset;
+    uint2 patchSize;
     uint2 whole;
     uint2 fraction;
 };
 Texture2D<float4> colour : register(t0);
+Texture2D<float4> previous : register(t1);
 RWTexture2D<unorm float4> result : register(u0);
 
 [numthreads(8, 8, 1)]
 void transfer(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= outputSize)) return;
+    uint2 local = id.xy - offset;
+    if (any(local >= patchSize)) {
+        result[id.xy] = previous[id.xy];
+        return;
+    }
     // At most 4096 destinations per axis. The low part of the 20-bit
     // step fits a uint even after adding the half-pixel offset.
-    uint2 base = (2 * id.xy + 1) * whole * 128;
-    uint2 subpixel = (id.xy * fraction + (fraction >> 1)) >> 12;
+    uint2 base = (2 * local + 1) * whole * 128;
+    uint2 subpixel = (local * fraction + (fraction >> 1)) >> 12;
     float2 centre = float2(base + subpixel) / 256.0;
     float4 value;
     if (bilinear) {

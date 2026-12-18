@@ -652,7 +652,8 @@ impl Packet {
                     continue;
                 };
                 // Render targets were drawn natively at capture time. The
-                // state block restores that exact slot. All writes are barriers.
+                // state block restores that slot. Pending readers run before
+                // any write that could change the version they sample.
                 if texture.target.is_some() {
                     continue;
                 }

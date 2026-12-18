@@ -199,6 +199,7 @@ enum Scene {
     TargetChain,
     Copies,
     Filter,
+    TexturePatch,
     Skin,
     Dynamic,
     Lights,
@@ -268,6 +269,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         }
         Scene::Filter => {
             common::copies::half(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
+        Scene::TexturePatch => {
+            common::copies::patch(&native, 47);
             common::read_back_buffer(&native).unwrap()
         }
         Scene::Targets => {
@@ -452,6 +457,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::TargetChain
                 | Scene::Copies
                 | Scene::Filter
+                | Scene::TexturePatch
         ) {
             let (name, uploads, draws) = if let Scene::Effect(profile) = scene {
                 common::effects::Effect::new(&d, profile).draw(&d, true);
@@ -520,6 +526,9 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::Filter) {
                 common::copies::half(&d);
                 ("filter", 2, 129)
+            } else if matches!(scene, Scene::TexturePatch) {
+                common::copies::patch(&d, 47);
+                ("texture_patch", 8, 2)
             } else if matches!(scene, Scene::Targets) {
                 common::targets::draw(&d);
                 ("targets", 6, 2)
@@ -722,6 +731,7 @@ fn main() -> std::io::Result<()> {
                 Scene::TargetChain,
                 Scene::Copies,
                 Scene::Filter,
+                Scene::TexturePatch,
                 Scene::Skin,
                 Scene::Dynamic,
                 Scene::Lights,

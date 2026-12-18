@@ -251,3 +251,163 @@ fn hardware_copy_frame_replacement() {
     assert_eq!(t.uploads, 2);
     assert_eq!(diff, 0);
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_copy_texture_chain() {
+    use std::time::{Duration, Instant};
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    patch(&native, 47);
+    let expected = read_back_buffer(&native).unwrap();
+    for (x, y, color) in [
+        (1, 1, [101, 52, 172, 127]),
+        (65, 1, [240, 49, 47, 170]),
+        (112, 1, [17, 50, 205, 187]),
+        (112, 32, [240, 49, 47, 170]),
+        (122, 32, [17, 50, 205, 187]),
+    ] {
+        assert_eq!(expected[x + y * 128], color);
+    }
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    api.set_frame_limit(30).unwrap();
+    for phase in 1..=47 {
+        patch(api.device(), phase);
+        show(api.device());
+    }
+    let t = api.totals();
+    println!("copy chain {t:?} {:?}", api.last_error());
+    assert_eq!(
+        (
+            t.frames,
+            t.accepted_draws,
+            t.replayed_draws,
+            t.native_frames
+        ),
+        (47, 94, 0, 0)
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while api.progress().unwrap().completed != t.frames {
+        assert!(Instant::now() < deadline, "{:?}", api.progress());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let p = api.progress().unwrap();
+    assert!(p.latest.as_ref().unwrap().is_ok(), "{p:?}");
+    assert_eq!(p.texture_passes, p.passes);
+    assert_eq!(p.texture_draws, 2 * p.passes);
+    assert_eq!(p.colour_copies, 3 * p.passes);
+    let actual = finish_offscreen(&api).pixels().unwrap();
+    let (diff, max) = compare(&actual, &expected);
+    println!(
+        "copy chain submitted=47 rendered={} replaced={} copies={} replays={} uploads={} pixels=8192 differences={diff} max={max}",
+        p.rendered, p.replaced, p.colour_copies, t.replayed_draws, t.uploads
+    );
+    assert_eq!(diff, 0);
+}
+
+fn rewrite(d: &IDirect3DDevice9, read_first: bool) {
+    use common::targets::face;
+    let a = texture(d, [128, 64], D3DFMT_A8R8G8B8);
+    let b = texture(d, [64, 64], D3DFMT_A8R8G8B8);
+    // SAFETY: version one must remain available to native readers until
+    // all deferred draws using it have completed. Both copies are in bounds.
+    unsafe {
+        let back = d.GetRenderTarget(0).unwrap();
+        let dst = a.GetSurfaceLevel(0).unwrap();
+        let temp = b.GetSurfaceLevel(0).unwrap();
+        let left = RECT {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        let right = RECT {
+            left: 64,
+            top: 0,
+            right: 128,
+            bottom: 64,
+        };
+        common::begin_native(d);
+        face(d, 0., 0., 64., 64., 0x76123456);
+        face(d, 64., 0., 64., 64., 0xee3300ca);
+        d.EndScene().unwrap();
+        d.StretchRect(&back, null(), &dst, null(), D3DTEXF_NONE)
+            .unwrap();
+        if read_first {
+            d.StretchRect(&dst, &left, &temp, null(), D3DTEXF_NONE)
+                .unwrap();
+            d.BeginScene().unwrap();
+            panel(d, &a, 0., 64.);
+            d.EndScene().unwrap();
+        } else {
+            d.BeginScene().unwrap();
+            face(d, 0., 0., 128., 64., 0xca892012);
+            d.EndScene().unwrap();
+            d.StretchRect(&back, &left, &temp, null(), D3DTEXF_NONE)
+                .unwrap();
+        }
+        d.StretchRect(&temp, null(), &dst, &right, D3DTEXF_NONE)
+            .unwrap();
+        d.BeginScene().unwrap();
+        panel(d, &a, 64., 64.);
+        d.EndScene().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_copy_preserves_native_and_gpu_versions() {
+    for read_first in [true, false] {
+        let host = hidden_window();
+        let native = common::device9(host.0).unwrap();
+        rewrite(&native, read_first);
+        let expected = read_back_buffer(&native).unwrap();
+        assert_eq!(
+            expected[40],
+            if read_first {
+                [51, 0, 202, 238]
+            } else {
+                [137, 32, 18, 202]
+            }
+        );
+        assert_eq!(expected[70], [18, 52, 86, 118]);
+        assert_eq!(
+            expected[105],
+            if read_first {
+                [18, 52, 86, 118]
+            } else {
+                [137, 32, 18, 202]
+            }
+        );
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        for observe in [true, false] {
+            rewrite(api.device(), read_first);
+            if observe {
+                let read = read_back_buffer(api.device()).unwrap();
+                assert_eq!(compare(&read, &expected), (0, 0));
+            }
+            show(api.device());
+        }
+        let t = api.totals();
+        assert_eq!(
+            (
+                t.frames,
+                t.accepted_draws,
+                t.replayed_draws,
+                t.native_frames
+            ),
+            (1, 8, 7, 1),
+            "{t:?} {:?}",
+            api.last_error()
+        );
+        let actual = finish_offscreen(&api).pixels().unwrap();
+        let (diff, max) = compare(&actual, &expected);
+        println!(
+            "copy overwrite observed={read_first} replays={} pixels=8192 differences={diff} max={max}",
+            t.replayed_draws
+        );
+        assert_eq!(diff, 0);
+    }
+}
