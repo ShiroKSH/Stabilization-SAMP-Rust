@@ -11,7 +11,7 @@ use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11PixelShader, ID3D11VertexShader};
-use windows::core::{Interface, Result, s};
+use windows::core::{BOOL, Interface, Result, s};
 
 pub(super) struct Pair {
     pub device: ID3D11Device,
@@ -118,6 +118,7 @@ struct Varying {
         let vertex = if let Some(v) = &self.vertex {
             source.push_str("Varying transform9(Input v) {\nVarying result=(Varying)0;\n");
             source.push_str(&locals);
+            let _ = writeln!(source, "const uint boolOffset={}u;", v.constants.len());
             source.push_str(&v.body);
             source.push_str(
                 "
@@ -168,6 +169,7 @@ Pixel fixedSurfaceInput(Input v) {
             "float4 shade9({input} p):SV_Target {{\nfloat4 result=0;"
         );
         source.push_str(&locals);
+        let _ = writeln!(source, "const uint boolOffset={}u;", pixel.constants.len());
         source.push_str(&pixel.body);
         source.push_str("testAlpha(p.threshold,saturate(result));\nreturn result;\n}\n");
         let code = compile(&source, s!("shade9"), s!("ps_5_0"))?;
@@ -331,21 +333,17 @@ impl Cache {
                 return Err(invalid("missing programmable vertex input"));
             }
         }
-        let vertex = program
-            .vertex
-            .as_ref()
-            .map_or(&[][..], |s| s.constants.as_slice());
-        let pixel = program
-            .pixel
-            .as_ref()
-            .map_or(&[][..], |s| s.constants.as_slice());
-        let split = vertex.len();
-        let mut values = vec![[0f32; 4]; split + pixel.len()];
+        let rows = |stage: &tokens::Stage| stage.constants.len() + stage.booleans.len();
+        let split = program.vertex.as_ref().map_or(0, rows);
+        let mut values = vec![[0f32; 4]; split + program.pixel.as_ref().map_or(0, rows)];
         // SAFETY: read only referenced float4 registers from this device.
         // Consecutive indices share one call, bounded by the snapshot size.
-        for (is_vertex, indices, offset) in [(true, vertex, 0), (false, pixel, split)] {
+        for (is_vertex, stage, offset) in
+            [(true, &program.vertex, 0), (false, &program.pixel, split)]
+        {
+            let Some(stage) = stage else { continue };
             let mut start = offset;
-            for run in indices.chunk_by(|a, b| *b == *a + 1) {
+            for run in stage.constants.chunk_by(|a, b| *b == *a + 1) {
                 unsafe {
                     let dst = values.as_mut_ptr().add(start).cast::<f32>();
                     if is_vertex {
@@ -355,6 +353,20 @@ impl Cache {
                     }
                 }
                 start += run.len();
+            }
+            // Boolean constants are per draw, just like floating-point rows.
+            // A shader-local DEFB is resolved by the decoder and has no slot.
+            for &n in &stage.booleans {
+                let mut flag = BOOL::default();
+                unsafe {
+                    if is_vertex {
+                        device.GetVertexShaderConstantB(n, &mut flag, 1)?;
+                    } else {
+                        device.GetPixelShaderConstantB(n, &mut flag, 1)?;
+                    }
+                }
+                values[start][0] = f32::from(flag.as_bool());
+                start += 1;
             }
         }
         if !values.iter().flatten().all(|v| v.is_finite()) {

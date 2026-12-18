@@ -938,7 +938,7 @@ fn hardware_ordinary_programs_recreated_after_reset() {
 #[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_programs() {
     use std::ptr::null;
-    for version in [101, 102, 1, 11, 12, 13, 14, 0, 2, 3] {
+    for version in [33, 101, 102, 1, 11, 12, 13, 14, 0, 2, 3] {
         let host = hidden_window();
         let d = common::device9(host.0).unwrap();
         let effect = common::effects::Effect::new(&d, version);

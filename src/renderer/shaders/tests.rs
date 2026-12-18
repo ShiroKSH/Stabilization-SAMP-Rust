@@ -73,6 +73,57 @@ fn fixed_pixel_input_requires_a_complete_diffuse_output() {
 }
 
 #[test]
+fn conditional_outputs_must_be_written_on_each_path() {
+    let condition = [0x01000028, 0xe0e40802];
+    let write = &MOV[1..4];
+    let stage = |parts: &[&[u32]]| {
+        let mut words = vec![MOV[0]];
+        for part in parts {
+            words.extend_from_slice(part);
+        }
+        words.push(0xffff);
+        Program::decode(None, Some(&words)).and_then(|p| p.pixel)
+    };
+    let yes = stage(&[&condition, write, &[42], write, &[43]]).unwrap();
+    assert_eq!(
+        (yes.constants.as_slice(), yes.booleans.as_slice()),
+        (&[3][..], &[2][..])
+    );
+    let immediate = [0x0200002f, 0xe00f0802, 1];
+    let fixed = stage(&[&immediate, &condition, write, &[42], write, &[43]]).unwrap();
+    assert!(fixed.booleans.is_empty());
+    assert!(fixed.body.contains("if (true)"));
+    assert!(stage(&[&condition, write, &[43]]).is_none());
+    assert!(stage(&[&condition, write, &[42, 43]]).is_none());
+    assert!(stage(&[write, &condition]).is_none());
+    assert!(stage(&[write, &[43]]).is_none());
+    assert!(stage(&[write, &[42]]).is_none());
+    assert!(stage(&[write, &condition, &[42, 42, 43]]).is_none());
+    assert!(stage(&[write, &condition, &[43]]).is_some());
+    assert!(stage(&[&condition, write, &[42], &condition, write, &[43, 43]]).is_none());
+    assert!(stage(&[write, &condition.repeat(8), &[43; 8]]).is_some());
+    assert!(stage(&[write, &condition.repeat(9), &[43; 9]]).is_none());
+    assert!(stage(&[write, &[condition[0], condition[1] + 14], &[43]]).is_none());
+}
+
+#[test]
+fn comparison_branches_validate_operands_and_operator() {
+    for mode in 0..=7 {
+        let mut code = vec![MOV[0], 0x02000029 | (mode << 16), 0xa0000000, 0xa0550001];
+        code.extend_from_slice(&MOV[1..4]);
+        code.push(42);
+        code.extend_from_slice(&MOV[1..4]);
+        code.extend([43, 0xffff]);
+        assert_eq!(
+            Program::decode(None, Some(&code)).is_some(),
+            (1..=6).contains(&mode)
+        );
+        code[2] = 0xa0e40000;
+        assert!(Program::decode(None, Some(&code)).is_none());
+    }
+}
+
+#[test]
 fn byte_count_must_be_bounded_aligned_and_stable() {
     for bytes in [0, 4, 7, 11, 16388, u32::MAX] {
         assert!(

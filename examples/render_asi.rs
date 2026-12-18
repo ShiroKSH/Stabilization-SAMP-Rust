@@ -320,6 +320,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                     1 => ("pair1", 4, 9),
                     14 => ("pixel14", 11, 9),
                     2 => ("pair2", 5, 9),
+                    33 => ("branches", 4, 9),
                     101 => ("vertex1", 4, 9),
                     102 => ("vertex2", 4, 9),
                     _ => ("pair3", 5, 9),
@@ -508,6 +509,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Effect(14),
                 Scene::Effect(2),
                 Scene::Effect(3),
+                Scene::Effect(33),
                 Scene::Effect(101),
                 Scene::Effect(102),
             ] {

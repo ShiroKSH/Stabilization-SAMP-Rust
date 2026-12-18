@@ -68,6 +68,30 @@ float4 main(float4 color:COLOR0, float2 uv:TEXCOORD0):COLOR0 {
     return mixed*tint;
 }";
 
+const CONDITIONAL_VERTEX: &str = r"
+float4 offset : register(c4);
+bool flip : register(b3);
+void main(float4 position:POSITION, float4 color:COLOR0, float2 uv:TEXCOORD0,
+          out float4 clip:POSITION, out float4 ink:COLOR0, out float2 tex:TEXCOORD0) {
+    clip=position+offset;
+    ink=color;
+    [branch] if(flip) tex=uv.yx;
+    else tex=uv;
+}";
+
+const CONDITIONAL_PIXEL: &str = r"
+sampler2D image:register(s0);
+float4 tint:register(c3);
+bool recolor:register(b2);
+float4 main(float4 color:COLOR0, float2 uv:TEXCOORD0):COLOR0 {
+    float4 value=tex2D(image, uv);
+    [branch] if(recolor) {
+        [branch] if(uv.x > uv.y) value=value.bgra;
+        else value=value.grba;
+    }
+    return value * color * tint;
+}";
+
 fn texture(d: &IDirect3DDevice9, shift: u32) -> IDirect3DTexture9 {
     // SAFETY: all writes stay inside a locked 4x4 managed surface.
     unsafe {
@@ -102,6 +126,7 @@ fn texture(d: &IDirect3DDevice9, shift: u32) -> IDirect3DTexture9 {
 pub struct Effect {
     vertex: Option<IDirect3DVertexShader9>,
     matrix: bool,
+    conditional: bool,
     pixel: Option<IDirect3DPixelShader9>,
     images: [IDirect3DTexture9; 2],
 }
@@ -165,14 +190,20 @@ impl Effect {
             return Self {
                 vertex: None,
                 matrix: false,
+                conditional: false,
                 pixel: Some(unsafe { device.CreatePixelShader(words.as_ptr()).unwrap() }),
                 images: [texture(device, 16), texture(device, 8)],
             };
         }
+        let conditional = version == 33;
         let v = (version != 0).then(|| {
             compile(
-                VERTEX,
-                if version == 3 {
+                if conditional {
+                    CONDITIONAL_VERTEX
+                } else {
+                    VERTEX
+                },
+                if version == 3 || conditional {
                     s!("vs_3_0")
                 } else {
                     s!("vs_2_0")
@@ -180,8 +211,12 @@ impl Effect {
             )
         });
         let p = compile(
-            PIXEL,
-            if version == 3 {
+            if conditional {
+                CONDITIONAL_PIXEL
+            } else {
+                PIXEL
+            },
+            if version == 3 || conditional {
                 s!("ps_3_0")
             } else {
                 s!("ps_2_0")
@@ -192,6 +227,7 @@ impl Effect {
             Self {
                 vertex: v.map(|v| device.CreateVertexShader(v.as_ptr()).unwrap()),
                 matrix: false,
+                conditional,
                 pixel: Some(device.CreatePixelShader(p.as_ptr()).unwrap()),
                 images: [texture(device, 16), texture(device, 8)],
             }
@@ -232,6 +268,12 @@ impl Effect {
             d.SetFVF(pos | D3DFVF_DIFFUSE | D3DFVF_TEX1).unwrap();
             for tile in 0..8 {
                 let x = tile as f32;
+                if self.conditional {
+                    let flip = windows::core::BOOL::from((tile & 2 != 0) ^ reverse);
+                    let recolor = windows::core::BOOL::from((tile & 1 != 0) ^ reverse);
+                    d.SetVertexShaderConstantB(3, &flip, 1).unwrap();
+                    d.SetPixelShaderConstantB(2, &recolor, 1).unwrap();
+                }
                 let offset = [x * 0.25 - 5., 0., 0., 0.];
                 let tint = [
                     if reverse { 1. - x / 8. } else { (1. + x) / 8. },

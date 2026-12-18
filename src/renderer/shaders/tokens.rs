@@ -1,5 +1,6 @@
 //! Decode immutable D3D9 token streams. Only fixed templates, register indices
 //! and numeric literals reach HLSL. Comment payloads never enter the source.
+mod flow;
 use std::fmt::Write;
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::Win32::Graphics::Direct3D9::{
@@ -19,6 +20,7 @@ const FIELDS: [&str; 6] = ["position", "normal", "c0", "c1", "uv0", "uv1"];
 pub(super) struct Stage {
     pub body: String,
     pub constants: Vec<u32>,
+    pub booleans: Vec<u32>,
     pub inputs: [u8; 6],
     pub outputs: [u8; 6],
     pub samplers: u8,
@@ -38,6 +40,8 @@ struct Writer {
     declarations: [Option<usize>; 16],
     targets: [Option<usize>; 12],
     defined: [bool; 256],
+    literals: [Option<bool>; 16],
+    branches: Vec<flow::Branch>,
     declared_samplers: u8,
     written: u8,
     started: bool,
@@ -471,10 +475,13 @@ impl Writer {
         }
         let op = D3DSHADER_INSTRUCTION_OPCODE_TYPE((token & D3DSI_OPCODE_MASK) as i32);
         let control = (token >> 16) & 255;
-        if control != 0 && op != D3DSIO_TEX {
+        if control != 0 && !matches!(op, D3DSIO_TEX | D3DSIO_IFC) {
             return None;
         }
         match (op, params) {
+            (D3DSIO_DEFB | D3DSIO_IF | D3DSIO_IFC | D3DSIO_ELSE | D3DSIO_ENDIF, _) => {
+                return self.flow(op, control, params);
+            }
             (D3DSIO_DCL, [usage, dst]) => return self.declare(*usage, *dst),
             (D3DSIO_DEF, [dst, data @ ..]) => return self.define(*dst, data),
             (D3DSIO_NOP, []) => return Some(()),
@@ -533,6 +540,8 @@ fn parse(words: &[u32], kind: Kind) -> Option<Stage> {
         declarations: [None; 16],
         targets: [None; 12],
         defined: [false; 256],
+        literals: [None; 16],
+        branches: Vec::new(),
         declared_samplers: 0,
         written: 0,
         started: false,
@@ -543,7 +552,8 @@ fn parse(words: &[u32], kind: Kind) -> Option<Stage> {
             if version == 1 && kind != Kind::Vertex {
                 writer.stage.body.push_str("result=r0;\n");
             }
-            return (tail.is_empty() && writer.written == 15).then_some(writer.stage);
+            return (tail.is_empty() && writer.written == 15 && writer.branches.is_empty())
+                .then_some(writer.stage);
         }
         if word & 0x8000_ffff == D3DSIO_COMMENT.0 as u32 {
             stream = tail.get((word >> 16) as usize..)?;
