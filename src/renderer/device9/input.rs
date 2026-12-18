@@ -332,6 +332,15 @@ impl Geometry {
     }
 }
 impl Packet {
+    pub fn captured_bytes(&self) -> usize {
+        self.geometry_bytes()
+            + self
+                .material
+                .lighting
+                .as_ref()
+                .map_or(0, |l| size_of_val(l.rows.as_ref()))
+    }
+
     pub fn geometry_bytes(&self) -> usize {
         self.geometry.source.data.len()
             + self.geometry.palette.len() * size_of::<Bone>()
@@ -343,6 +352,7 @@ impl Packet {
         draw.blend = self.material.blend;
         draw.raster = self.material.raster;
         draw.fog = self.material.fog;
+        draw.lighting = self.material.lighting.clone();
         draw.alpha_test = self.material.cutoff;
         draw.texture = texture;
         draw

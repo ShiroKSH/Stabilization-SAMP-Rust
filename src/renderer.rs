@@ -4,6 +4,8 @@ pub mod bridge;
 pub mod d3d9;
 pub mod device9;
 mod display;
+mod lighting;
+pub use lighting::Lighting;
 mod pipeline;
 mod scene;
 mod sharing;
@@ -56,6 +58,7 @@ pub struct Renderer {
     white: Texture,
     commands: Commands,
     stream: Stream,
+    lights: lighting::LightStream,
     display: Option<display::Display>,
     publisher: Option<sharing::Publisher>,
 }
@@ -76,6 +79,7 @@ impl Renderer {
             white,
             commands: Commands::default(),
             stream: Stream::default(),
+            lights: Default::default(),
             display: None,
             publisher: None,
         })
@@ -105,6 +109,13 @@ impl Renderer {
 
     pub fn draw(&mut self, frame: &Frame, pool: &Executor) -> Result<FrameStats> {
         if frame.draws.len() > 262_144
+            || frame
+                .draws
+                .iter()
+                .filter_map(|d| d.lighting.as_ref())
+                .map(|l| l.rows.len())
+                .sum::<usize>()
+                > 1 << 22
             || !frame
                 .clear
                 .iter()
@@ -112,6 +123,11 @@ impl Renderer {
                 .all(|v| v.is_finite())
             || frame.draws.iter().any(|d| {
                 !self.assets.owns(&d.mesh, d.texture.as_ref())
+                    || (d
+                        .lighting
+                        .as_ref()
+                        .is_some_and(|l| l.shaded || l.vertex_specular)
+                        && d.mesh.0.light_vertices.is_none())
                     || (d.raster.sampling.anisotropy != Anisotropy::Off
                         && !d.raster.sampling.supports_anisotropy())
                     || d.raster.scissor.is_some_and(|[x, y, r, b]| {
@@ -139,11 +155,22 @@ impl Renderer {
         } else {
             None
         };
+        let lights = self
+            .lights
+            .fill(&self.assets.device, ctx, &self.commands.lights)?;
         self.target.bind(ctx, &frame.clear);
         if let Some(stream) = stream {
             self.pipeline.bind(ctx);
-            let strides = [size_of::<Vertex>() as u32, size_of::<Instance>() as u32];
-            let offsets = [0u32; 2];
+            // SAFETY: the light table and normal buffers belong to this device.
+            unsafe {
+                ctx.VSSetShaderResources(0, Some(&[lights]));
+            }
+            let strides = [
+                size_of::<Vertex>() as u32,
+                size_of::<Instance>() as u32,
+                size_of::<lighting::LightVertex>() as u32,
+            ];
+            let offsets = [0u32; 3];
             let mut last = None;
             let mut last_raster = None;
             for batch in &self.commands.groups {
@@ -158,13 +185,17 @@ impl Renderer {
                     self.pipeline.material(ctx, item.blend);
                     last = Some(item.blend);
                 }
-                let buffers = [Some(mesh.vertices.clone()), Some(stream.clone())];
-                // SAFETY: the input layout has two streams. Batch ranges are
+                let buffers = [
+                    Some(mesh.vertices.clone()),
+                    Some(stream.clone()),
+                    mesh.light_vertices.clone(),
+                ];
+                // SAFETY: instances needing a secondary stream were checked above. Batch ranges are
                 // contiguous slices of the mapped array, all indices validated on upload.
                 unsafe {
                     ctx.IASetVertexBuffers(
                         0,
-                        2,
+                        3,
                         Some(buffers.as_ptr()),
                         Some(strides.as_ptr()),
                         Some(offsets.as_ptr()),
@@ -179,6 +210,7 @@ impl Renderer {
         // SAFETY: release target bindings before copies, resize or presentation.
         unsafe {
             ctx.OMSetRenderTargets(None, None);
+            ctx.VSSetShaderResources(0, Some(&[None]));
             ctx.PSSetShaderResources(0, Some(&[None]));
         }
         self.target.resolve(ctx);

@@ -114,7 +114,6 @@ plain {
     GetMaterial(a: *mut D3DMATERIAL9) -> HRESULT;
     SetLight(a: u32, b: *const D3DLIGHT9) -> HRESULT;
     GetLight(a: u32, b: *mut D3DLIGHT9) -> HRESULT;
-    LightEnable(a: u32, b: BOOL) -> HRESULT;
     GetLightEnable(a: u32, b: *mut BOOL) -> HRESULT;
     SetClipPlane(a: u32, b: *const f32) -> HRESULT;
     GetClipPlane(a: u32, b: *mut f32) -> HRESULT;
@@ -188,6 +187,7 @@ barrier {
     CreateQuery(a: D3DQUERYTYPE, b: *mut *mut c_void) -> HRESULT;
 }
 special {
+    LightEnable;
     CreateVertexBuffer;
     CreateIndexBuffer;
     SetStreamSource;
@@ -205,6 +205,21 @@ special {
     DrawIndexedPrimitive;
     Reset;
 }
+}
+
+unsafe extern "system" fn LightEnable(this: *mut c_void, slot: u32, enabled: BOOL) -> HRESULT {
+    // A caller may use a sparse light index unrelated to MaxActiveLights.
+    let proxy = unsafe { &*this.cast::<Device>() };
+    let native = &proxy.native;
+    let mut state = match proxy.borrow() {
+        Ok(s) => s,
+        Err(e) => return e.code(),
+    };
+    let hr = unsafe { (native.vtable().LightEnable)(native.as_raw(), slot, enabled) };
+    if hr.is_ok() && enabled.as_bool() {
+        state.lights.track(slot);
+    }
+    hr
 }
 
 unsafe extern "system" fn BeginScene(this: *mut c_void) -> HRESULT {

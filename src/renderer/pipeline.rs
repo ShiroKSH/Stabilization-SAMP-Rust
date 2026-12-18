@@ -40,19 +40,19 @@ pub(super) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3D
     }
     code.ok_or_else(|| invalid("shader compiler produced no code"))
 }
-fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 14] {
+fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 16] {
     let element = |semantic, index, format, slot, offset| D3D11_INPUT_ELEMENT_DESC {
         SemanticName: semantic,
         SemanticIndex: index,
         Format: format,
         InputSlot: slot,
         AlignedByteOffset: offset,
-        InputSlotClass: if slot == 0 {
+        InputSlotClass: if slot != 1 {
             D3D11_INPUT_PER_VERTEX_DATA
         } else {
             D3D11_INPUT_PER_INSTANCE_DATA
         },
-        InstanceDataStepRate: slot,
+        InstanceDataStepRate: u32::from(slot == 1),
     };
     [
         element(s!("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0),
@@ -69,6 +69,8 @@ fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 14] {
         element(s!("HAZE"), 1, DXGI_FORMAT_R32_UINT, 1, 76),
         element(s!("HAZE"), 2, DXGI_FORMAT_R32G32_FLOAT, 1, 80),
         element(s!("HAZE"), 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 88),
+        element(s!("LIGHTBASE"), 0, DXGI_FORMAT_R32_UINT, 1, 104),
+        element(s!("NORMAL"), 0, DXGI_FORMAT_R32G32B32A32_UINT, 2, 0),
     ]
 }
 

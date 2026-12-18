@@ -122,6 +122,23 @@ pub struct Fog {
 }
 
 impl Fog {
+    pub(super) fn vertex_alpha([r, g, b]: [u8; 3]) -> Self {
+        Self {
+            color_curve: [r, g, b, 0],
+            depth: 6,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn with_range(mut self) -> Self {
+        self.depth = 5;
+        self
+    }
+
+    pub(super) fn needs_eye_position(&self) -> bool {
+        self.depth == 5
+    }
+
     pub fn new(
         [r, g, b]: [u8; 3],
         curve: FogCurve,
@@ -166,6 +183,7 @@ pub struct Draw {
     pub blend: Blend,
     pub raster: RasterState,
     pub fog: Fog,
+    pub lighting: Option<super::Lighting>,
 }
 impl Draw {
     pub fn new(mesh: Mesh) -> Self {
@@ -178,6 +196,7 @@ impl Draw {
             blend: Blend::Opaque,
             raster: Default::default(),
             fog: Fog::default(),
+            lighting: None,
         }
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
@@ -268,8 +287,9 @@ pub(super) struct Instance {
     pub tint: [u8; 4],
     pub cutoff: f32,
     pub fog: Fog,
+    pub light_base: u32,
 }
-const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 104);
+const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 108);
 
 pub fn compose(left: &Matrix, right: &Matrix) -> Matrix {
     left.map(|row| {
@@ -305,6 +325,7 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
             tint: draw.tint,
             cutoff: f32::from(draw.alpha_test) / 255.,
             fog: draw.fog,
+            light_base: 0,
         });
         unsafe {
             job.slots.add(i).write(value);
@@ -322,6 +343,7 @@ pub(super) struct Group {
 pub(super) struct Commands {
     slots: Vec<Option<Instance>>,
     pub instances: Vec<Instance>,
+    pub lights: Vec<[f32; 4]>,
     pub groups: Vec<Group>,
 }
 impl Commands {
@@ -335,11 +357,21 @@ impl Commands {
         // SAFETY: all ranges fit both slices and project cannot unwind.
         let result = unsafe { pool.dispatch(n, 1024, project, std::ptr::from_ref(&job).cast()) };
         self.instances.clear();
+        self.lights.clear();
         self.groups.clear();
         for (index, slot) in self.slots.iter().enumerate() {
             let Some(instance) = slot else { continue };
             let base = self.instances.len() as u32;
-            self.instances.push(*instance);
+            let mut item = *instance;
+            if let Some(light) = &frame.draws[index].lighting {
+                // Row count is capped at 2^22. Reserve the high bits for
+                // calculated lighting and unlit vertex highlights.
+                item.light_base = self.lights.len() as u32
+                    | (u32::from(light.shaded) << 31)
+                    | (u32::from(light.vertex_specular) << 30);
+                self.lights.extend_from_slice(&light.rows);
+            }
+            self.instances.push(item);
             // Only merge adjacent compatible draws. Preserve equal-depth ordering,
             // alpha composition and overlay boundaries.
             if let Some(last) = self.groups.last_mut()

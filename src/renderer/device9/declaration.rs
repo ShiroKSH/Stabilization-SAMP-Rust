@@ -48,7 +48,8 @@ fn parse(elements: &[D3DVERTEXELEMENT9]) -> Result<Input> {
     if end.Stream != 255 || end.Type != D3DDECLTYPE_UNUSED.0 as u8 {
         return Err(invalid("missing vertex declaration terminator"));
     }
-    let (mut position, mut diffuse, mut uv) = (None, None, None);
+    let (mut position, mut normal, mut diffuse, mut uv) = (None, None, None, None);
+    let mut specular = None;
     let mut flags = 0;
     let mut weights = 0;
     let mut indexed = false;
@@ -87,12 +88,18 @@ fn parse(elements: &[D3DVERTEXELEMENT9]) -> Result<Input> {
                 4
             }
             (D3DDECLUSAGE_NORMAL, 0, D3DDECLTYPE_FLOAT3) if flags & D3DFVF_NORMAL == 0 => {
+                normal = Some(at);
                 flags |= D3DFVF_NORMAL;
                 12
             }
             (D3DDECLUSAGE_COLOR, 0, D3DDECLTYPE_D3DCOLOR) if diffuse.is_none() => {
                 diffuse = Some(at);
                 flags |= D3DFVF_DIFFUSE;
+                4
+            }
+            (D3DDECLUSAGE_COLOR, 1, D3DDECLTYPE_D3DCOLOR) if specular.is_none() => {
+                specular = Some(at);
+                flags |= D3DFVF_SPECULAR;
                 4
             }
             (D3DDECLUSAGE_TEXCOORD, 0, D3DDECLTYPE_FLOAT2) if uv.is_none() => {
@@ -124,7 +131,9 @@ fn parse(elements: &[D3DVERTEXELEMENT9]) -> Result<Input> {
         fvf: flags,
         channels: Channels {
             position,
+            normal,
             diffuse,
+            specular,
             uv,
         },
         stride: stride as u32,

@@ -1,5 +1,6 @@
-//! Conversion of unlit fixed-function geometry submitted by a Direct3D 9
+//! Conversion of fixed-function geometry submitted by a Direct3D 9
 //! producer. Ownership of the original stream ends at the synchronous upload.
+use super::lighting::LightVertex;
 use super::{Assets, Matrix, Mesh, Texture, Vertex, invalid};
 use crate::executor::{Executor, Report};
 use std::ffi::c_void;
@@ -72,7 +73,9 @@ enum Position {
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 pub(super) struct Channels {
     pub position: usize,
+    pub normal: Option<usize>,
     pub diffuse: Option<usize>,
+    pub specular: Option<usize>,
     pub uv: Option<usize>,
 }
 struct Layout {
@@ -87,6 +90,7 @@ impl Layout {
         if flags
             & !(D3DFVF_POSITION_MASK
                 | D3DFVF_DIFFUSE
+                | D3DFVF_SPECULAR
                 | D3DFVF_NORMAL
                 | D3DFVF_TEX1
                 | D3DFVF_LASTBETA_UBYTE4)
@@ -125,11 +129,16 @@ impl Layout {
             }
             _ => return Err(invalid("unsupported vertex position")),
         };
-        if flags & D3DFVF_NORMAL != 0 {
+        let normal = (flags & D3DFVF_NORMAL != 0).then_some(offset);
+        if normal.is_some() {
             offset += 12;
         }
         let diffuse = (flags & D3DFVF_DIFFUSE != 0).then_some(offset);
         if diffuse.is_some() {
+            offset += 4;
+        }
+        let specular = (flags & D3DFVF_SPECULAR != 0).then_some(offset);
+        if specular.is_some() {
             offset += 4;
         }
         let uv = (flags & D3DFVF_TEX1 != 0).then_some(offset);
@@ -146,17 +155,29 @@ impl Layout {
             position,
             fields: Channels {
                 position: 0,
+                normal,
                 diffuse,
+                specular,
                 uv,
             },
         })
     }
 
-    fn unpack(&self, data: &[u8], palette: &[Matrix]) -> Option<Vertex> {
+    fn unpack(
+        &self,
+        data: &[u8],
+        palette: &[Matrix],
+        normal_palette: &[Option<super::lighting::Normal>],
+    ) -> Option<(Vertex, LightVertex)> {
         let word = |i: usize| [data[i], data[i + 1], data[i + 2], data[i + 3]];
         let scalar = |i| f32::from_le_bytes(word(i));
         let at = self.fields.position;
         let p = [scalar(at), scalar(at + 4), scalar(at + 8)];
+        let source = self
+            .fields
+            .normal
+            .map(|i| [scalar(i), scalar(i + 4), scalar(i + 8)]);
+        let mut normal = source.unwrap_or_default();
         let mut v = Vertex {
             position: p,
             ..Vertex::default()
@@ -175,6 +196,7 @@ impl Layout {
                 };
                 let mut sum = 0.;
                 v.position = [0.; 3];
+                normal = [0.; 3];
                 for (lane, &bone) in bones.iter().take(weights + 1).enumerate() {
                     let weight = if lane == weights {
                         1. - sum
@@ -189,6 +211,15 @@ impl Layout {
                     }
                     sum += weight;
                     let transform = palette.get(bone as usize)?;
+                    if let Some(n) = source {
+                        let matrix = normal_palette.get(bone as usize)?.as_ref()?;
+                        for (axis, value) in normal.iter_mut().enumerate() {
+                            *value += weight
+                                * (n[0] * matrix[0][axis]
+                                    + n[1] * matrix[1][axis]
+                                    + n[2] * matrix[2][axis]);
+                        }
+                    }
                     for (axis, component) in v.position.iter_mut().enumerate() {
                         *component += weight
                             * (p[0] * transform[0][axis]
@@ -206,13 +237,19 @@ impl Layout {
         if let Some(i) = self.fields.uv {
             v.uv = [scalar(i), scalar(i + 4)];
         }
-        Some(v)
+        let specular = self.fields.specular.map_or([0; 4], |i| {
+            let [b, g, r, a] = word(i);
+            [r, g, b, a]
+        });
+        Some((v, LightVertex { normal, specular }))
     }
 }
 struct Decode<'a> {
     layout: Layout,
     stream: &'a Stream<'a>,
     output: *mut Vertex,
+    lights: Option<*mut LightVertex>,
+    normal_palette: Vec<Option<super::lighting::Normal>>,
     failed: AtomicBool,
 }
 
@@ -223,12 +260,18 @@ unsafe fn decode(context: *const c_void, range: Range<usize>) {
     let stride = task.stream.stride;
     for i in range {
         let data = &task.stream.vertices[i * stride..(i + 1) * stride];
-        let Some(v) = task.layout.unpack(data, task.stream.palette) else {
+        let Some((v, light)) = task
+            .layout
+            .unpack(data, task.stream.palette, &task.normal_palette)
+        else {
             task.failed.store(true, Relaxed);
             return;
         };
         unsafe {
             task.output.add(i).write(v);
+            if let Some(out) = task.lights {
+                out.add(i).write(light);
+            }
         }
     }
 }
@@ -253,7 +296,9 @@ impl Stream<'_> {
             };
             if (matches!(layout.position, Position::Skin { .. }) && fields.position != 0)
                 || fields.position > self.stride - size
+                || fields.normal.is_some_and(|i| i > self.stride - 12)
                 || fields.diffuse.is_some_and(|i| i > self.stride - 4)
+                || fields.specular.is_some_and(|i| i > self.stride - 4)
                 || fields.uv.is_some_and(|i| i > self.stride - 8)
             {
                 return Err(invalid("invalid vertex channel offset"));
@@ -266,6 +311,20 @@ impl Stream<'_> {
         }
         let (indices, topology) = self.indices.expand(n, self.primitive)?;
         let mut vertices = vec![Vertex::default(); n];
+        let mut lights = layout
+            .fields
+            .normal
+            .or(layout.fields.specular)
+            .map(|_| vec![LightVertex::default(); n]);
+        let normal_palette =
+            if layout.fields.normal.is_some() && matches!(layout.position, Position::Skin { .. }) {
+                self.palette
+                    .iter()
+                    .map(super::lighting::normal_transform)
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let cutoff = if matches!(layout.position, Position::Skin { .. }) {
             2048
         } else {
@@ -275,6 +334,8 @@ impl Stream<'_> {
             layout,
             stream: self,
             output: vertices.as_mut_ptr(),
+            lights: lights.as_mut().map(Vec::as_mut_ptr),
+            normal_palette,
             failed: AtomicBool::new(false),
         };
         // SAFETY: immutable source slices and n exclusive destination slots.
@@ -282,7 +343,10 @@ impl Stream<'_> {
         if task.failed.load(Relaxed) {
             return Err(invalid("invalid matrix index or vertex weight"));
         }
-        Ok((assets.primitive(&vertices, &indices, topology)?, report))
+        Ok((
+            assets.primitive(&vertices, &indices, topology, lights.as_deref())?,
+            report,
+        ))
     }
 }
 

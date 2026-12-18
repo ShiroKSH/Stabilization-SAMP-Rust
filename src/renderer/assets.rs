@@ -1,3 +1,4 @@
+use super::lighting::LightVertex;
 use super::scene::{Bounds, Vertex};
 use super::{Anisotropy, Driver, invalid, output};
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use windows::core::{Interface, Result};
 pub struct Mesh(pub(super) Arc<Geometry>);
 pub(super) struct Geometry {
     pub vertices: ID3D11Buffer,
+    pub light_vertices: Option<ID3D11Buffer>,
     pub indices: ID3D11Buffer,
     pub count: u32,
     pub topology: D3D_PRIMITIVE_TOPOLOGY,
@@ -136,18 +138,19 @@ impl Assets {
             pSysMem: data.as_ptr().cast(),
             ..Default::default()
         };
-        // SAFETY: called with packed Vertex or u32 slices only. CreateBuffer takes
+        // SAFETY: called with packed vertices, normals or indices. CreateBuffer takes
         // a synchronous copy of exactly ByteWidth bytes.
         unsafe { output(|p| self.device.CreateBuffer(&desc, Some(&init), Some(p))) }
     }
     pub fn mesh(&self, vertices: &[Vertex], indices: &[u32]) -> Result<Mesh> {
-        self.primitive(vertices, indices, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+        self.primitive(vertices, indices, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, None)
     }
     pub(super) fn primitive(
         &self,
         vertices: &[Vertex],
         indices: &[u32],
         topology: D3D_PRIMITIVE_TOPOLOGY,
+        light_vertices: Option<&[LightVertex]>,
     ) -> Result<Mesh> {
         let valid = match topology {
             D3D_PRIMITIVE_TOPOLOGY_POINTLIST => true,
@@ -160,6 +163,9 @@ impl Assets {
         if vertices.len() > 4_194_304
             || indices.len() > 16_777_216
             || indices.is_empty()
+            || light_vertices.is_some_and(|v| {
+                v.len() != vertices.len() || !v.iter().flat_map(|x| x.normal).all(f32::is_finite)
+            })
             || !valid
             || indices.iter().any(|&i| i as usize >= vertices.len())
         {
@@ -168,6 +174,9 @@ impl Assets {
         let bounds = Bounds::from_vertices(vertices).ok_or_else(|| invalid("invalid vertex"))?;
         Ok(Mesh(Arc::new(Geometry {
             vertices: self.upload(vertices, D3D11_BIND_VERTEX_BUFFER)?,
+            light_vertices: light_vertices
+                .map(|n| self.upload(n, D3D11_BIND_VERTEX_BUFFER))
+                .transpose()?,
             indices: self.upload(indices, D3D11_BIND_INDEX_BUFFER)?,
             count: indices.len() as u32,
             topology,

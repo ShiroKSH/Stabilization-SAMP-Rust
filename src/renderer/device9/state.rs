@@ -20,6 +20,7 @@ pub(super) struct Material {
     pub blend: Blend,
     pub raster: RasterState,
     pub fog: Fog,
+    pub lighting: Option<super::super::Lighting>,
     pub cutoff: u8,
     pub texture: Option<Arc<Surface>>,
 }
@@ -293,24 +294,30 @@ fn fog(
     get: impl Fn(D3DRENDERSTATETYPE) -> Result<u32>,
     projection: Matrix,
     eye: Option<Matrix>,
+    secondary: bool,
 ) -> Result<Fog> {
     let mut caps = D3DCAPS9::default();
     unsafe {
         d.GetDeviceCaps(&mut caps)?;
     }
     let table = D3DFOGMODE(get(D3DRS_FOGTABLEMODE)? as i32);
+    let [b, g, r, _] = get(D3DRS_FOGCOLOR)?.to_le_bytes();
+    let mut range = false;
     let (mode, depth) = if table == D3DFOG_NONE {
+        let vertex = D3DFOGMODE(get(D3DRS_FOGVERTEXMODE)? as i32);
+        if secondary && (eye.is_none() || (vertex == D3DFOG_NONE && get(D3DRS_LIGHTING)? == 0)) {
+            return Ok(Fog::vertex_alpha([r, g, b]));
+        }
         let Some(view) = eye else {
             return Err(invalid("native transformed vertex fog"));
         };
-        if get(D3DRS_RANGEFOGENABLE)? != 0 || caps.RasterCaps & D3DPRASTERCAPS_FOGVERTEX as u32 == 0
+        range = get(D3DRS_RANGEFOGENABLE)? != 0;
+        if (range && caps.RasterCaps & D3DPRASTERCAPS_FOGRANGE as u32 == 0)
+            || caps.RasterCaps & D3DPRASTERCAPS_FOGVERTEX as u32 == 0
         {
             return Err(invalid("native vertex fog"));
         }
-        (
-            D3DFOGMODE(get(D3DRS_FOGVERTEXMODE)? as i32),
-            FogDepth::Vertex(view.map(|row| row[2])),
-        )
+        (vertex, FogDepth::Vertex(view.map(|row| row[2])))
     } else {
         if caps.RasterCaps & D3DPRASTERCAPS_FOGTABLE as u32 == 0 {
             return Err(invalid("native pixel fog"));
@@ -343,8 +350,8 @@ fn fog(
         D3DFOG_EXP2 => FogCurve::ExponentialSquared(f32::from_bits(get(D3DRS_FOGDENSITY)?)),
         _ => return Err(invalid("native fog factor")),
     };
-    let [b, g, r, _] = get(D3DRS_FOGCOLOR)?.to_le_bytes();
-    Fog::new([r, g, b], curve, depth)
+    let value = Fog::new([r, g, b], curve, depth)?;
+    Ok(if range { value.with_range() } else { value })
 }
 
 impl Material {
@@ -361,6 +368,7 @@ impl Material {
         extent: [u32; 2],
         count: u32,
         batch: &mut Batch,
+        lights: &super::lights::Slots,
     ) -> Result<Self> {
         let fvf = input.fvf;
         let position = fvf & D3DFVF_POSITION_MASK;
@@ -377,6 +385,7 @@ impl Material {
         if fvf
             & !(D3DFVF_POSITION_MASK
                 | D3DFVF_DIFFUSE
+                | D3DFVF_SPECULAR
                 | D3DFVF_TEX1
                 | D3DFVF_NORMAL
                 | D3DFVF_LASTBETA_UBYTE4)
@@ -403,10 +412,9 @@ impl Material {
             || get(D3DRS_COLORWRITEENABLE)? != 15
             || get(D3DRS_STENCILENABLE)? != 0
             || get(D3DRS_SRGBWRITEENABLE)? != 0
-            || get(D3DRS_SPECULARENABLE)? != 0
             || get(D3DRS_CLIPPLANEENABLE)? != 0
             || get(D3DRS_CLIPPING)? == 0
-            || (!screen && get(D3DRS_LIGHTING)? != 0)
+            || (!screen && get(D3DRS_LIGHTING)? != 0 && input.channels.normal.is_none())
         {
             return Err(invalid("native rendering state"));
         }
@@ -448,9 +456,12 @@ impl Material {
             }
         };
         let fogged = get(D3DRS_FOGENABLE)? != 0;
+        let secondary = input.channels.specular.is_some();
+        let vertex_specular = secondary && get(D3DRS_SPECULARENABLE)? != 0;
+        let mut lighting = None;
         let (world, fog) = if screen {
             let mist = if fogged {
-                fog(d, get, transform(d, D3DTS_PROJECTION)?, None)?
+                fog(d, get, transform(d, D3DTS_PROJECTION)?, None, secondary)?
             } else {
                 Fog::default()
             };
@@ -465,17 +476,34 @@ impl Material {
                 compose(&transform(d, D3DTRANSFORMSTATETYPE(256))?, &view)
             };
             let mut matrix = compose(&eye, &projection);
+            if get(D3DRS_LIGHTING)? != 0 {
+                lighting = Some(lights.capture(d, &view, &eye, input.channels, get)?);
+            }
             let mist = if fogged {
-                fog(d, get, projection, Some(eye))?
+                fog(d, get, projection, Some(eye), secondary)?
             } else {
                 Fog::default()
             };
+            if lighting.is_none() && mist.needs_eye_position() {
+                lighting = Some(super::super::Lighting {
+                    rows: Arc::from([0, 1, 2].map(|c| eye.map(|row| row[c]))),
+                    shaded: false,
+                    vertex_specular,
+                });
+            }
             for row in &mut matrix {
                 row[0] += row[3] / extent[0] as f32;
                 row[1] -= row[3] / extent[1] as f32;
             }
             (matrix, mist)
         };
+        if lighting.is_none() && vertex_specular {
+            lighting = Some(super::super::Lighting {
+                rows: Arc::from([]),
+                shaded: false,
+                vertex_specular: true,
+            });
+        }
         let cull = match D3DCULL(get(D3DRS_CULLMODE)? as i32) {
             D3DCULL_NONE => Cull::None,
             D3DCULL_CW => Cull::Clockwise,
@@ -494,6 +522,7 @@ impl Material {
             cutoff,
             texture,
             fog,
+            lighting,
             raster: RasterState {
                 cull,
                 scissor,

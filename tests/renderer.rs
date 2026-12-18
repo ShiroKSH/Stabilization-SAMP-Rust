@@ -948,6 +948,343 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_lighting_replay() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::lights(&native, 0.63);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(1).unwrap().into()).unwrap();
+    let d = api.device();
+    common::lights(d, 0.63);
+    // SAFETY: force a native readback after changing a sparsely numbered
+    // light. Replay must restore the new light after drawing with its old state.
+    unsafe {
+        let mut spot = D3DLIGHT9::default();
+        d.GetLight(301, &mut spot).unwrap();
+        spot.Diffuse.b = 0.03;
+        d.SetLight(301, &spot).unwrap();
+        d.LightEnable(301, true).unwrap();
+        let pixels = read_back_buffer(d).unwrap();
+        let mut enabled = windows::core::BOOL::default();
+        d.GetLightEnable(301, &mut enabled).unwrap();
+        d.GetLight(301, &mut spot).unwrap();
+        assert!(enabled.as_bool());
+        assert_eq!(spot.Diffuse.b, 0.03);
+        assert_eq!(
+            pixels.iter().zip(&expected).filter(|(p, q)| p != q).count(),
+            0
+        );
+    }
+    assert_eq!(api.totals().replayed_draws, 16);
+    api.close().unwrap();
+}
+
+fn extended_fog(d: &IDirect3DDevice9, range: bool) {
+    use windows::Win32::Foundation::RECT;
+    let world = [[-1f32, 1f32], [1., 1.], [1., -1.], [-1., -1.]];
+    let color = 0xb690602eu32;
+    let specular = |y: f32| if y > 0. { 0xee223305u32 } else { 0x1621095a };
+    let model = world.map(|[x, y]| {
+        [
+            x.to_bits(),
+            y.to_bits(),
+            (0.5 - y * 0.375).to_bits(),
+            color,
+            specular(y),
+        ]
+    });
+    let screen = world.map(|[x, y]| {
+        [
+            ((x + 1.) * 64.).to_bits(),
+            ((1. - y) * 32.).to_bits(),
+            0.5f32.to_bits(),
+            1f32.to_bits(),
+            color,
+            specular(y),
+        ]
+    });
+    begin_native(d);
+    // SAFETY: two complete fans use 20-byte object and 24-byte screen vertices.
+    unsafe {
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_FOGENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_FOGTABLEMODE, D3DFOG_NONE.0 as u32)
+            .unwrap();
+        d.SetRenderState(D3DRS_FOGSTART, 1.35f32.to_bits()).unwrap();
+        d.SetRenderState(D3DRS_FOGEND, 1.8f32.to_bits()).unwrap();
+        d.SetRenderState(D3DRS_FOGDENSITY, 0.58f32.to_bits())
+            .unwrap();
+        d.SetRenderState(D3DRS_FOGCOLOR, 0x003522d9).unwrap();
+        for stripe in 0..8 {
+            let mode = if range && stripe < 3 {
+                [D3DFOG_LINEAR, D3DFOG_EXP, D3DFOG_EXP2][stripe as usize]
+            } else if stripe == 7 {
+                D3DFOG_LINEAR
+            } else {
+                D3DFOG_NONE
+            };
+            d.SetRenderState(D3DRS_RANGEFOGENABLE, u32::from(range && stripe < 3))
+                .unwrap();
+            d.SetRenderState(D3DRS_FOGVERTEXMODE, mode.0 as u32)
+                .unwrap();
+            d.SetRenderState(D3DRS_SPECULARENABLE, u32::from(stripe % 2 == 0))
+                .unwrap();
+            let left = stripe * 16;
+            d.SetScissorRect(&RECT {
+                left,
+                top: 0,
+                right: left + 16,
+                bottom: 64,
+            })
+            .unwrap();
+            if stripe < 5 {
+                d.SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_SPECULAR)
+                    .unwrap();
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, model.as_ptr().cast(), 20)
+                    .unwrap();
+            } else {
+                d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR)
+                    .unwrap();
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, screen.as_ptr().cast(), 24)
+                    .unwrap();
+            }
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_extended_fog() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut caps = D3DCAPS9::default();
+    unsafe {
+        native.GetDeviceCaps(&mut caps).unwrap();
+    }
+    let range = caps.RasterCaps & D3DPRASTERCAPS_FOGRANGE as u32 != 0;
+    extended_fog(&native, range);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    extended_fog(api.device(), range);
+    unsafe {
+        api.device()
+            .Present(
+                std::ptr::null(),
+                std::ptr::null(),
+                HWND::default(),
+                std::ptr::null(),
+            )
+            .unwrap();
+    }
+    let totals = api.totals();
+    assert_eq!(
+        (totals.frames, totals.uploads, totals.accepted_draws),
+        (1, 2, 8),
+        "{:?}",
+        api.last_error()
+    );
+    let actual = finish_offscreen(&api).pixels().unwrap();
+    let mut errors = [0; 8];
+    for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        let stripe = i % 128 / 16;
+        for c in 0..4 {
+            errors[stripe] = errors[stripe].max(a[c].abs_diff(b[c]));
+        }
+    }
+    for i in 0..8 {
+        let at = 32 * 128 + i * 16 + 8;
+        println!(
+            "extended fog stripe={i} D3D9={:?} D3D11={:?}",
+            expected[at], actual[at]
+        );
+    }
+    println!("range fog={range} errors={errors:?}");
+    assert!(errors.iter().all(|&x| x <= 1));
+}
+
+fn lit_joints(d: &IDirect3DDevice9, scale: f32, normalize: bool) {
+    use windows::Win32::Graphics::Direct3D::D3DVECTOR;
+    use windows_numerics::Matrix4x4;
+    let data = [
+        [-0.5f32, 0.5, 0.75],
+        [0.5, 0.5, 0.25],
+        [0.5, -0.5, 0.25],
+        [-0.5, -0.5, 0.75],
+    ]
+    .map(|[x, y, w]| {
+        [
+            x.to_bits(),
+            y.to_bits(),
+            0.25f32.to_bits(),
+            w.to_bits(),
+            u32::from_le_bytes([3, 7, 0, 0]),
+            0.6f32.to_bits(),
+            0,
+            (-0.8f32).to_bits(),
+        ]
+    });
+    let diffuse = D3DCOLORVALUE {
+        r: 0.87,
+        g: 0.69,
+        b: 0.45,
+        a: 1.,
+    };
+    let light = D3DLIGHT9 {
+        Type: D3DLIGHT_DIRECTIONAL,
+        Diffuse: diffuse,
+        Direction: D3DVECTOR {
+            x: 0.3,
+            y: 0.,
+            z: 1.,
+        },
+        ..Default::default()
+    };
+    begin_native(d);
+    // SAFETY: the two matrix indices and single explicit weight match the
+    // declaration. The normal immediately follows the packed indices.
+    unsafe {
+        d.SetFVF(D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_NORMAL)
+            .unwrap();
+        d.SetMaterial(&D3DMATERIAL9 {
+            Diffuse: diffuse,
+            ..Default::default()
+        })
+        .unwrap();
+        d.SetLight(3, &light).unwrap();
+        d.LightEnable(3, true).unwrap();
+        d.SetRenderState(D3DRS_LIGHTING, 1).unwrap();
+        d.SetRenderState(D3DRS_NORMALIZENORMALS, u32::from(normalize))
+            .unwrap();
+        d.SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_1WEIGHTS.0 as u32)
+            .unwrap();
+        d.SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, 1).unwrap();
+        for (index, sx, sz, tx) in [(3, 0.75, 1.25, -0.125), (7, scale, 0.75, 0.125)] {
+            let m = Matrix4x4 {
+                M11: sx,
+                M22: 1.,
+                M33: sz,
+                M44: 1.,
+                M41: tx,
+                ..Default::default()
+            };
+            d.SetTransform(D3DTRANSFORMSTATETYPE(256 + index), &m)
+                .unwrap();
+        }
+        d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, data.as_ptr().cast(), 32)
+            .unwrap();
+        d.EndScene().unwrap();
+        d.SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, 0).unwrap();
+        d.SetRenderState(D3DRS_VERTEXBLEND, 0).unwrap();
+        d.LightEnable(3, false).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_lighting_skin() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9_processing(
+        host.0,
+        [128, 64],
+        D3DMULTISAMPLE_NONE,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
+    )
+    .unwrap();
+    for normalize in [true, false] {
+        lit_joints(&native, 1.25, normalize);
+        let reference = read_back_buffer(&native).unwrap();
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let adapter =
+            device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        let d = adapter.device();
+        for (scale, uploads) in [(0.5, 1), (1.25, 2), (1.25, 2)] {
+            lit_joints(d, scale, normalize);
+            unsafe {
+                d.Present(null(), null(), HWND::default(), null()).unwrap();
+            }
+            assert_eq!(
+                adapter.totals().uploads,
+                uploads,
+                "{:?}",
+                adapter.last_error()
+            );
+        }
+        let output = finish_offscreen(&adapter).pixels().unwrap();
+        let max = output
+            .iter()
+            .flatten()
+            .zip(reference.iter().flatten())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        let coverage = reference.iter().filter(|p| p[0] != 0).count();
+        let center = 32 * 128 + 64;
+        println!(
+            "lit skin normalize={normalize} coverage={coverage} max={max} center D3D9={:?} D3D11={:?}",
+            reference[center], output[center]
+        );
+        assert!(coverage > 1024);
+        assert!(max <= 1);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_lighting() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::lights(&native, 0.63);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let d = api.device();
+    for brightness in [0.18, 0.63] {
+        common::lights(d, brightness);
+        unsafe {
+            d.Present(null(), null(), HWND::default(), null()).unwrap();
+        }
+    }
+    let totals = api.totals();
+    assert_eq!(
+        (totals.frames, totals.accepted_draws, totals.uploads),
+        (2, 32, 1),
+        "{:?}",
+        api.last_error()
+    );
+    let actual = finish_offscreen(&api).pixels().unwrap();
+    let mut samples = std::collections::HashSet::new();
+    for i in 0..16 {
+        let at = 32 * 128 + 8 * i + 4;
+        println!(
+            "lighting stripe={i} D3D9={:?} D3D11={:?}",
+            expected[at], actual[at]
+        );
+        samples.insert(expected[at]);
+    }
+    assert_eq!(samples.len(), 16);
+    let max = actual
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap();
+    let differences = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!(
+        "lighting pixels={} differences={differences} max={max}",
+        actual.len()
+    );
+    assert!(max <= 1);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_anisotropic_samples() {
     use std::ptr::{null, null_mut};
     use windows::Win32::Foundation::RECT;

@@ -469,3 +469,125 @@ pub fn dynamic_geometry(device: &IDirect3DDevice9) {
         device.EndScene().unwrap();
     }
 }
+
+pub fn lights(d: &IDirect3DDevice9, brightness: f32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D::D3DVECTOR;
+    let color = |r, g, b, a| D3DCOLORVALUE { r, g, b, a };
+    let material = D3DMATERIAL9 {
+        Diffuse: color(0.82, 0.73, 0.64, 0.75),
+        Ambient: color(0.48, 0.41, 0.33, 1.),
+        Emissive: color(0.04, 0.02, 0.01, 1.),
+        Specular: color(0.15, 0.45, 0.7, 1.),
+        Power: 6.,
+    };
+    let source = D3DLIGHT9 {
+        Type: D3DLIGHT_DIRECTIONAL,
+        Diffuse: color(brightness, 0.07, 0.02, 1.),
+        Specular: color(0.27, 0.31, 0.52, 1.),
+        Ambient: color(0.03, 0.05, 0.02, 1.),
+        Direction: D3DVECTOR {
+            x: 0.2,
+            y: 0.,
+            z: 1.,
+        },
+        ..Default::default()
+    };
+    let point = D3DLIGHT9 {
+        Type: D3DLIGHT_POINT,
+        Diffuse: color(0.03, 0.67, 0.09, 1.),
+        Position: D3DVECTOR {
+            x: -0.75,
+            y: -0.25,
+            z: -1.5,
+        },
+        Range: 50.,
+        Attenuation0: 1.,
+        Attenuation1: 0.1,
+        Attenuation2: 0.025,
+        ..source
+    };
+    let spot = D3DLIGHT9 {
+        Type: D3DLIGHT_SPOT,
+        Diffuse: color(0.06, 0.07, 0.94, 1.),
+        Theta: 0.2,
+        Phi: 1.45,
+        Falloff: 1.4,
+        ..point
+    };
+    let data = [[-1., 1.], [1., 1.], [1., -1.], [-1., -1.]].map(|[x, y]: [f32; 2]| {
+        [
+            x.to_bits(),
+            y.to_bits(),
+            0.5f32.to_bits(),
+            0,
+            0,
+            (-0.75f32).to_bits(),
+            0xbe4090d0,
+            0xff502817,
+        ]
+    });
+    begin_native(d);
+    // SAFETY: all draws use four identical 32-byte vertices in one
+    // scene. Each scissor interval keeps the result of one lighting state.
+    unsafe {
+        d.SetFVF(D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_SPECULAR)
+            .unwrap();
+        d.SetMaterial(&material).unwrap();
+        d.SetRenderState(D3DRS_AMBIENT, 0xff402520).unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        for (i, light) in [(0, source), (19, point), (301, spot)] {
+            d.SetLight(i, &light).unwrap();
+        }
+        for (i, mask) in [0, 1, 2, 4, 7, 7, 7, 0, 1, 1, 2, 4, 7, 7, 7, 0]
+            .into_iter()
+            .enumerate()
+        {
+            for (slot, bit) in [(0, 1), (19, 2), (301, 4)] {
+                d.LightEnable(slot, (mask & bit) != 0).unwrap();
+            }
+            d.SetRenderState(D3DRS_LIGHTING, u32::from(i % 8 != 7))
+                .unwrap();
+            d.SetRenderState(D3DRS_COLORVERTEX, u32::from(matches!(i, 5 | 13 | 14)))
+                .unwrap();
+            d.SetRenderState(D3DRS_SPECULARENABLE, u32::from(i >= 8))
+                .unwrap();
+            d.SetRenderState(D3DRS_LOCALVIEWER, u32::from(i != 8))
+                .unwrap();
+            d.SetRenderState(
+                D3DRS_AMBIENTMATERIALSOURCE,
+                if i == 14 {
+                    D3DMCS_COLOR2
+                } else {
+                    D3DMCS_MATERIAL
+                }
+                .0 as u32,
+            )
+            .unwrap();
+            d.SetRenderState(
+                D3DRS_SPECULARMATERIALSOURCE,
+                if i == 14 {
+                    D3DMCS_COLOR1
+                } else {
+                    D3DMCS_COLOR2
+                }
+                .0 as u32,
+            )
+            .unwrap();
+            d.SetRenderState(D3DRS_NORMALIZENORMALS, u32::from(i != 6))
+                .unwrap();
+            let left = i as i32 * 8;
+            d.SetScissorRect(&RECT {
+                left,
+                top: 0,
+                right: left + 8,
+                bottom: 64,
+            })
+            .unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, data.as_ptr().cast(), 32)
+                .unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    }
+}

@@ -6,6 +6,7 @@ mod declaration;
 pub mod host;
 mod input;
 mod interface;
+mod lights;
 mod resources;
 mod state;
 mod textures;
@@ -53,6 +54,7 @@ struct State {
     game: Option<Arc<crate::game_device::Metrics>>,
     cache: resources::Cache,
     layout: declaration::Cache,
+    lights: lights::Slots,
     pool: Arc<Executor>,
     assets: Assets,
     filter: Option<(Instant, Anisotropy)>,
@@ -147,6 +149,7 @@ impl Adapter {
             game: None,
             cache: Default::default(),
             layout: Default::default(),
+            lights: lights::Slots::initial(native),
             pool,
             assets,
             filter: None,
@@ -394,10 +397,19 @@ impl Device {
         let result = state
             .layout
             .read(&self.native)
-            .and_then(|input| Material::read(&self.native, input, state.size, state.samples, batch))
+            .and_then(|input| {
+                Material::read(
+                    &self.native,
+                    input,
+                    state.size,
+                    state.samples,
+                    batch,
+                    &state.lights,
+                )
+            })
             .and_then(|material| unsafe { raw.capture(self, material, batch.packets.last()) })
             .and_then(|packet| {
-                if packet.geometry_bytes() > CAPTURE_BYTES - batch.bytes {
+                if packet.captured_bytes() > CAPTURE_BYTES - batch.bytes {
                     Err(invalid("draw exceeds frame budget"))
                 } else {
                     Ok(packet)
@@ -422,7 +434,7 @@ impl Device {
                 }
             }
         }
-        batch.bytes += packet.geometry_bytes();
+        batch.bytes += packet.captured_bytes();
         batch.packets.push(packet);
         state.totals.accepted_draws += 1;
         Ok(true)
