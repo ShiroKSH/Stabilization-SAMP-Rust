@@ -591,3 +591,129 @@ pub fn lights(d: &IDirect3DDevice9, brightness: f32) {
         d.EndScene().unwrap();
     }
 }
+
+pub fn texture_stages(d: &IDirect3DDevice9) {
+    use windows::Win32::Foundation::RECT;
+    let tex = D3DTA_TEXTURE;
+    let vertex = D3DTA_DIFFUSE;
+    let factor = D3DTA_TFACTOR;
+    let modes = [
+        (D3DTOP_MODULATE, tex, D3DTA_CURRENT, D3DTOP_SELECTARG1, tex),
+        (D3DTOP_SELECTARG1, tex, vertex, D3DTOP_SELECTARG2, tex),
+        (D3DTOP_SELECTARG2, vertex, tex, D3DTOP_MODULATE, tex),
+        (D3DTOP_MODULATE2X, vertex, tex, D3DTOP_SELECTARG1, factor),
+        (D3DTOP_MODULATE4X, tex, factor, D3DTOP_SELECTARG1, vertex),
+        (D3DTOP_ADD, tex, vertex, D3DTOP_ADD, tex),
+        (D3DTOP_ADDSIGNED, tex, vertex, D3DTOP_MODULATE, tex),
+        (D3DTOP_ADDSIGNED2X, tex, vertex, D3DTOP_SELECTARG1, tex),
+        (
+            D3DTOP_SUBTRACT,
+            vertex,
+            tex,
+            D3DTOP_SELECTARG1,
+            tex | D3DTA_COMPLEMENT,
+        ),
+        (D3DTOP_ADDSMOOTH, vertex, tex, D3DTOP_SELECTARG1, tex),
+        (
+            D3DTOP_BLENDDIFFUSEALPHA,
+            tex,
+            vertex,
+            D3DTOP_SELECTARG1,
+            vertex,
+        ),
+        (
+            D3DTOP_BLENDTEXTUREALPHA,
+            tex,
+            vertex,
+            D3DTOP_SELECTARG1,
+            vertex,
+        ),
+        (D3DTOP_BLENDFACTORALPHA, tex, vertex, D3DTOP_SELECTARG1, tex),
+        (
+            D3DTOP_BLENDCURRENTALPHA,
+            tex | D3DTA_COMPLEMENT,
+            vertex,
+            D3DTOP_MODULATE,
+            tex,
+        ),
+        (
+            D3DTOP_MODULATE,
+            tex | D3DTA_ALPHAREPLICATE,
+            vertex,
+            D3DTOP_SELECTARG1,
+            factor,
+        ),
+        (
+            D3DTOP_SELECTARG2,
+            tex,
+            D3DTA_CONSTANT,
+            D3DTOP_SELECTARG1,
+            D3DTA_CONSTANT,
+        ),
+    ];
+    let data = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
+        [
+            (x - 0.5).to_bits(),
+            (y - 0.5).to_bits(),
+            0.25f32.to_bits(),
+            1f32.to_bits(),
+            0x9ea64270,
+            0.5f32.to_bits(),
+            0.5f32.to_bits(),
+        ]
+    });
+    // SAFETY: a single managed BGRA texel is initialized before drawing.
+    // The full-screen fan is clipped to one strip for each pair of operations.
+    unsafe {
+        let mut texture = None;
+        d.CreateTexture(
+            1,
+            1,
+            1,
+            0,
+            D3DFMT_A8R8G8B8,
+            D3DPOOL_MANAGED,
+            &mut texture,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        let texture = texture.unwrap();
+        let mut mapping = D3DLOCKED_RECT::default();
+        texture
+            .LockRect(0, &mut mapping, std::ptr::null(), 0)
+            .unwrap();
+        assert!(!mapping.pBits.is_null() && mapping.Pitch >= 4);
+        mapping.pBits.cast::<u32>().write_unaligned(0x643a9de7);
+        texture.UnlockRect(0).unwrap();
+        begin_native(d);
+        d.SetTexture(0, &texture).unwrap();
+        d.SetTextureStageState(0, D3DTSS_CONSTANT, 0xa309f3e7)
+            .unwrap();
+        d.SetRenderState(D3DRS_TEXTUREFACTOR, 0x542a6399).unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        for (i, (rgb, a, b, alpha, c)) in modes.into_iter().enumerate() {
+            for (slot, value) in [
+                (D3DTSS_COLOROP, rgb.0 as u32),
+                (D3DTSS_COLORARG1, a),
+                (D3DTSS_COLORARG2, b),
+                (D3DTSS_ALPHAOP, alpha.0 as u32),
+                (D3DTSS_ALPHAARG1, c),
+                (D3DTSS_ALPHAARG2, vertex),
+            ] {
+                d.SetTextureStageState(0, slot, value).unwrap();
+            }
+            let left = i as i32 * 8;
+            d.SetScissorRect(&RECT {
+                left,
+                top: 0,
+                right: left + 8,
+                bottom: 64,
+            })
+            .unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, data.as_ptr().cast(), 28)
+                .unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    }
+}

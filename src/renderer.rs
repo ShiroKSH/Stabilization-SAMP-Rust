@@ -14,10 +14,11 @@ mod target;
 mod worker;
 use crate::executor::{Executor, Report};
 pub use assets::{Assets, Mesh, Texture};
+pub use pipeline::FixedBlend;
 use pipeline::Pipeline;
 pub use scene::{
     Anisotropy, Blend, Cull, Draw, Fog, FogCurve, FogDepth, Frame, IDENTITY, Matrix, MipFilter,
-    RasterState, Sampling, Vertex, compose,
+    RasterState, Sampling, TextureStage, Vertex, compose,
 };
 use scene::{Commands, Instance};
 use target::{Stream, Target};

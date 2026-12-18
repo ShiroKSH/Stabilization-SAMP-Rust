@@ -946,6 +946,188 @@ fn hardware_ordinary_parallel_upload_and_reuse() {
     }
 }
 
+fn fixed_blends(d: &IDirect3DDevice9) {
+    use windows::Win32::Foundation::RECT;
+    let pairs = [
+        (D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA),
+        (D3DBLEND_SRCALPHA, D3DBLEND_ONE),
+        (D3DBLEND_ONE, D3DBLEND_ONE),
+        (D3DBLEND_ONE, D3DBLEND_INVSRCALPHA),
+        (D3DBLEND_DESTCOLOR, D3DBLEND_ZERO),
+        (D3DBLEND_ZERO, D3DBLEND_SRCCOLOR),
+        (D3DBLEND_ZERO, D3DBLEND_INVSRCCOLOR),
+        (D3DBLEND_ONE, D3DBLEND_INVSRCCOLOR),
+        (D3DBLEND_DESTCOLOR, D3DBLEND_SRCCOLOR),
+        (D3DBLEND_INVDESTCOLOR, D3DBLEND_ONE),
+        (D3DBLEND_SRCALPHA, D3DBLEND_ZERO),
+        (D3DBLEND_ZERO, D3DBLEND_INVSRCALPHA),
+        (D3DBLEND_ZERO, D3DBLEND_SRCALPHA),
+        (D3DBLEND_INVSRCALPHA, D3DBLEND_SRCALPHA),
+        (D3DBLEND_ONE, D3DBLEND_ZERO),
+        (D3DBLEND_ONE, D3DBLEND_ZERO),
+    ];
+    let quad = |depth: f32, color: u32| {
+        [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
+            [
+                (x - 0.5).to_bits(),
+                (y - 0.5).to_bits(),
+                depth.to_bits(),
+                1f32.to_bits(),
+                color,
+                0,
+                0,
+            ]
+        })
+    };
+    let front = quad(0.25, 0x76863461);
+    let far = quad(0.5, 0xff3d6c26);
+    // SAFETY: this test owns a depth surface matching its back buffer. A
+    // second opaque draw reveals whether the previous strip wrote depth.
+    unsafe {
+        let mut depth = None;
+        d.CreateDepthStencilSurface(
+            128,
+            64,
+            D3DFMT_D24S8,
+            D3DMULTISAMPLE_NONE,
+            0,
+            true,
+            &mut depth,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        d.SetDepthStencilSurface(depth.as_ref().unwrap()).unwrap();
+        begin_native(d);
+        d.Clear(
+            0,
+            std::ptr::null(),
+            (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) as u32,
+            0x98418172,
+            1.,
+            0,
+        )
+        .unwrap();
+        d.SetRenderState(D3DRS_ZENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        for (i, (a, b)) in pairs.into_iter().enumerate() {
+            let left = i as i32 * 8;
+            let mut rect = RECT {
+                left,
+                top: 0,
+                right: left + 8,
+                bottom: 64,
+            };
+            d.SetScissorRect(&rect).unwrap();
+            d.SetRenderState(D3DRS_ZWRITEENABLE, u32::from(i % 2 == 0))
+                .unwrap();
+            d.SetRenderState(D3DRS_ALPHABLENDENABLE, u32::from(i != 15))
+                .unwrap();
+            d.SetRenderState(D3DRS_SRCBLEND, a.0 as u32).unwrap();
+            d.SetRenderState(D3DRS_DESTBLEND, b.0 as u32).unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, front.as_ptr().cast(), 28)
+                .unwrap();
+            rect.top = 32;
+            d.SetScissorRect(&rect).unwrap();
+            d.SetRenderState(D3DRS_ALPHABLENDENABLE, 0).unwrap();
+            d.SetRenderState(D3DRS_ZWRITEENABLE, 1).unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, far.as_ptr().cast(), 28)
+                .unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_blend_and_depth() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    fixed_blends(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(2).unwrap().into()).unwrap();
+    fixed_blends(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let totals = api.totals();
+    assert_eq!(
+        (totals.frames, totals.uploads, totals.accepted_draws),
+        (1, 2, 32),
+        "{:?}",
+        api.last_error()
+    );
+    let actual = finish_offscreen(&api).pixels().unwrap();
+    let mut errors = [0; 16];
+    for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        let strip = i % 128 / 8;
+        for c in 0..4 {
+            errors[strip] = errors[strip].max(a[c].abs_diff(b[c]));
+        }
+    }
+    for i in 0..16 {
+        let index = 48 * 128 + i * 8 + 4;
+        assert_eq!(expected[index] == [61, 108, 38, 255], i % 2 == 1);
+    }
+    println!(
+        "fixed blending and depth compared={} errors={errors:?}",
+        actual.len()
+    );
+    assert!(errors.iter().all(|&e| e <= 1));
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_texture_stages() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::texture_stages(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(3).unwrap().into()).unwrap();
+    common::texture_stages(api.device());
+    unsafe {
+        api.device()
+            .Present(
+                std::ptr::null(),
+                std::ptr::null(),
+                HWND::default(),
+                std::ptr::null(),
+            )
+            .unwrap();
+    }
+    let totals = api.totals();
+    assert_eq!(
+        (totals.frames, totals.uploads, totals.accepted_draws),
+        (1, 2, 16),
+        "{:?}",
+        api.last_error()
+    );
+    let actual = finish_offscreen(&api).pixels().unwrap();
+    let mut errors = [0; 16];
+    for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        let stripe = i % 128 / 8;
+        for c in 0..4 {
+            errors[stripe] = errors[stripe].max(a[c].abs_diff(b[c]));
+        }
+    }
+    for (i, &e) in errors.iter().enumerate() {
+        let at = 128 * 32 + i * 8 + 4;
+        if e != 0 {
+            println!(
+                "texture stage={i} D3D9={:?} D3D11={:?}",
+                expected[at], actual[at]
+            );
+        }
+    }
+    println!("texture stages pixels={} errors={errors:?}", actual.len());
+    assert!(errors.iter().all(|&x| x <= 1));
+}
+
 fn state_block_tiles(d: &IDirect3DDevice9) {
     use windows_numerics::Matrix4x4;
     let data = [[-1., 1.], [1., 1.], [1., -1.], [-1., -1.]]

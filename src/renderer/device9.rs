@@ -8,6 +8,7 @@ mod input;
 mod interface;
 mod lights;
 mod resources;
+mod stage;
 mod state;
 mod textures;
 use super::{Anisotropy, Assets, Driver, Frame, Progress, RenderWorker, Renderer, invalid};

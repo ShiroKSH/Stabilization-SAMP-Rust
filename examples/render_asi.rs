@@ -191,6 +191,7 @@ enum Scene {
     Skin,
     Dynamic,
     Lights,
+    TextureStages,
 }
 fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
     use windows::Win32::Graphics::Direct3D9::IDirect3DDevice9;
@@ -213,6 +214,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::TextureStages => {
+            common::texture_stages(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Lights => {
             common::lights(&native, 0.63);
             common::read_back_buffer(&native).unwrap()
@@ -251,15 +256,21 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         std::thread::scope(|s| {
             s.spawn(|| assert!((device_api.stop)() < 0)).join().unwrap();
         });
-        if matches!(scene, Scene::Lights) {
-            common::lights(&d, 0.63);
+        if matches!(scene, Scene::Lights | Scene::TextureStages) {
+            let (name, uploads) = if matches!(scene, Scene::Lights) {
+                common::lights(&d, 0.63);
+                ("lights", 1)
+            } else {
+                common::texture_stages(&d);
+                ("texture_stages", 2)
+            };
             d.Present(null(), null(), Default::default(), null())
                 .unwrap();
             ok((device_api.poll)(&mut record));
-            println!("D3D9 lights {record:?}");
+            println!("D3D9 {name} {record:?}");
             assert_eq!(
                 (record.frames, record.uploads, record.accepted_draws),
-                (1, 1, 16)
+                (1, uploads, 16)
             );
         } else if matches!(scene, Scene::Dynamic) {
             common::dynamic_geometry(&d);
@@ -383,6 +394,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Skin,
                 Scene::Dynamic,
                 Scene::Lights,
+                Scene::TextureStages,
             ] {
                 exercise_device(api, device_api, scene);
             }

@@ -13,7 +13,7 @@ struct Input {
     uint depthType : HAZE1;
     float2 curve : HAZE2;
     float4 viewZ : HAZE3;
-    uint lightBase : LIGHTBASE;
+    uint3 material : MATERIAL;
     uint4 normalColor : NORMAL;
 };
 
@@ -27,6 +27,7 @@ struct Pixel {
     nointerpolation float2 curve : HAZE2;
     float fogTerm : HAZE3;
     float3 highlight : COLOR1;
+    nointerpolation uint2 stage : MATERIAL;
 };
 
 float visibility(uint mode, float2 curve, float depth) {
@@ -113,14 +114,19 @@ float4 illuminate(Input v, uint base, float4 secondary, out float3 shine) {
     return saturate(float4(sum, body.a));
 }
 
+float4 unpackColor(uint rgba) {
+    return float4((rgba >> uint4(0, 8, 16, 24)) & 255) / 255.0;
+}
+
 Pixel project(Input v) {
     Pixel p;
     p.position = (v.position.x * v.x + v.position.y * v.y + v.position.z * v.z + v.origin) / v.rhw;
     p.color = v.color;
-    float4 secondary = float4((v.normalColor.w >> uint4(0, 8, 16, 24)) & 255) / 255.0;
-    uint base = v.lightBase & 0x3fffffff;
-    p.highlight = (v.lightBase & 0x40000000) ? secondary.rgb : 0;
-    if (v.lightBase & 0x80000000) p.color = illuminate(v, base, secondary, p.highlight);
+    float4 secondary = unpackColor(v.normalColor.w);
+    uint base = v.material.x & 0x3fffffff;
+    p.stage = v.material.yz;
+    p.highlight = (v.material.x & 0x40000000) ? secondary.rgb : 0;
+    if (v.material.x & 0x80000000) p.color = illuminate(v, base, secondary, p.highlight);
     p.color *= v.tint;
     p.uv = v.uv;
     p.threshold = v.threshold;
@@ -144,8 +150,43 @@ Pixel project(Input v) {
 Texture2D<float4> diffuse : register(t0);
 SamplerState linearWrap : register(s0);
 
+float4 operand(uint code, float4 texel, float4 vertex, float4 factor) {
+    uint source = code & 3;
+    float4 value = source == 0 ? vertex : (source == 1 ? texel : factor);
+    if (code & 4) value = 1 - value;
+    return (code & 8) ? value.aaaa : value;
+}
+
+// Operation numbers correspond to D3DTEXTUREOP. Both selections are
+// canonicalized to SELECTARG1 before the draw enters the render queue.
+float4 combine(uint code, float4 texel, float4 vertex, float4 factor) {
+    if (code == 0) return texel * vertex;
+    float4 a = operand(code, texel, vertex, factor);
+    float4 b = operand(code >> 4, texel, vertex, factor);
+    uint op = code >> 8;
+    if (op == 2) return a;
+    if (op == 4) return a * b;
+    if (op == 5) return 2 * a * b;
+    if (op == 6) return 4 * a * b;
+    if (op == 7) return a + b;
+    if (op == 8) return a + b - 0.5;
+    if (op == 9) return 2 * (a + b - 0.5);
+    if (op == 10) return a - b;
+    if (op == 11) return a + b * (1 - a);
+    float blend = op == 13 ? texel.a : (op == 14 ? factor.a : vertex.a);
+    return lerp(b, a, blend);
+}
+
 float4 surface(Pixel p) : SV_Target {
-    float4 albedo = diffuse.Sample(linearWrap, p.uv) * p.color;
+    float4 texel = diffuse.Sample(linearWrap, p.uv);
+    float4 albedo = texel * p.color;
+    [branch] if (p.stage.x != 0) {
+        float4 factor = unpackColor(p.stage.y);
+        uint rgb = p.stage.x & 65535, alpha = p.stage.x >> 16;
+        albedo = combine(rgb, texel, p.color, factor);
+        if (rgb != alpha) albedo.a = combine(alpha, texel, p.color, factor).a;
+        albedo = saturate(albedo);
+    }
     albedo.rgb = saturate(albedo.rgb + p.highlight);
     clip(albedo.a - p.threshold);
     if (p.depthType != 0) {

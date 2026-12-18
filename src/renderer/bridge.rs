@@ -472,6 +472,7 @@ unsafe extern "C" fn submit(input: *const Snapshot) -> i32 {
                 raster: Default::default(),
                 fog: Default::default(),
                 lighting: None,
+                stage: Default::default(),
             });
         }
         s.worker.submit(frame)?;

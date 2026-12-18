@@ -1,6 +1,6 @@
 use super::super::{
     Anisotropy, Blend, Cull, Fog, FogCurve, FogDepth, IDENTITY, Matrix, MipFilter, RasterState,
-    Sampling, compose, invalid,
+    Sampling, TextureStage, compose, invalid,
 };
 use super::Batch;
 use super::textures::{Surface, capture};
@@ -25,6 +25,7 @@ pub(super) struct Material {
     pub lighting: Option<super::super::Lighting>,
     pub cutoff: u8,
     pub texture: Option<Arc<Surface>>,
+    pub stage: TextureStage,
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Skin {
@@ -172,7 +173,7 @@ fn stage_texture(
     batch: &mut Batch,
     coords: bool,
     world: bool,
-) -> Result<(Option<Arc<Surface>>, Sampling)> {
+) -> Result<(Option<Arc<Surface>>, Sampling, TextureStage)> {
     let stage = |p| -> Result<u32> {
         let mut v = 0;
         unsafe {
@@ -195,28 +196,9 @@ fn stage_texture(
         return Err(invalid("additional texture stage"));
     }
     let image = texture(d, 0)?;
-    for (op, a, b) in [
-        (D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTSS_COLORARG2),
-        (D3DTSS_ALPHAOP, D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2),
-    ] {
-        let mode = stage(op)?;
-        let primary = stage(a)?;
-        let is_color = |v| v == D3DTA_DIFFUSE || v == D3DTA_CURRENT;
-        if image.is_none() {
-            if (mode == D3DTOP_SELECTARG1.0 as u32 && is_color(primary))
-                || (primary == D3DTA_TEXTURE
-                    && (mode == D3DTOP_MODULATE.0 as u32 || mode == D3DTOP_SELECTARG1.0 as u32))
-            {
-                continue;
-            }
-            return Err(invalid("native color stage"));
-        }
-        if mode != D3DTOP_MODULATE.0 as u32 || primary != D3DTA_TEXTURE || !is_color(stage(b)?) {
-            return Err(invalid("native texture operation"));
-        }
-    }
-    let Some(base) = image else {
-        return Ok((None, Sampling::default()));
+    let (operations, sampled) = super::stage::read(d, stage, image.is_some())?;
+    let Some(base) = image.filter(|_| sampled) else {
+        return Ok((None, Sampling::default(), operations));
     };
     if !coords
         || stage(D3DTSS_TEXCOORDINDEX)? != 0
@@ -271,7 +253,11 @@ fn stage_texture(
     {
         sampling.anisotropy = batch.filtering;
     }
-    Ok((Some(capture(&base.cast()?, sampling.mip, batch)?), sampling))
+    Ok((
+        Some(capture(&base.cast()?, sampling.mip, batch)?),
+        sampling,
+        operations,
+    ))
 }
 
 pub(super) fn clip(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<Option<[u32; 4]>> {
@@ -367,6 +353,7 @@ impl Material {
             && self.camera == previous.camera
             && self.blend == previous.blend
             && self.raster == previous.raster
+            && self.stage == previous.stage
             && self.fog == previous.fog
             && match (&self.lighting, &previous.lighting) {
                 (Some(a), Some(b)) => a.same_sources(b),
@@ -450,26 +437,30 @@ impl Material {
             && (!batch.depth
                 || z != 1
                 || get(D3DRS_ZFUNC)? != D3DCMP_LESSEQUAL.0 as u32
-                || (get(D3DRS_ZWRITEENABLE)? != 0) == alpha
                 || get(D3DRS_DEPTHBIAS)? != 0
                 || get(D3DRS_SLOPESCALEDEPTHBIAS)? != 0)
         {
             return Err(invalid("unsupported depth state"));
         }
         if alpha
-            && (get(D3DRS_SRCBLEND)? != D3DBLEND_SRCALPHA.0 as u32
-                || get(D3DRS_DESTBLEND)? != D3DBLEND_INVSRCALPHA.0 as u32
-                || get(D3DRS_BLENDOP)? != D3DBLENDOP_ADD.0 as u32
+            && (get(D3DRS_BLENDOP)? != D3DBLENDOP_ADD.0 as u32
                 || get(D3DRS_SEPARATEALPHABLENDENABLE)? != 0)
         {
             return Err(invalid("unsupported blend state"));
         }
-        let blend = match (alpha, z == 0) {
-            (true, true) => Blend::LegacyOverlay,
-            (true, false) => Blend::LegacyAlpha,
-            (false, true) => Blend::Copy,
-            (false, false) => Blend::Opaque,
+        let factors = if alpha {
+            (
+                D3DBLEND(get(D3DRS_SRCBLEND)? as i32),
+                D3DBLEND(get(D3DRS_DESTBLEND)? as i32),
+            )
+        } else {
+            (D3DBLEND_ONE, D3DBLEND_ZERO)
         };
+        let blend = Blend::Fixed(super::super::FixedBlend::new(
+            z != 0,
+            z != 0 && get(D3DRS_ZWRITEENABLE)? != 0,
+            factors,
+        )?);
         let cutoff = if get(D3DRS_ALPHATESTENABLE)? == 0 {
             0
         } else {
@@ -542,7 +533,7 @@ impl Material {
             _ => return Err(invalid("unsupported cull mode")),
         };
         let scissor = clip(d, extent)?;
-        let (texture, sampling) = stage_texture(d, batch, coords, !screen)?;
+        let (texture, sampling, stage) = stage_texture(d, batch, coords, !screen)?;
         Ok(Self {
             skin,
             channels: input.channels,
@@ -554,6 +545,7 @@ impl Material {
             blend,
             cutoff,
             texture,
+            stage,
             fog,
             lighting,
             raster: RasterState {

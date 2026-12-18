@@ -42,6 +42,7 @@ pub enum Blend {
     Copy,
     LegacyAlpha,
     LegacyOverlay,
+    Fixed(super::FixedBlend),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,10 +174,19 @@ impl Fog {
     }
 }
 
+/// Stage zero in a fixed-function draw. Default multiplies texture and tint.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct TextureStage {
+    pub(super) operations: u32,
+    pub(super) factor: [u8; 4],
+}
+
 #[derive(Clone)]
 pub struct Draw {
     pub mesh: Mesh,
     pub texture: Option<Texture>,
+    pub stage: TextureStage,
     pub world: Matrix,
     pub tint: [u8; 4],
     pub alpha_test: u8,
@@ -190,6 +200,7 @@ impl Draw {
         Self {
             mesh,
             texture: None,
+            stage: TextureStage::default(),
             world: IDENTITY,
             tint: [255; 4],
             alpha_test: 0,
@@ -288,8 +299,9 @@ pub(super) struct Instance {
     pub cutoff: f32,
     pub fog: Fog,
     pub light_base: u32,
+    pub stage: TextureStage,
 }
-const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 108);
+const _: () = assert!(size_of::<Vertex>() == 28 && size_of::<Instance>() == 116);
 
 pub fn compose(left: &Matrix, right: &Matrix) -> Matrix {
     left.map(|row| {
@@ -326,6 +338,7 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
             cutoff: f32::from(draw.alpha_test) / 255.,
             fog: draw.fog,
             light_base: 0,
+            stage: draw.stage,
         });
         unsafe {
             job.slots.add(i).write(value);

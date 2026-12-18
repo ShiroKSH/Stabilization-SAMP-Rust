@@ -365,6 +365,7 @@ impl Packet {
         draw.lighting = self.material.lighting.clone();
         draw.alpha_test = self.material.cutoff;
         draw.texture = texture;
+        draw.stage = self.material.stage;
         draw
     }
     pub fn replay<'a>(

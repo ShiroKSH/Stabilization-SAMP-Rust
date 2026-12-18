@@ -2,6 +2,11 @@ use super::scene::{Anisotropy, Blend, Cull, MipFilter, RasterState};
 use super::{invalid, output};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{Fxc::*, ID3DBlob};
+use windows::Win32::Graphics::Direct3D9::{
+    D3DBLEND, D3DBLEND_DESTCOLOR as DEST, D3DBLEND_INVDESTCOLOR as INV_DEST,
+    D3DBLEND_INVSRCALPHA as INV_ALPHA, D3DBLEND_INVSRCCOLOR as INV_COLOR, D3DBLEND_ONE as ONE,
+    D3DBLEND_SRCALPHA as ALPHA, D3DBLEND_SRCCOLOR as COLOR, D3DBLEND_ZERO as ZERO,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Error, PCSTR, Result, s};
@@ -69,7 +74,7 @@ fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 16] {
         element(s!("HAZE"), 1, DXGI_FORMAT_R32_UINT, 1, 76),
         element(s!("HAZE"), 2, DXGI_FORMAT_R32G32_FLOAT, 1, 80),
         element(s!("HAZE"), 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 88),
-        element(s!("LIGHTBASE"), 0, DXGI_FORMAT_R32_UINT, 1, 104),
+        element(s!("MATERIAL"), 0, DXGI_FORMAT_R32G32B32_UINT, 1, 104),
         element(s!("NORMAL"), 0, DXGI_FORMAT_R32G32B32A32_UINT, 2, 0),
     ]
 }
@@ -96,22 +101,89 @@ fn depth(device: &ID3D11Device, test: bool, write: bool) -> Result<ID3D11DepthSt
     // SAFETY: all descriptors are synchronous, and the output owns the state.
     unsafe { output(|out| device.CreateDepthStencilState(&desc, Some(out))) }
 }
-fn blending(device: &ID3D11Device, add: bool, legacy_alpha: bool) -> Result<ID3D11BlendState> {
+const EQUATIONS: &[(D3DBLEND, D3DBLEND)] = &[
+    (ALPHA, INV_ALPHA),
+    (ALPHA, ONE),
+    (ONE, ONE),
+    (ONE, INV_ALPHA),
+    (DEST, ZERO),
+    (ZERO, COLOR),
+    (ZERO, INV_COLOR),
+    (ONE, INV_COLOR),
+    (DEST, COLOR),
+    (INV_DEST, ONE),
+    (ALPHA, ZERO),
+    (ZERO, INV_ALPHA),
+    (ZERO, ALPHA),
+    (INV_ALPHA, ALPHA),
+];
+
+/// Fixed-function blending with independent depth testing and writing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FixedBlend {
+    test: bool,
+    write: bool,
+    equation: Option<usize>,
+}
+
+impl FixedBlend {
+    pub fn new(test: bool, write: bool, pair: (D3DBLEND, D3DBLEND)) -> Result<Self> {
+        let equation = if pair == (ONE, ZERO) {
+            None
+        } else {
+            Some(
+                EQUATIONS
+                    .iter()
+                    .position(|&e| e == pair)
+                    .ok_or_else(|| invalid("native blend factors"))?,
+            )
+        };
+        Ok(Self {
+            test,
+            write: test && write,
+            equation,
+        })
+    }
+}
+
+fn factor(mode: D3DBLEND) -> Result<(D3D11_BLEND, D3D11_BLEND)> {
+    // D3D11 requires an explicit alpha factor even for the common D3D9
+    // equation that uses the same component-wise factors for RGBA.
+    Ok(match mode {
+        ONE => (D3D11_BLEND_ONE, D3D11_BLEND_ONE),
+        ZERO => (D3D11_BLEND_ZERO, D3D11_BLEND_ZERO),
+        ALPHA => (D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC_ALPHA),
+        INV_ALPHA => (D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA),
+        COLOR => (D3D11_BLEND_SRC_COLOR, D3D11_BLEND_SRC_ALPHA),
+        INV_COLOR => (D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_INV_SRC_ALPHA),
+        DEST => (D3D11_BLEND_DEST_COLOR, D3D11_BLEND_DEST_ALPHA),
+        INV_DEST => (D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_INV_DEST_ALPHA),
+        _ => return Err(invalid("invalid fixed blend factor")),
+    })
+}
+
+fn blending(
+    device: &ID3D11Device,
+    pair: (D3DBLEND, D3DBLEND),
+    legacy_alpha: bool,
+) -> Result<ID3D11BlendState> {
+    let (src, src_alpha) = factor(pair.0)?;
+    let (dst, dst_alpha) = factor(pair.1)?;
     let rt = D3D11_RENDER_TARGET_BLEND_DESC {
         BlendEnable: true.into(),
-        SrcBlend: D3D11_BLEND_SRC_ALPHA,
-        DestBlend: if add {
+        SrcBlend: src,
+        DestBlend: dst,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: if legacy_alpha {
+            src_alpha
+        } else {
             D3D11_BLEND_ONE
+        },
+        DestBlendAlpha: if legacy_alpha {
+            dst_alpha
         } else {
             D3D11_BLEND_INV_SRC_ALPHA
         },
-        BlendOp: D3D11_BLEND_OP_ADD,
-        SrcBlendAlpha: if legacy_alpha {
-            D3D11_BLEND_SRC_ALPHA
-        } else {
-            D3D11_BLEND_ONE
-        },
-        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
         BlendOpAlpha: D3D11_BLEND_OP_ADD,
         RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
     };
@@ -133,7 +205,7 @@ pub(super) struct Pipeline {
     overlay: ID3D11DepthStencilState,
     alpha: ID3D11BlendState,
     additive: ID3D11BlendState,
-    legacy_alpha: ID3D11BlendState,
+    fixed: Vec<ID3D11BlendState>,
 }
 impl Pipeline {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
@@ -223,9 +295,12 @@ impl Pipeline {
                 opaque: depth(device, true, true)?,
                 transparent: depth(device, true, false)?,
                 overlay: depth(device, false, false)?,
-                alpha: blending(device, false, false)?,
-                additive: blending(device, true, false)?,
-                legacy_alpha: blending(device, false, true)?,
+                alpha: blending(device, (ALPHA, INV_ALPHA), false)?,
+                additive: blending(device, (ALPHA, ONE), false)?,
+                fixed: EQUATIONS
+                    .iter()
+                    .map(|&pair| blending(device, pair, true))
+                    .collect::<Result<_>>()?,
             })
         }
     }
@@ -282,8 +357,18 @@ impl Pipeline {
             Blend::Additive => (&self.transparent, Some(&self.additive)),
             Blend::Overlay => (&self.overlay, Some(&self.alpha)),
             Blend::Copy => (&self.overlay, None),
-            Blend::LegacyAlpha => (&self.transparent, Some(&self.legacy_alpha)),
-            Blend::LegacyOverlay => (&self.overlay, Some(&self.legacy_alpha)),
+            Blend::LegacyAlpha => (&self.transparent, Some(&self.fixed[0])),
+            Blend::LegacyOverlay => (&self.overlay, Some(&self.fixed[0])),
+            Blend::Fixed(fixed) => {
+                let depth = if !fixed.test {
+                    &self.overlay
+                } else if fixed.write {
+                    &self.opaque
+                } else {
+                    &self.transparent
+                };
+                (depth, fixed.equation.map(|i| &self.fixed[i]))
+            }
         };
         // SAFETY: a null blend state requests the default opaque blend.
         unsafe {
