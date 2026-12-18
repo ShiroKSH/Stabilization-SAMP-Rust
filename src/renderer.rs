@@ -1,0 +1,161 @@
+//! Retained geometry, parallel visibility and an immediate Direct3D 11 context.
+mod assets;
+mod display;
+mod pipeline;
+mod scene;
+mod target;
+mod worker;
+use crate::executor::{Executor, Report};
+pub use assets::{Assets, Mesh, Texture};
+use pipeline::Pipeline;
+pub use scene::{Blend, Draw, Frame, IDENTITY, Matrix, Vertex, compose};
+use scene::{Commands, Instance};
+use target::{Stream, Target};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+use windows::core::{Error, Result};
+pub use worker::{Progress, RenderWorker};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    Hardware,
+    Warp,
+}
+
+fn invalid(description: &str) -> Error {
+    Error::new(E_INVALIDARG, description)
+}
+fn output<T>(create: impl FnOnce(*mut Option<T>) -> Result<()>) -> Result<T> {
+    let mut slot = None;
+    create(&mut slot)?;
+    slot.ok_or_else(|| Error::new(E_FAIL, "missing Direct3D object"))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FrameStats {
+    pub preparation: Report,
+    pub culled: usize,
+    pub instances: usize,
+    pub draws: usize,
+}
+
+pub struct Renderer {
+    assets: Assets,
+    context: ID3D11DeviceContext,
+    target: Target,
+    pipeline: Pipeline,
+    white: Texture,
+    commands: Commands,
+    stream: Stream,
+    display: Option<display::Display>,
+}
+impl Renderer {
+    pub fn new(driver: Driver, width: u32, height: u32) -> Result<Self> {
+        let (assets, context) = Assets::create(driver)?;
+        let target = Target::new(&assets.device, width, height)?;
+        let pipeline = Pipeline::new(&assets.device)?;
+        let white = assets.texture(1, 1, &[[255; 4]])?;
+        Ok(Self {
+            assets,
+            context,
+            target,
+            pipeline,
+            white,
+            commands: Commands::default(),
+            stream: Stream::default(),
+            display: None,
+        })
+    }
+    pub fn assets(&self) -> Assets {
+        self.assets.clone()
+    }
+    pub fn size(&self) -> [u32; 2] {
+        [self.target.width, self.target.height]
+    }
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.size() != [width, height] {
+            let next = Target::new(&self.assets.device, width, height)?;
+            if let Some(display) = &self.display {
+                display.resize(width, height)?;
+            }
+            self.target = next;
+        }
+        Ok(())
+    }
+
+    pub fn draw(&mut self, frame: &Frame, pool: &Executor) -> Result<FrameStats> {
+        if frame.draws.len() > 262_144
+            || !frame
+                .clear
+                .iter()
+                .chain(frame.view_projection.iter().flatten())
+                .all(|v| v.is_finite())
+            || frame
+                .draws
+                .iter()
+                .any(|d| !self.assets.owns(&d.mesh, d.texture.as_ref()))
+        {
+            return Err(invalid("invalid frame or foreign device"));
+        }
+        let preparation = self.commands.prepare(frame, pool);
+        let instances = self.commands.instances.len();
+        let stats = FrameStats {
+            preparation,
+            culled: frame.draws.len() - instances,
+            instances,
+            draws: self.commands.groups.len(),
+        };
+        let ctx = &self.context;
+        let stream = if instances != 0 {
+            Some(
+                self.stream
+                    .fill(&self.assets.device, ctx, &self.commands.instances)?,
+            )
+        } else {
+            None
+        };
+        self.target.bind(ctx, &frame.clear);
+        if let Some(stream) = stream {
+            self.pipeline.bind(ctx);
+            let strides = [size_of::<Vertex>() as u32, size_of::<Instance>() as u32];
+            let offsets = [0u32; 2];
+            let mut last = None;
+            for batch in &self.commands.groups {
+                let item = &frame.draws[batch.state];
+                let mesh = &item.mesh.0;
+                let image = &item.texture.as_ref().unwrap_or(&self.white).0.view;
+                if last != Some(item.blend) {
+                    self.pipeline.material(ctx, item.blend);
+                    last = Some(item.blend);
+                }
+                let buffers = [Some(mesh.vertices.clone()), Some(stream.clone())];
+                // SAFETY: the input layout has two streams. Batch ranges are
+                // contiguous slices of the mapped array, all indices validated on upload.
+                unsafe {
+                    ctx.IASetVertexBuffers(
+                        0,
+                        2,
+                        Some(buffers.as_ptr()),
+                        Some(strides.as_ptr()),
+                        Some(offsets.as_ptr()),
+                    );
+                    ctx.IASetIndexBuffer(&mesh.indices, DXGI_FORMAT_R32_UINT, 0);
+                    ctx.PSSetShaderResources(0, Some(&[Some(image.clone())]));
+                    ctx.DrawIndexedInstanced(mesh.count, batch.count, 0, 0, batch.base);
+                }
+            }
+        }
+        // SAFETY: release target bindings before copies, resize or presentation.
+        unsafe {
+            ctx.OMSetRenderTargets(None, None);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(stats)
+    }
+
+    /// Synchronous GPU readback for diagnostics. Never invoked by normal drawing.
+    pub fn pixels(&mut self) -> Result<Vec<[u8; 4]>> {
+        self.target.pixels(&self.assets.device, &self.context)
+    }
+}

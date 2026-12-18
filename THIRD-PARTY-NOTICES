@@ -1,7 +1,20 @@
 Windows bindings
 https://github.com/microsoft/windows-rs
 
-windows-sys 0.61.2 and windows-link 0.2.1 are used under the MIT license.
+The following Microsoft bindings are used under the MIT license.
+
+windows 0.62.2
+windows-collections 0.3.2
+windows-core 0.62.2
+windows-future 0.3.2
+windows-implement 0.60.2
+windows-interface 0.59.3
+windows-link 0.2.1
+windows-numerics 0.3.1
+windows-result 0.4.1
+windows-strings 0.5.1
+windows-sys 0.61.2
+windows-threading 0.2.1
 
 MIT License
 

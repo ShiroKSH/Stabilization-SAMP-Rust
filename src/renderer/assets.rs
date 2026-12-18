@@ -1,0 +1,176 @@
+use super::scene::{Bounds, Vertex};
+use super::{Driver, invalid, output};
+use std::sync::Arc;
+use windows::Win32::Foundation::{E_INVALIDARG, HMODULE};
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::{Common::*, IDXGIDevice};
+use windows::core::{Interface, Result};
+
+#[derive(Clone)]
+pub struct Mesh(pub(super) Arc<Geometry>);
+pub(super) struct Geometry {
+    pub vertices: ID3D11Buffer,
+    pub indices: ID3D11Buffer,
+    pub count: u32,
+    pub bounds: Bounds,
+    owner: Arc<()>,
+}
+impl Mesh {
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+#[derive(Clone)]
+pub struct Texture(pub(super) Arc<Image>);
+pub(super) struct Image {
+    pub view: ID3D11ShaderResourceView,
+    owner: Arc<()>,
+}
+impl Texture {
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Immutable resources can be uploaded from any producer. Only the renderer
+/// owns the immediate context. Device identity rejects assets from a prior reset.
+#[derive(Clone)]
+pub struct Assets {
+    pub(super) device: ID3D11Device,
+    owner: Arc<()>,
+    pub(super) level: D3D_FEATURE_LEVEL,
+}
+impl Assets {
+    pub(super) fn create(driver: Driver) -> Result<(Self, ID3D11DeviceContext)> {
+        let kind = match driver {
+            Driver::Hardware => D3D_DRIVER_TYPE_HARDWARE,
+            Driver::Warp => D3D_DRIVER_TYPE_WARP,
+        };
+        let open = |levels: &[D3D_FEATURE_LEVEL]| {
+            let (mut device, mut context, mut level) = (None, None, D3D_FEATURE_LEVEL::default());
+            // SAFETY: null adapter selects the requested driver. No single-thread
+            // flag, because producers may create immutable buffers concurrently.
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    kind,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    Some(&mut level),
+                    Some(&mut context),
+                )?;
+            }
+            Ok((
+                Self {
+                    device: device.ok_or_else(|| invalid("missing D3D11 device"))?,
+                    owner: Arc::new(()),
+                    level,
+                },
+                context.ok_or_else(|| invalid("missing immediate context"))?,
+            ))
+        };
+        let result: Result<_> = open(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]);
+        match result {
+            Err(e) if e.code() == E_INVALIDARG => open(&[D3D_FEATURE_LEVEL_11_0]),
+            other => other,
+        }
+    }
+
+    pub fn adapter(&self) -> Result<String> {
+        let dx: IDXGIDevice = self.device.cast()?;
+        // SAFETY: the adapter and returned description are owned throughout conversion.
+        let desc = unsafe { dx.GetAdapter()?.GetDesc()? };
+        let end = desc
+            .Description
+            .iter()
+            .position(|&x| x == 0)
+            .unwrap_or(desc.Description.len());
+        Ok(String::from_utf16_lossy(&desc.Description[..end]))
+    }
+    pub fn feature_level(&self) -> &'static str {
+        if self.level == D3D_FEATURE_LEVEL_11_1 {
+            "11.1"
+        } else {
+            "11.0"
+        }
+    }
+
+    pub(super) fn owns(&self, mesh: &Mesh, texture: Option<&Texture>) -> bool {
+        Arc::ptr_eq(&self.owner, &mesh.0.owner)
+            && texture.is_none_or(|t| Arc::ptr_eq(&self.owner, &t.0.owner))
+    }
+
+    fn upload<T>(&self, data: &[T], bind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer> {
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: u32::try_from(size_of_val(data)).map_err(|_| invalid("oversized buffer"))?,
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: bind.0 as u32,
+            ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: data.as_ptr().cast(),
+            ..Default::default()
+        };
+        // SAFETY: called with packed Vertex or u32 slices only. CreateBuffer takes
+        // a synchronous copy of exactly ByteWidth bytes.
+        unsafe { output(|p| self.device.CreateBuffer(&desc, Some(&init), Some(p))) }
+    }
+    pub fn mesh(&self, vertices: &[Vertex], indices: &[u32]) -> Result<Mesh> {
+        if vertices.len() > 4_194_304
+            || indices.len() > 16_777_216
+            || indices.is_empty()
+            || !indices.len().is_multiple_of(3)
+            || indices.iter().any(|&i| i as usize >= vertices.len())
+        {
+            return Err(invalid("invalid triangle list"));
+        }
+        let bounds = Bounds::from_vertices(vertices).ok_or_else(|| invalid("invalid vertex"))?;
+        Ok(Mesh(Arc::new(Geometry {
+            vertices: self.upload(vertices, D3D11_BIND_VERTEX_BUFFER)?,
+            indices: self.upload(indices, D3D11_BIND_INDEX_BUFFER)?,
+            count: indices.len() as u32,
+            bounds,
+            owner: self.owner.clone(),
+        })))
+    }
+    pub fn texture(&self, width: u32, height: u32, rgba: &[[u8; 4]]) -> Result<Texture> {
+        if !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
+            || rgba.len() != (width * height) as usize
+        {
+            return Err(invalid("invalid texture dimensions"));
+        }
+        let spec = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: rgba.as_ptr().cast(),
+            SysMemPitch: width * 4,
+            SysMemSlicePitch: 0,
+        };
+        // SAFETY: one fully initialized mip level. The view retains the texture.
+        let view = unsafe {
+            let image = output(|p| self.device.CreateTexture2D(&spec, Some(&init), Some(p)))?;
+            output(|p| self.device.CreateShaderResourceView(&image, None, Some(p)))?
+        };
+        Ok(Texture(Arc::new(Image {
+            view,
+            owner: self.owner.clone(),
+        })))
+    }
+}
