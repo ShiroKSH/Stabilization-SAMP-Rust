@@ -3946,19 +3946,61 @@ fn hardware_ordinary_msaa_ultrawide() {
     let mut gpu = Renderer::new(Driver::Hardware, 3440, 1440).unwrap();
     let pool = std::sync::Arc::new(Executor::new(7).unwrap());
     assert!(device9::Adapter::new(&native, gpu, pool.clone()).is_err());
-    let api = device9::Adapter::windowed(&native, pool).unwrap();
+    let api = device9::Adapter::windowed_with_options(
+        &native,
+        pool,
+        device9::WindowOptions {
+            ambient: 65,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut original = D3DPRESENT_PARAMETERS::default();
+    unsafe {
+        native
+            .GetSwapChain(0)
+            .unwrap()
+            .GetPresentParameters(&mut original)
+            .unwrap();
+    }
+    // Alternate size and sample count independently, keeping one worker.
+    for (width, height, samples) in [
+        (3440, 1440, D3DMULTISAMPLE_2_SAMPLES),
+        (3440, 1440, D3DMULTISAMPLE_NONE),
+        (128, 64, D3DMULTISAMPLE_NONE),
+        (128, 64, D3DMULTISAMPLE_2_SAMPLES),
+    ] {
+        draw(api.device());
+        unsafe {
+            api.device()
+                .Present(null(), null(), host.0, null())
+                .unwrap();
+            let mut mode = D3DPRESENT_PARAMETERS {
+                BackBufferWidth: width,
+                BackBufferHeight: height,
+                MultiSampleType: samples,
+                ..original
+            };
+            api.device().Reset(&mut mode).unwrap();
+        }
+    }
+    unsafe {
+        api.device().Reset(&mut original).unwrap();
+    }
     draw(api.device());
     unsafe {
         api.device()
             .Present(null(), null(), HWND::default(), null())
             .unwrap();
     }
-    assert_eq!(api.totals().frames, 1, "{:?}", api.last_error());
+    assert_eq!(api.totals().frames, 5, "{:?}", api.last_error());
+    assert_eq!(api.totals().native_frames, 0);
     api.close().unwrap();
     let start = Instant::now();
     loop {
         if let Some((output, progress)) = api.finish().unwrap() {
-            assert_eq!(progress.rendered, 1);
+            assert_eq!(progress.rendered, 5);
+            assert_eq!(output.size(), [3440, 1440]);
             gpu = output;
             break;
         }
@@ -4039,9 +4081,34 @@ fn hardware_ordinary_replay_keeps_previous_texture() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
-fn hardware_ordinary_reset_reverts_to_native() {
+fn hardware_ordinary_reset_retries_and_resumes() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let expected = common::reference_image(host.0, &screen_vertices()).unwrap();
+    let api = device9::Adapter::windowed(&native, Executor::new(1).unwrap().into()).unwrap();
+    common::reset_sequence(api.device());
+    let t = api.totals();
+    println!("reset {t:?} {:?}", api.last_error());
+    assert_eq!((t.frames, t.native_frames, t.uploads), (3, 0, 3));
+    let mut gpu = finish_offscreen(&api);
+    assert_eq!(gpu.size(), [128, 64]);
+    assert_eq!(
+        gpu.pixels()
+            .unwrap()
+            .iter()
+            .zip(expected)
+            .filter(|(p, q)| **p != *q)
+            .count(),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_reset_other_window_reverts_to_native() {
     use std::ptr::null;
     let host = hidden_window();
+    let other = hidden_window();
     let native = common::device9(host.0).unwrap();
     let mut params = D3DPRESENT_PARAMETERS::default();
     unsafe {
@@ -4063,9 +4130,8 @@ fn hardware_ordinary_reset_reverts_to_native() {
         }
     };
     draw();
-    unsafe {
-        d.Reset(&mut params).unwrap();
-    }
+    params.hDeviceWindow = other.0;
+    unsafe { d.Reset(&mut params).unwrap() }
     draw();
     assert_eq!((api.totals().frames, api.totals().native_frames), (1, 1));
     api.close().unwrap();

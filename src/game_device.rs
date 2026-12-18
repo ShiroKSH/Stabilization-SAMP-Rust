@@ -66,11 +66,24 @@ struct Sample {
     lookups: WorkTotals,
     textures: WorkTotals,
     consecutive_native: u32,
+    resets: u64,
+    reset_errors: u64,
+    lost: bool,
     stopped: bool,
 }
 #[derive(Default)]
 pub(crate) struct Metrics(Mutex<Sample>);
 impl Metrics {
+    pub fn reset(&self, success: bool, stopped: bool) {
+        if let Ok(mut snapshot) = self.0.lock() {
+            snapshot.resets += u64::from(success);
+            snapshot.reset_errors += u64::from(!success);
+            snapshot.lost = !success;
+            snapshot.stopped |= stopped;
+            snapshot.consecutive_native = 0;
+        }
+    }
+
     pub fn record(&self, totals: Totals, closing: bool, lookup: Report, texture: Report) -> bool {
         let Ok(mut snapshot) = self.0.lock() else {
             return true;
@@ -106,7 +119,13 @@ pub(crate) fn status() -> String {
             let Ok(s) = metrics.0.lock() else {
                 return "d3d9=unknown".into();
             };
-            let mode = if s.stopped { "native" } else { "tracking" };
+            let mode = if s.stopped {
+                "native"
+            } else if s.lost {
+                "waiting_reset"
+            } else {
+                "tracking"
+            };
             let mouse = if s.stopped || PLAN.get().is_none_or(|p| p.late_mouse == 0) {
                 "off"
             } else if raw::attached() {
@@ -116,7 +135,9 @@ pub(crate) fn status() -> String {
             };
             let t = s.totals;
             format!(
-                "d3d9={mode} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} late_mouse={mouse}",
+                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} late_mouse={mouse}",
+                s.resets,
+                s.reset_errors,
                 t.frames,
                 t.native_frames,
                 t.rejected_draws,
@@ -507,7 +528,9 @@ fn hardware_owner_thread_transfer() {
         let metrics = info.upgrade().unwrap();
         let totals = metrics.0.lock().unwrap().totals;
         println!("automatic device {totals:?}");
-        assert!(status().contains("d3d9=tracking translated_total=1 native_total=0 "));
+        assert!(status().contains(
+            "d3d9=tracking resets_total=0 reset_errors_total=0 translated_total=1 native_total=0 "
+        ));
         assert!(status().contains(" lookups_total=512 "));
         assert_eq!((totals.frames, totals.uploads), (1, 512));
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -520,6 +543,11 @@ fn hardware_owner_thread_transfer() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(bridge::session_status().contains("hbao_frames_total=0"));
+        fixture::reset_sequence(&d);
+        println!("automatic resets {}", status());
+        assert!(status().contains(
+            "d3d9=tracking resets_total=5 reset_errors_total=1 translated_total=4 native_total=0 "
+        ));
         fixture::horizon_scene(&d, false, false);
         mouse.relative(20, 10);
         d.Present(null(), null(), Default::default(), null())
@@ -544,8 +572,10 @@ fn hardware_owner_thread_transfer() {
                 .unwrap();
         }
         assert!(metrics.0.lock().unwrap().stopped);
-        assert!(status().contains("d3d9=native translated_total=2 native_total=120 "));
-        assert!(status().contains(" lookups_total=515 "));
+        assert!(status().contains(
+            "d3d9=native resets_total=5 reset_errors_total=1 translated_total=5 native_total=120 "
+        ));
+        assert!(status().contains(" lookups_total=518 "));
         drop(metrics);
         drop(d);
         assert!(info.upgrade().is_none());

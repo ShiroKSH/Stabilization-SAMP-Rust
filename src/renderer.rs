@@ -138,13 +138,29 @@ impl Renderer {
         self.occlusion.error.as_ref()
     }
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if self.size() != [width, height] {
+        self.resize_target([width, height], self.samples())
+    }
+
+    fn resize_target(&mut self, [width, height]: [u32; 2], samples: u32) -> Result<()> {
+        let resized = self.size() != [width, height];
+        if resized || self.samples() != samples {
             if self.publisher.is_some() {
                 return Err(invalid("detach shared output before resizing"));
             }
-            let next = Target::new(&self.assets.device, width, height, self.target.samples)?;
-            if let Some(display) = &self.display {
+            let next = Target::new(&self.assets.device, width, height, samples)?;
+            // Only the depth sampler changes type between 1x and MSAA. Prepare
+            // all replacements before changing the swap chain or active pass.
+            let replacement = self
+                .ambient
+                .as_ref()
+                .filter(|_| (self.samples() > 1) != (samples > 1))
+                .map(|pass| horizon::Pass::new(&self.assets.device, samples, pass.percent))
+                .transpose()?;
+            if resized && let Some(display) = &self.display {
                 display.resize(width, height)?;
+            }
+            if let Some(pass) = replacement {
+                self.ambient = Some(pass);
             }
             self.target = next;
             self.occlusion.reset();

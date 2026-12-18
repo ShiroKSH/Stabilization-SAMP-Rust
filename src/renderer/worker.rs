@@ -1,7 +1,7 @@
 use super::{Assets, Frame, FrameStats, Matrix, Renderer, invalid};
 use crate::executor::Executor;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{Builder, JoinHandle};
 use windows::core::Result;
 
@@ -27,9 +27,13 @@ struct View {
     sample: Option<super::camera::Sample>,
 }
 
+enum Job {
+    Draw(u64, Frame, View),
+    Reset([u32; 2], u32, bool, mpsc::Sender<Result<()>>),
+}
 #[derive(Default)]
 struct Queue {
-    pending: Option<(u64, Frame, View)>,
+    pending: Option<Job>,
     stop: bool,
     progress: Progress,
 }
@@ -56,9 +60,12 @@ impl Mailbox {
         if q.stop {
             return Err(invalid("render worker stopped"));
         }
+        if matches!(q.pending, Some(Job::Reset(..))) {
+            return Err(invalid("window reset pending"));
+        }
         q.progress.submitted += 1;
         let serial = q.progress.submitted;
-        let stale = q.pending.replace((serial, frame, view));
+        let stale = q.pending.replace(Job::Draw(serial, frame, view));
         q.progress.replaced += u64::from(stale.is_some());
         drop(q);
         self.wake.notify_one();
@@ -66,7 +73,7 @@ impl Mailbox {
         drop(stale);
         Ok(serial)
     }
-    fn receive(&self) -> Option<(u64, Frame, View)> {
+    fn receive(&self) -> Option<Job> {
         let mut q = self.queue.lock().unwrap();
         while q.pending.is_none() && !q.stop {
             q = self.wake.wait(q).unwrap();
@@ -96,7 +103,14 @@ impl RenderWorker {
         let receiver = inbox.clone();
         let assets = renderer.assets();
         let thread = Builder::new().name("samp-render".into()).spawn(move || {
-            while let Some((id, frame, view)) = receiver.receive() {
+            while let Some(job) = receiver.receive() {
+                let (id, frame, view) = match job {
+                    Job::Draw(id, frame, view) => (id, frame, view),
+                    Job::Reset(size, samples, vsync, reply) => {
+                        let _ = reply.send(renderer.reset_display(size, samples, vsync));
+                        continue;
+                    }
+                };
                 let mut busy = false;
                 let result = renderer
                     .draw_with_camera(
@@ -151,6 +165,30 @@ impl RenderWorker {
     pub fn assets(&self) -> Assets {
         self.assets.clone()
     }
+
+    // The D3D9 owner waits for the last submitted frame before a native Reset.
+    // Resize DXGI on its own thread while the owner services window messages.
+    pub(super) fn reset_display(
+        &self,
+        size: [u32; 2],
+        samples: u32,
+        vsync: bool,
+    ) -> Result<mpsc::Receiver<Result<()>>> {
+        let (send, receive) = mpsc::channel();
+        let mut q = self.inbox.queue.lock().unwrap();
+        if q.stop
+            || q.pending.is_some()
+            || q.progress.submitted != q.progress.completed
+            || self.is_finished()
+        {
+            return Err(invalid("reset requires an idle render worker"));
+        }
+        q.pending = Some(Job::Reset(size, samples, vsync, send));
+        drop(q);
+        self.inbox.wake.notify_one();
+        Ok(receive)
+    }
+
     pub fn submit(&self, frame: Frame) -> Result<u64> {
         self.submit_with_projection(frame, None)
     }
@@ -206,7 +244,7 @@ fn pending_frames_are_bounded_and_close_drains_last() {
     }
     inbox.close();
     assert!(inbox.submit(Frame::default(), View::default()).is_err());
-    assert_eq!(inbox.receive().unwrap().0, 100);
+    assert!(matches!(inbox.receive(), Some(Job::Draw(100, ..))));
     assert!(inbox.receive().is_none());
     assert_eq!(inbox.queue.lock().unwrap().progress.replaced, 99);
 }

@@ -26,6 +26,22 @@ impl Display {
 }
 
 impl Renderer {
+    pub(super) fn reset_display(
+        &mut self,
+        size: [u32; 2],
+        samples: u32,
+        vsync: bool,
+    ) -> Result<()> {
+        if self.display.is_none() {
+            return Err(invalid("no window attached"));
+        }
+        self.resize_target(size, samples)?;
+        if let Some(display) = &mut self.display {
+            display.interval = u32::from(vsync);
+        }
+        Ok(())
+    }
+
     /// Bind one flip-model swap chain to an application-owned window.
     /// The window must not have another swap chain. Continue pumping its messages
     /// while a render worker presents or shuts down.

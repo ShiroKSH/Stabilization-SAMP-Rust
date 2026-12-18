@@ -193,7 +193,7 @@ impl Mapping {
         let size = length as usize;
         if !(1..=BUFFER_LIMIT).contains(&size)
             || device.buffers.reserved.get() + size > DEVICE_LIMIT
-            || device.borrow().ok()?.closing
+            || device.borrow().ok()?.phase != super::Phase::Ready
         {
             return None;
         }
@@ -294,7 +294,9 @@ macro_rules! buffer {
                     .try_borrow_mut()
                     .map_err(|_| Error::from_hresult(E_FAIL))?;
                 let mut target = null_mut();
-                if data.pending.is_empty() && self.mapping.device().borrow()?.closing {
+                if data.pending.is_empty()
+                    && self.mapping.device().borrow()?.phase == super::Phase::Closed
+                {
                     data.memory = Vec::new();
                     data.invalidate();
                 }

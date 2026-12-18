@@ -90,6 +90,7 @@ unsafe extern "C" fn finish(pixels: *mut [u8; 4], count: u32) -> i32 {
     access(|slot| {
         let adapter = current(slot)?;
         let [w, h] = adapter.inner().borrow()?.size;
+        let has_output = adapter.inner().borrow()?.has_output;
         if (pixels.is_null() && count != 0) || (!pixels.is_null() && count != w * h) {
             return Err(invalid("invalid output size"));
         }
@@ -104,10 +105,13 @@ unsafe extern "C" fn finish(pixels: *mut [u8; 4], count: u32) -> i32 {
             result?;
         }
         if !pixels.is_null() {
-            if progress.rendered == 0 {
+            if !has_output || progress.rendered == 0 || gpu.size() != [w, h] {
                 return Err(invalid("no rendered frame"));
             }
             let data = gpu.pixels()?;
+            if data.len() != count as usize {
+                return Err(invalid("output size changed"));
+            }
             // SAFETY: GPU dimensions match the validated caller array.
             unsafe {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), pixels, data.len());

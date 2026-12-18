@@ -64,6 +64,14 @@ struct Batch {
     previous_textures: HashMap<usize, std::sync::Weak<textures::Surface>>,
     bytes: usize,
 }
+#[derive(PartialEq)]
+enum Phase {
+    Ready,
+    Resetting,
+    Lost,
+    Closed,
+}
+
 struct State {
     #[cfg(target_arch = "x86")]
     game: Option<Arc<crate::game_device::Metrics>>,
@@ -79,7 +87,8 @@ struct State {
     size: [u32; 2],
     samples: u32,
     scene: bool,
-    closing: bool,
+    phase: Phase,
+    has_output: bool,
     batch: Option<Batch>,
     totals: Totals,
     reason: Option<Error>,
@@ -130,6 +139,29 @@ impl Adapter {
         pool: Arc<Executor>,
         options: WindowOptions,
     ) -> Result<Self> {
+        let p = Self::presentation(native)?;
+        let samples = state::samples(p.MultiSampleType, p.MultiSampleQuality)?;
+        let mut gpu = Renderer::with_samples(
+            Driver::Hardware,
+            p.BackBufferWidth,
+            p.BackBufferHeight,
+            samples,
+        )?;
+        gpu.set_occlusion(options.occlusion);
+        gpu.set_ambient_occlusion(options.ambient)?;
+        gpu.attach_display(
+            p.hDeviceWindow,
+            p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
+            true,
+        )?;
+        let adapter = Self::wrap(native, gpu, pool, p.hDeviceWindow)?;
+        if options.adaptive_filtering {
+            adapter.adaptive_filtering(true)?;
+        }
+        Ok(adapter)
+    }
+
+    fn presentation(native: &IDirect3DDevice9) -> Result<D3DPRESENT_PARAMETERS> {
         let mut p = D3DPRESENT_PARAMETERS::default();
         // SAFETY: query only the application's own device and its primary HWND.
         unsafe {
@@ -152,25 +184,7 @@ impl Adapter {
                 return Err(invalid("unsupported D3D9 presentation settings"));
             }
         }
-        let samples = state::samples(p.MultiSampleType, p.MultiSampleQuality)?;
-        let mut gpu = Renderer::with_samples(
-            Driver::Hardware,
-            p.BackBufferWidth,
-            p.BackBufferHeight,
-            samples,
-        )?;
-        gpu.set_occlusion(options.occlusion);
-        gpu.set_ambient_occlusion(options.ambient)?;
-        gpu.attach_display(
-            p.hDeviceWindow,
-            p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
-            true,
-        )?;
-        let adapter = Self::wrap(native, gpu, pool, p.hDeviceWindow)?;
-        if options.adaptive_filtering {
-            adapter.adaptive_filtering(true)?;
-        }
-        Ok(adapter)
+        Ok(p)
     }
 
     pub fn new(native: &IDirect3DDevice9, renderer: Renderer, pool: Arc<Executor>) -> Result<Self> {
@@ -217,7 +231,8 @@ impl Adapter {
             size,
             samples,
             scene: false,
-            closing: false,
+            phase: Phase::Ready,
+            has_output: false,
             batch: None,
             totals: Totals::default(),
             reason: None,
@@ -296,7 +311,7 @@ impl Adapter {
     /// Begin sampling relative mouse motion at the next full target clear.
     pub fn track_mouse(&self, mouse: Option<super::camera::Mouse>) -> Result<()> {
         let mut state = self.inner().borrow()?;
-        if state.closing || state.batch.is_some() {
+        if state.phase != Phase::Ready || state.batch.is_some() {
             return Err(invalid("mouse changes require an idle adapter"));
         }
         state.mouse = mouse;
@@ -332,7 +347,7 @@ impl State {
         if let Some(game) = &self.game {
             let stop = game.record(
                 self.totals,
-                self.closing,
+                self.phase == Phase::Closed,
                 self.cache.lookup,
                 self.cache.texture_work,
             );
@@ -348,7 +363,7 @@ impl State {
     fn stop(&mut self) {
         self.mouse = None;
         self.layout = Default::default();
-        self.closing = true;
+        self.phase = Phase::Closed;
         if let Some(worker) = &self.worker {
             worker.close();
         }
@@ -358,12 +373,15 @@ impl State {
         let Some(worker) = &self.worker else {
             return Ok(());
         };
-        let until = Instant::now() + Duration::from_secs(2);
-        loop {
+        Self::wait_for(|| {
             let p = worker.progress();
-            if p.completed == p.submitted || worker.is_finished() {
-                return Ok(());
-            }
+            Ok(p.completed == p.submitted || worker.is_finished())
+        })
+    }
+
+    fn wait_for(mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !done()? {
             if Instant::now() >= until {
                 return Err(Error::from_hresult(E_FAIL));
             }
@@ -380,6 +398,7 @@ impl State {
             }
             std::thread::yield_now();
         }
+        Ok(())
     }
     fn flush(&mut self, d: &IDirect3DDevice9) -> Result<()> {
         let Some(batch) = self.batch.take() else {
@@ -459,7 +478,7 @@ impl Device {
     }
     fn clear(&self, color: u32, flags: u32, area: Option<D3DRECT>, previous: Option<Batch>) {
         let Ok(mut state) = self.borrow() else { return };
-        if state.closing
+        if state.phase != Phase::Ready
             || area.is_some_and(|r| {
                 [r.x1, r.y1, r.x2, r.y2] != [0, 0, state.size[0] as i32, state.size[1] as i32]
             })
@@ -499,12 +518,75 @@ impl Device {
         }
         state.batch = Some(batch);
     }
-    fn reset(&self) -> Result<()> {
+    fn begin_reset(&self) -> Result<()> {
         let mut state = self.borrow()?;
+        if state.phase == Phase::Resetting {
+            return Err(invalid("nested device reset"));
+        }
+        state.drain()?;
+        if state.phase == Phase::Closed {
+            return Ok(());
+        }
+        // Release all native state blocks and vertex declarations before Reset.
+        // The application owns the managed buffers, which survive a reset.
+        state.phase = Phase::Resetting;
         state.batch = None;
         state.scene = false;
-        state.stop();
-        state.drain()
+        state.has_output = false;
+        state.layout = Default::default();
+        state.cache = Default::default();
+        state.lights = Default::default();
+        self.replay_changed.store(true, Relaxed);
+        if let Some(mouse) = &state.mouse {
+            mouse.reset();
+        }
+        Ok(())
+    }
+    fn end_reset(&self, success: bool) {
+        let Ok(mut state) = self.borrow() else { return };
+        if state.phase != Phase::Resetting {
+            return;
+        }
+        if !success {
+            // A lost device cannot be queried until a later Reset succeeds.
+            state.phase = Phase::Lost;
+        } else if let Err(error) = self.resume(&mut state) {
+            state.reason = Some(error);
+            state.stop();
+        } else {
+            state.reason = None;
+            state.phase = Phase::Ready;
+        }
+        #[cfg(target_arch = "x86")]
+        if let Some(game) = &state.game {
+            game.reset(success, state.phase == Phase::Closed);
+        }
+    }
+    fn resume(&self, state: &mut State) -> Result<()> {
+        use std::sync::mpsc::TryRecvError;
+        let p = Adapter::presentation(&self.native)?;
+        let size = [p.BackBufferWidth, p.BackBufferHeight];
+        let samples = state::samples(p.MultiSampleType, p.MultiSampleQuality)?;
+        if p.hDeviceWindow != self.output_window
+            || !state::full_target(&self.native, size, samples)?
+        {
+            return Err(invalid("changed output window or unsupported back buffer"));
+        }
+        let worker = state
+            .worker
+            .as_ref()
+            .ok_or_else(|| invalid("missing render worker"))?;
+        let vsync = p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32;
+        let reply = worker.reset_display(size, samples, vsync)?;
+        State::wait_for(|| match reply.try_recv() {
+            Ok(result) => result.map(|()| true),
+            Err(TryRecvError::Empty) => Ok(false),
+            Err(TryRecvError::Disconnected) => Err(Error::from_hresult(E_FAIL)),
+        })?;
+        state.lights = lights::Slots::initial(&self.native);
+        state.size = size;
+        state.samples = samples;
+        Ok(())
     }
     fn fallback(&self) -> Result<()> {
         self.borrow()?.flush(&self.native)
@@ -586,6 +668,7 @@ impl Device {
             match state.send() {
                 Ok(()) => {
                     state.batch = None;
+                    state.has_output = true;
                     state.totals.frames += 1;
                     state.report_frame();
                     return Ok(true);

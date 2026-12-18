@@ -187,6 +187,7 @@ fn exercise_output(api: &Api, output: &Output9) {
 
 enum Scene {
     Gradient,
+    Reset,
     Tiles,
     Skin,
     Dynamic,
@@ -267,7 +268,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             common::tiles(&native, true);
             common::read_back_buffer(&native).unwrap()
         }
-        Scene::Gradient => common::reference_image(host.0, &points).unwrap(),
+        Scene::Gradient | Scene::Reset => common::reference_image(host.0, &points).unwrap(),
     };
     let mut record = Totals::default();
     let mut output = vec![[0u8; 4]; expected.len()];
@@ -336,6 +337,14 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             assert_eq!(
                 (record.frames, record.uploads, record.accepted_draws),
                 (1, uploads, draws)
+            );
+        } else if matches!(scene, Scene::Reset) {
+            common::reset_sequence(&d);
+            ok((device_api.poll)(&mut record));
+            println!("D3D9 resets {record:?}");
+            assert_eq!(
+                (record.frames, record.native_frames, record.uploads),
+                (3, 0, 3)
             );
         } else if matches!(scene, Scene::Dynamic) {
             common::dynamic_geometry(&d);
@@ -455,6 +464,7 @@ fn main() -> std::io::Result<()> {
             assert_eq!(device_api.bytes as usize, size_of::<DeviceApi>());
             for scene in [
                 Scene::Gradient,
+                Scene::Reset,
                 Scene::Tiles,
                 Scene::Skin,
                 Scene::Dynamic,

@@ -126,6 +126,53 @@ pub fn read_back_buffer(device: &IDirect3DDevice9) -> windows::core::Result<Vec<
 pub fn device9(window: HWND) -> windows::core::Result<IDirect3DDevice9> {
     device9_mode(window, [128, 64], D3DMULTISAMPLE_NONE)
 }
+
+pub fn reset_sequence(d: &IDirect3DDevice9) {
+    let mut original = D3DPRESENT_PARAMETERS::default();
+    let points = screen_vertices();
+    // SAFETY: this test owns the primary window, device and all back buffer
+    // references. Reset mutates its argument even when given a fixed size.
+    unsafe {
+        d.GetSwapChain(0)
+            .unwrap()
+            .GetPresentParameters(&mut original)
+            .unwrap();
+        let draw = || {
+            begin_native(d);
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+                .unwrap();
+            d.EndScene().unwrap();
+            d.Present(
+                std::ptr::null(),
+                std::ptr::null(),
+                original.hDeviceWindow,
+                std::ptr::null(),
+            )
+            .unwrap();
+        };
+        for _ in 0..3 {
+            let mut repeat = original;
+            d.Reset(&mut repeat).unwrap();
+        }
+        draw();
+        let buffer = d.GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO).unwrap();
+        let mut repeat = original;
+        assert!(d.Reset(&mut repeat).is_err());
+        drop(buffer);
+        let mut changed = D3DPRESENT_PARAMETERS {
+            BackBufferWidth: 256,
+            BackBufferHeight: 128,
+            PresentationInterval: D3DPRESENT_INTERVAL_ONE as u32,
+            ..original
+        };
+        d.Reset(&mut changed).unwrap();
+        draw();
+        let mut final_mode = original;
+        d.Reset(&mut final_mode).unwrap();
+        draw();
+    }
+}
+
 pub fn device9_mode(
     window: HWND,
     size: [u32; 2],

@@ -263,11 +263,14 @@ unsafe extern "system" fn EndScene(this: *mut c_void) -> HRESULT {
 }
 unsafe extern "system" fn Reset(this: *mut c_void, params: *mut D3DPRESENT_PARAMETERS) -> HRESULT {
     let device = unsafe { &*this.cast::<Device>() };
-    if let Err(e) = device.reset() {
+    if let Err(e) = device.begin_reset() {
         return e.code();
     }
     let native = &device.native;
-    unsafe { (native.vtable().Reset)(native.as_raw(), params) }
+    // Reset may dispatch messages. No borrow of the adapter crosses this call.
+    let hr = unsafe { (native.vtable().Reset)(native.as_raw(), params) };
+    device.end_reset(hr.is_ok());
+    hr
 }
 unsafe extern "system" fn Clear(
     this: *mut c_void,

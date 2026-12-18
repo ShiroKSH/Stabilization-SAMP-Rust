@@ -37,7 +37,7 @@ impl Lens {
 }
 
 pub(super) struct Pass {
-    strength: f32,
+    pub(super) percent: u32,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     constants: ID3D11Buffer,
@@ -65,7 +65,7 @@ impl Pass {
         // SAFETY: shader bytecode lives through both creation calls.
         unsafe {
             Ok(Self {
-                strength: percent as f32 / 100.,
+                percent,
                 vs: output(|p| device.CreateVertexShader(bytes(&vs), None, Some(p)))?,
                 ps: output(|p| device.CreatePixelShader(bytes(&ps), None, Some(p)))?,
                 constants: output(|p| device.CreateBuffer(&desc, None, Some(p)))?,
@@ -86,7 +86,7 @@ impl Pass {
         projection: &Matrix,
     ) -> bool {
         let extent = [target.width, target.height];
-        let Some(lens) = Lens::new(projection, extent, self.strength) else {
+        let Some(lens) = Lens::new(projection, extent, self.percent as f32 / 100.) else {
             return false;
         };
         pipeline.raster(ctx, Default::default(), extent);
