@@ -1,10 +1,12 @@
 use super::super::{Assets, MipFilter, Texture, invalid};
 use super::{Batch, CAPTURE_BYTES};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::core::{Interface, Result};
+
+mod rows;
 
 #[derive(PartialEq, Eq)]
 struct Level {
@@ -78,8 +80,11 @@ impl Surface {
 }
 
 fn valid_pitch(lock: &D3DLOCKED_RECT, row: usize, rows: usize) -> bool {
-    !lock.pBits.is_null()
-        && lock.Pitch >= row as i32
+    row != 0
+        && rows != 0
+        && !lock.pBits.is_null()
+        && lock.Pitch > 0
+        && lock.Pitch as usize >= row
         && (lock.Pitch as usize) <= isize::MAX as usize / rows
         && lock
             .pBits
@@ -106,6 +111,8 @@ fn snapshot(
     (row, rows): (usize, usize),
     previous: Option<&Arc<Level>>,
     remaining: &mut usize,
+    pool: &crate::executor::Executor,
+    report: &mut crate::executor::Report,
 ) -> Result<Arc<Level>> {
     let bytes = row * rows;
     if previous.is_none() && bytes > *remaining {
@@ -117,39 +124,7 @@ fn snapshot(
     unsafe {
         source.LockRect(index, &mut lock, null(), D3DLOCK_READONLY as u32)?;
     }
-    let result = (|| {
-        if !valid_pitch(&lock, row, rows) {
-            return Err(invalid("invalid managed surface pitch"));
-        }
-        let pixels = |i: usize| unsafe {
-            std::slice::from_raw_parts(lock.pBits.cast::<u8>().add(i * lock.Pitch as usize), row)
-        };
-        if let Some(old) = previous
-            && old.row == row
-            && old.data.len() == bytes
-            && old
-                .data
-                .chunks_exact(row)
-                .enumerate()
-                .all(|(i, d)| pixels(i) == d)
-        {
-            return Ok(old.clone());
-        }
-        *remaining = remaining
-            .checked_sub(bytes)
-            .ok_or_else(|| invalid("texture exceeds frame budget"))?;
-        let mut data = Vec::with_capacity(bytes);
-        for i in 0..rows {
-            data.extend_from_slice(pixels(i));
-        }
-        let mut hash = DefaultHasher::new();
-        hash.write(&data);
-        Ok(Arc::new(Level {
-            digest: hash.finish(),
-            row,
-            data,
-        }))
-    })();
+    let result = unsafe { rows::capture(&lock, (row, rows), previous, remaining, pool, report) };
     unsafe {
         source.UnlockRect(index)?;
     }
@@ -185,34 +160,64 @@ pub(super) fn capture(
     let key = source.as_raw().addr();
     let size = [desc.Width, desc.Height];
     let format = desc.Format.0;
-    let previous = batch
-        .textures
-        .get(&key)
+    // Addresses are hints, never identities. A native resource can be edited
+    // or replaced between any two draws. Validate its bytes under a fresh lock.
+    let current = batch.textures.get(&key);
+    let hint = if current.is_none() {
+        batch
+            .previous_textures
+            .remove(&key)
+            .and_then(|weak| weak.upgrade())
+            .filter(|s| s.levels.len() == count as usize)
+    } else {
+        None
+    };
+    let previous = current
+        .or(hint.as_ref())
         .filter(|s| s.size == size && s.format == format);
     let mut remaining = CAPTURE_BYTES - batch.bytes;
     let mut levels = Vec::with_capacity(count as usize);
     for i in 0..count {
         let old = previous.and_then(|s| s.levels.get(i as usize));
-        levels.push(snapshot(
+        let captured = snapshot(
             source,
             i,
             dimensions(&desc, i)?,
             old,
             &mut remaining,
-        )?);
+            &batch.pool,
+            &mut batch.texture_work,
+        )?;
+        // The frame budget counts each version once, even when it shares
+        // immutable storage with a snapshot from the previous frame.
+        if current.is_none() && old.is_some_and(|item| Arc::ptr_eq(item, &captured)) {
+            remaining = remaining
+                .checked_sub(captured.data.len())
+                .ok_or_else(|| invalid("texture exceeds frame budget"))?;
+        }
+        levels.push(captured);
     }
     // Disabling mip filtering selects level zero. Reuse an existing full
     // chain without discarding the lower levels needed by later draws.
-    if let Some(old) = previous
-        && old.levels.starts_with(&levels)
+    let image = if let Some(old) = previous
+        && old.levels.len() >= levels.len()
+        && old
+            .levels
+            .iter()
+            .zip(&levels)
+            .all(|(a, b)| Arc::ptr_eq(a, b))
     {
-        return Ok(old.clone());
-    }
-    let image = Arc::new(Surface {
-        size,
-        format,
-        levels,
-    });
+        if current.is_some() {
+            return Ok(old.clone());
+        }
+        old.clone()
+    } else {
+        Arc::new(Surface {
+            size,
+            format,
+            levels,
+        })
+    };
     batch.bytes = CAPTURE_BYTES - remaining;
     batch.textures.insert(key, image.clone());
     Ok(image)

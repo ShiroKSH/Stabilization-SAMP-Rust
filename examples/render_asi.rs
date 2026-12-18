@@ -193,6 +193,7 @@ enum Scene {
     Lights,
     TextureStages,
     Layers,
+    LargeTexture,
     Depth,
     Perspective,
 }
@@ -217,6 +218,13 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::LargeTexture => {
+            common::last_texel(&native, false);
+            let pixels = common::read_back_buffer(&native).unwrap();
+            assert_eq!(pixels[20], [225, 27, 65, 255]);
+            assert_eq!(pixels[90], [10, 135, 35, 255]);
+            pixels
+        }
         Scene::Layers => {
             common::layered_materials(&native);
             common::read_back_buffer(&native).unwrap()
@@ -278,6 +286,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::Depth
                 | Scene::Perspective
                 | Scene::Layers
+                | Scene::LargeTexture
         ) {
             let (name, uploads, draws) = if matches!(scene, Scene::Lights) {
                 common::lights(&d, 0.63);
@@ -285,6 +294,9 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::Layers) {
                 common::layered_materials(&d);
                 ("layers", 4, 8)
+            } else if matches!(scene, Scene::LargeTexture) {
+                common::last_texel(&d, true);
+                ("large_texture", 3, 32)
             } else if matches!(scene, Scene::Perspective) {
                 common::horizon_scene(&d, false, false);
                 ("perspective", 3, 3)
@@ -427,6 +439,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Lights,
                 Scene::TextureStages,
                 Scene::Layers,
+                Scene::LargeTexture,
                 Scene::Depth,
                 Scene::Perspective,
             ] {

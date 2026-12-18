@@ -15,7 +15,9 @@ type Resources<K, V> = HashMap<K, Slot<V>>;
 pub(super) struct Cache {
     meshes: Resources<MeshKey, Mesh>,
     textures: Resources<Arc<Surface>, Texture>,
+    pub previous_textures: HashMap<usize, std::sync::Weak<Surface>>,
     pub lookup: crate::executor::Report,
+    pub texture_work: crate::executor::Report,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -136,6 +138,12 @@ impl Cache {
         };
         let mut next = Self {
             lookup: report,
+            texture_work: batch.texture_work,
+            previous_textures: batch
+                .textures
+                .iter()
+                .map(|(&key, data)| (key, Arc::downgrade(data)))
+                .collect(),
             ..Default::default()
         };
         for (packet, entry) in batch.packets.iter().zip(&mut entries) {

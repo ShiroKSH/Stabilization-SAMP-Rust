@@ -46,29 +46,40 @@ enum Status {
     Running(Weak<Metrics>),
 }
 #[derive(Default)]
+struct WorkTotals {
+    items: u64,
+    helpers: u64,
+    mask: usize,
+    peak: u32,
+}
+impl WorkTotals {
+    fn add(&mut self, work: Report) {
+        self.items += work.items as u64;
+        self.helpers += work.offloaded as u64;
+        self.mask |= work.cpu_mask;
+        self.peak = self.peak.max(work.peak);
+    }
+}
+#[derive(Default)]
 struct Sample {
     totals: Totals,
-    lookups: u64,
-    lookup_helpers: u64,
-    lookup_mask: usize,
-    lookup_peak: u32,
+    lookups: WorkTotals,
+    textures: WorkTotals,
     consecutive_native: u32,
     stopped: bool,
 }
 #[derive(Default)]
 pub(crate) struct Metrics(Mutex<Sample>);
 impl Metrics {
-    pub fn record(&self, totals: Totals, closing: bool, lookup: Report) -> bool {
+    pub fn record(&self, totals: Totals, closing: bool, lookup: Report, texture: Report) -> bool {
         let Ok(mut snapshot) = self.0.lock() else {
             return true;
         };
         snapshot.consecutive_native = if snapshot.totals.frames == totals.frames {
             snapshot.consecutive_native.saturating_add(1)
         } else {
-            snapshot.lookups += lookup.items as u64;
-            snapshot.lookup_helpers += lookup.offloaded as u64;
-            snapshot.lookup_mask |= lookup.cpu_mask;
-            snapshot.lookup_peak = snapshot.lookup_peak.max(lookup.peak);
+            snapshot.lookups.add(lookup);
+            snapshot.textures.add(texture);
             0
         };
         snapshot.totals = totals;
@@ -105,7 +116,7 @@ pub(crate) fn status() -> String {
             };
             let t = s.totals;
             format!(
-                "d3d9={mode} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} late_mouse={mouse}",
+                "d3d9={mode} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} late_mouse={mouse}",
                 t.frames,
                 t.native_frames,
                 t.rejected_draws,
@@ -114,10 +125,14 @@ pub(crate) fn status() -> String {
                 t.helper_uploads,
                 t.upload_mask,
                 t.upload_peak,
-                s.lookups,
-                s.lookup_helpers,
-                s.lookup_mask,
-                s.lookup_peak
+                s.lookups.items,
+                s.lookups.helpers,
+                s.lookups.mask,
+                s.lookups.peak,
+                s.textures.items,
+                s.textures.helpers,
+                s.textures.mask,
+                s.textures.peak
             )
         }
     }
@@ -369,27 +384,41 @@ fn stops_paying_for_unsupported_scenes() {
         peak: 8,
         scheduled: true,
     };
+    let texture = Report {
+        items: 128,
+        offloaded: 96,
+        ..lookup
+    };
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(t, false, lookup));
+        assert!(!metrics.record(t, false, lookup, texture));
     }
     t.frames += 1;
-    assert!(!metrics.record(t, false, lookup));
+    assert!(!metrics.record(t, false, lookup, texture));
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(t, false, lookup));
+        assert!(!metrics.record(t, false, lookup, texture));
     }
     t.native_frames += 1;
-    assert!(metrics.record(t, false, lookup));
+    assert!(metrics.record(t, false, lookup, texture));
     let counts = metrics.0.lock().unwrap();
     assert_eq!(
         (
-            counts.lookups,
-            counts.lookup_helpers,
-            counts.lookup_mask,
-            counts.lookup_peak
+            counts.lookups.items,
+            counts.lookups.helpers,
+            counts.lookups.mask,
+            counts.lookups.peak
         ),
         (192, 168, 255, 8)
+    );
+    assert_eq!(
+        (
+            counts.textures.items,
+            counts.textures.helpers,
+            counts.textures.mask,
+            counts.textures.peak
+        ),
+        (128, 96, 255, 8)
     );
 }
 

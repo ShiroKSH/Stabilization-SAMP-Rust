@@ -53,12 +53,15 @@ pub struct WindowOptions {
 }
 
 struct Batch {
+    pool: Arc<Executor>,
+    texture_work: crate::executor::Report,
     mouse: Option<super::camera::Sample>,
     clear: [f32; 4],
     filtering: Anisotropy,
     depth: bool,
     packets: Vec<Packet>,
     textures: HashMap<usize, Arc<textures::Surface>>,
+    previous_textures: HashMap<usize, std::sync::Weak<textures::Surface>>,
     bytes: usize,
 }
 struct State {
@@ -264,6 +267,10 @@ impl Adapter {
     pub fn last_lookup(&self) -> crate::executor::Report {
         self.inner().state.borrow().cache.lookup
     }
+    /// Blocks compared or copied for large texture levels in the last submitted frame.
+    pub fn last_texture_work(&self) -> crate::executor::Report {
+        self.inner().state.borrow().cache.texture_work
+    }
     pub fn last_error(&self) -> Option<Error> {
         self.inner().state.borrow().reason.clone()
     }
@@ -312,7 +319,12 @@ impl State {
     fn report_frame(&mut self) {
         #[cfg(target_arch = "x86")]
         if let Some(game) = &self.game {
-            let stop = game.record(self.totals, self.closing, self.cache.lookup);
+            let stop = game.record(
+                self.totals,
+                self.closing,
+                self.cache.lookup,
+                self.cache.texture_work,
+            );
             if stop && self.worker.is_some() {
                 self.stop();
                 self.cache = Default::default();
@@ -445,12 +457,15 @@ impl Device {
             state.filter = Some((Instant::now(), state.assets.recommended_anisotropy()));
         }
         state.batch = Some(Batch {
+            pool: state.pool.clone(),
+            texture_work: Default::default(),
             mouse: state.mouse.as_ref().and_then(super::camera::Mouse::sample),
             filtering: state.filter.map_or(Anisotropy::Off, |(_, a)| a),
             clear: [r, g, b, a].map(|x| f32::from(x) / 255.),
             depth: flags & D3DCLEAR_ZBUFFER as u32 != 0,
             packets: Vec::new(),
             textures: HashMap::new(),
+            previous_textures: std::mem::take(&mut state.cache.previous_textures),
             bytes: 0,
         });
     }

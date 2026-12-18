@@ -755,6 +755,93 @@ pub fn depth_scene(d: &IDirect3DDevice9) {
     }
 }
 
+pub fn last_texel(d: &IDirect3DDevice9, measure: bool) {
+    use std::ptr::{null, null_mut};
+    use std::time::Instant;
+    use windows::Win32::Foundation::RECT;
+    let uv = (1023.5f32 / 1024.).to_bits();
+    let points = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
+        [
+            (x - 0.5).to_bits(),
+            (y - 0.5).to_bits(),
+            0.25f32.to_bits(),
+            1f32.to_bits(),
+            u32::MAX,
+            uv,
+            uv,
+        ]
+    });
+    let mut times = [0u128; 32];
+    // SAFETY: this managed image is initialized by complete rows. Only the
+    // last texel is changed, between draws with no outstanding pixel lock.
+    unsafe {
+        let mut slot = None;
+        d.CreateTexture(
+            1024,
+            1024,
+            1,
+            0,
+            D3DFMT_A8R8G8B8,
+            D3DPOOL_MANAGED,
+            &mut slot,
+            null_mut(),
+        )
+        .unwrap();
+        let image = slot.unwrap();
+        let paint = |init: bool, value: u32| {
+            let mut map = D3DLOCKED_RECT::default();
+            image.LockRect(0, &mut map, null(), 0).unwrap();
+            assert!(!map.pBits.is_null() && (4096..=65536).contains(&map.Pitch));
+            let row = |i: usize| map.pBits.cast::<u8>().add(i * map.Pitch as usize);
+            if init {
+                for i in 0..1024 {
+                    row(i).write_bytes(i as u8, 4096);
+                }
+            }
+            row(1023).add(4092).cast::<u32>().write_unaligned(value);
+            image.UnlockRect(0).unwrap();
+        };
+        paint(true, 0xffe11b41);
+        begin_native(d);
+        d.SetTexture(0, &image).unwrap();
+        for state in [D3DTSS_COLORARG1, D3DTSS_ALPHAARG1] {
+            d.SetTextureStageState(0, state, D3DTA_TEXTURE).unwrap();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        for (i, t) in times.iter_mut().enumerate() {
+            if i == 16 {
+                paint(false, 0xff0a8723);
+            }
+            let x = i as i32 * 4;
+            d.SetScissorRect(&RECT {
+                left: x,
+                top: 0,
+                right: x + 4,
+                bottom: 64,
+            })
+            .unwrap();
+            let start = Instant::now();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+                .unwrap();
+            *t = start.elapsed().as_nanos();
+        }
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+        paint(false, 0);
+    }
+    if measure {
+        let (cold, changed) = (times[0], times[16]);
+        times.swap(16, 1);
+        let repeats = &mut times[2..];
+        repeats.sort_unstable();
+        println!(
+            "large_texture cold_ns={cold} changed_ns={changed} reused_ns={} samples={}",
+            (repeats[14] + repeats[15]) / 2,
+            repeats.len()
+        );
+    }
+}
+
 pub fn layered_materials(d: &IDirect3DDevice9) {
     use windows::Win32::Foundation::RECT;
     let fan = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {

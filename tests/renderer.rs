@@ -2814,6 +2814,129 @@ fn hardware_ordinary_repeated_texture_versions() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_large_texture_blocks() {
+    use std::ptr::null;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::last_texel(&native, false);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(expected[20], [225, 27, 65, 255]);
+    assert_eq!(expected[90], [10, 135, 35, 255]);
+    for helpers in [0, 7] {
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let a =
+            device9::Adapter::new(&native, gpu, Executor::new(helpers).unwrap().into()).unwrap();
+        common::last_texel(a.device(), true);
+        unsafe {
+            a.device()
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let t = a.totals();
+        assert_eq!(
+            (t.frames, t.accepted_draws, t.uploads, t.replayed_draws),
+            (1, 32, 3, 0),
+            "{:?}",
+            a.last_error()
+        );
+        let work = a.last_texture_work();
+        assert_eq!(work.items, 32 * 128);
+        assert_eq!(work.scheduled, helpers > 0);
+        assert!(work.offloaded <= work.items && work.peak <= helpers + 1);
+        if helpers == 0 {
+            assert_eq!(work.offloaded, 0);
+        }
+        let output = finish_offscreen(&a).pixels().unwrap();
+        let errors = output.iter().zip(&expected).filter(|(p, q)| p != q).count();
+        println!(
+            "D3D9 texture blocks helpers={helpers} work={work:?} pixels={} errors={errors}",
+            output.len()
+        );
+        assert_eq!(output.len(), expected.len());
+        assert_eq!(errors, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_texture_across_frames() {
+    use std::ptr::{null, null_mut};
+    use std::time::Instant;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut slot = None;
+    unsafe {
+        native
+            .CreateTexture(
+                1024,
+                1024,
+                1,
+                0,
+                D3DFMT_A8R8G8B8,
+                D3DPOOL_MANAGED,
+                &mut slot,
+                null_mut(),
+            )
+            .unwrap();
+    }
+    let image = slot.unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let a = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let d = a.device();
+    fill_level(&image, 0, 0xffe11b41);
+    let draw = |device: &IDirect3DDevice9| {
+        begin_native(device);
+        mapped_quad(device, &image, [1.; 2], [0, 0, 128, 64]);
+        unsafe { device.EndScene().unwrap() };
+    };
+    let mut times = [0u128; 18];
+    for (i, t) in times.iter_mut().enumerate() {
+        if i == 9 {
+            // Change only the central half of the image. Both boundary rows
+            // still match, so a pointer or a sample cannot prove equality.
+            unsafe {
+                let mut map = D3DLOCKED_RECT::default();
+                image.LockRect(0, &mut map, null(), 0).unwrap();
+                assert!(!map.pBits.is_null() && (4096..=65536).contains(&map.Pitch));
+                for y in 256..768usize {
+                    map.pBits
+                        .byte_add(y * map.Pitch as usize)
+                        .write_bytes(0x77, 4096);
+                }
+                image.UnlockRect(0).unwrap();
+            }
+        }
+        let start = Instant::now();
+        draw(d);
+        *t = start.elapsed().as_nanos();
+        unsafe { d.Present(null(), null(), HWND::default(), null()).unwrap() };
+        let totals = a.totals();
+        assert_eq!(
+            (totals.frames, totals.uploads),
+            (i as u64 + 1, if i < 9 { 2 } else { 3 }),
+            "{:?}",
+            a.last_error()
+        );
+        assert_eq!(a.last_texture_work().items, if i == 9 { 256 } else { 128 });
+    }
+    let output = finish_offscreen(&a).pixels().unwrap();
+    draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_ne!(expected[0], expected[32 * 128]);
+    assert_eq!(output, expected);
+    times.swap(9, 1);
+    times[2..].sort_unstable();
+    println!(
+        "between frames texture cold_ns={} changed_ns={} reused_ns={} pixels={}",
+        times[0],
+        times[1],
+        (times[9] + times[10]) / 2,
+        output.len()
+    );
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_winding_and_scissor() {
     use std::ptr::null;
     use windows::Win32::Foundation::RECT;
