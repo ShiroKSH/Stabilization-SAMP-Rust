@@ -1,0 +1,12 @@
+/target/
+/dist/
+*.asi
+*.dll
+*.pdb
+*.log
+*.tmp
+*.exe
+*.dmp
+*.ilk
+.vs/
+.idea/

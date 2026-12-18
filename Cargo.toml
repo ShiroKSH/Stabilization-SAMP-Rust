@@ -1,0 +1,33 @@
+[package]
+name = "stabilization-samp-rust"
+version = "0.1.0"
+edition = "2024"
+publish = false
+authors = ["ShiroKSH <kushidashiro@gmail.com>"]
+license-file = "LICENSE"
+repository = "https://github.com/ShiroKSH/Stabilization-SAMP-Rust"
+description = "Parallel geometry processing and frame diagnostics for SA-MP on Windows"
+
+[lib]
+name = "samp_stabilizer"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies.windows-sys]
+version = "0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_Performance",
+    "Win32_System_Kernel",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
