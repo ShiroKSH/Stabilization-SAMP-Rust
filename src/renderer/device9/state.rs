@@ -12,6 +12,7 @@ use windows::core::{IUnknown, Interface, Result};
 use windows_numerics::Matrix4x4;
 
 pub(super) struct Material {
+    pub program: Option<super::super::shaders::Binding>,
     pub channels: super::super::d3d9::Channels,
     skin: Option<Skin>,
     pub fvf: u32,
@@ -60,6 +61,9 @@ impl Batch {
                 continue;
             }
             if m.fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZRHW
+                || m.program
+                    .as_ref()
+                    .is_some_and(|p| p.program.custom_vertex())
                 || common.is_some_and(|c| c != &m.camera)
             {
                 return None;
@@ -192,22 +196,6 @@ fn transform(d: &IDirect3DDevice9, which: D3DTRANSFORMSTATETYPE) -> Result<Matri
     ])
 }
 
-fn no_shaders(d: &IDirect3DDevice9) -> Result<()> {
-    // The safe Windows wrapper represents a successful null result as an error.
-    // Use the raw results to distinguish the fixed-function path from failures.
-    unsafe {
-        for get in [d.vtable().GetVertexShader, d.vtable().GetPixelShader] {
-            let mut raw = null_mut();
-            get(d.as_raw(), &mut raw).ok()?;
-            if !raw.is_null() {
-                drop(IUnknown::from_raw(raw));
-                return Err(invalid("programmable shader"));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn texture(d: &IDirect3DDevice9, stage: u32) -> Result<Option<IDirect3DBaseTexture9>> {
     let mut raw: *mut c_void = null_mut();
     // SAFETY: a non-null result owns one reference, consumed exactly once.
@@ -256,6 +244,7 @@ fn stage_texture(
     coords: u32,
     world: bool,
     index: u32,
+    program: Option<&super::super::shaders::Program>,
 ) -> Result<Option<Layer>> {
     let stage = |p| -> Result<u32> {
         let mut v = 0;
@@ -271,30 +260,57 @@ fn stage_texture(
         }
         Ok(v)
     };
-    let color = D3DTEXTUREOP(stage(D3DTSS_COLOROP)? as i32);
-    if color == D3DTOP_DISABLE {
-        return Ok(None);
-    }
-    if index == 1 {
-        let mut next = 0;
-        unsafe {
-            d.GetTextureStageState(2, D3DTSS_COLOROP, &mut next)?;
+    let (base, operations, uv, uv_transform) = if let Some(shader) = program {
+        // Pixel programs select samplers independently of the input UVs.
+        // The fixed vertex front end supplies only unmodified two-component sets.
+        let coordinate = shader.coordinate(index);
+        if coordinate
+            && (index >= coords
+                || stage(D3DTSS_TEXCOORDINDEX)? != index
+                || stage(D3DTSS_TEXTURETRANSFORMFLAGS)? != D3DTTFF_DISABLE.0 as u32)
+        {
+            return Err(invalid("native shader coordinates"));
         }
-        if next != D3DTOP_DISABLE.0 as u32 {
-            return Err(invalid("third texture stage"));
+        let uv = if coordinate { index } else { 0 };
+        if !shader.samples(index) {
+            return Ok((index == 0 || coordinate).then(|| Layer {
+                uv1: uv == 1,
+                ..Default::default()
+            }));
         }
-    }
-    let image = texture(d, index)?;
-    let (operations, sampled) = super::stage::read(d, stage, image.is_some(), index != 0, color)?;
-    let Some(base) = image.filter(|_| sampled) else {
-        return Ok(Some(Layer {
-            stage: operations,
-            ..Default::default()
-        }));
+        let image = texture(d, index)?.ok_or_else(|| invalid("missing shader texture"))?;
+        (image, TextureStage::default(), uv, None)
+    } else {
+        let color = D3DTEXTUREOP(stage(D3DTSS_COLOROP)? as i32);
+        if color == D3DTOP_DISABLE {
+            return Ok(None);
+        }
+        if index == 1 {
+            let mut next = 0;
+            unsafe {
+                d.GetTextureStageState(2, D3DTSS_COLOROP, &mut next)?;
+            }
+            if next != D3DTOP_DISABLE.0 as u32 {
+                return Err(invalid("third texture stage"));
+            }
+        }
+        let image = texture(d, index)?;
+        let (operations, sampled) =
+            super::stage::read(d, stage, image.is_some(), index != 0, color)?;
+        let Some(base) = image.filter(|_| sampled) else {
+            return Ok(Some(Layer {
+                stage: operations,
+                ..Default::default()
+            }));
+        };
+        let uv = stage(D3DTSS_TEXCOORDINDEX)?;
+        if uv >= coords {
+            return Err(invalid("unsupported texture coordinates"));
+        }
+        let mapping = texture_transform(d, index, stage(D3DTSS_TEXTURETRANSFORMFLAGS)?, world)?;
+        (base, operations, uv, mapping)
     };
-    let uv = stage(D3DTSS_TEXCOORDINDEX)?;
-    if uv >= coords
-        || sampler(D3DSAMP_MAXMIPLEVEL)? != 0
+    if sampler(D3DSAMP_MAXMIPLEVEL)? != 0
         || sampler(D3DSAMP_MIPMAPLODBIAS)? != 0
         || sampler(D3DSAMP_SRGBTEXTURE)? != 0
     {
@@ -344,7 +360,6 @@ fn stage_texture(
     {
         sampling.anisotropy = batch.filtering;
     }
-    let uv_transform = texture_transform(d, index, stage(D3DTSS_TEXTURETRANSFORMFLAGS)?, world)?;
     Ok(Some(Layer {
         image: Some(capture(&base.cast()?, sampling.mip, batch)?),
         sampling,
@@ -438,6 +453,18 @@ fn fog(
 
 impl Material {
     pub(super) fn clip_matrix(&self, extent: [u32; 2]) -> Matrix {
+        if self
+            .program
+            .as_ref()
+            .is_some_and(|p| p.program.custom_vertex())
+        {
+            // The program outputs clip coordinates. Supply the pixel-centre
+            // adjustment after the last operation, before perspective divide.
+            let mut m = IDENTITY;
+            m[3][0] = 1. / extent[0] as f32;
+            m[3][1] = -1. / extent[1] as f32;
+            return m;
+        }
         let [view, projection] = &self.camera;
         let eye = match (&self.eye, &self.model) {
             (Some(eye), _) => *eye,
@@ -456,6 +483,11 @@ impl Material {
     // Check the state actually read for this draw before sharing a snapshot.
     pub fn same_pose_state(&self, previous: &Self) -> bool {
         self.skin == previous.skin
+            && match (&self.program, &previous.program) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => true,
+                _ => false,
+            }
             && self.channels == previous.channels
             && self.fvf == previous.fvf
             && self.stride == previous.stride
@@ -499,6 +531,7 @@ impl Material {
         count: u32,
         batch: &mut Batch,
         lights: &super::lights::Slots,
+        program: Option<super::super::shaders::Binding>,
     ) -> Result<Self> {
         let fvf = input.fvf;
         let position = fvf & D3DFVF_POSITION_MASK;
@@ -525,7 +558,7 @@ impl Material {
         {
             return Err(invalid("unsupported vertex declaration"));
         }
-        no_shaders(d)?;
+        let custom_vertex = program.as_ref().is_some_and(|p| p.program.custom_vertex());
         let get = |p| -> Result<u32> {
             let mut value = 0;
             unsafe {
@@ -545,7 +578,10 @@ impl Material {
             || get(D3DRS_SRGBWRITEENABLE)? != 0
             || get(D3DRS_CLIPPLANEENABLE)? != 0
             || get(D3DRS_CLIPPING)? == 0
-            || (!screen && get(D3DRS_LIGHTING)? != 0 && input.channels.normal.is_none())
+            || (!custom_vertex
+                && !screen
+                && get(D3DRS_LIGHTING)? != 0
+                && input.channels.normal.is_none())
         {
             return Err(invalid("native rendering state"));
         }
@@ -597,13 +633,16 @@ impl Material {
             (value, comparison)
         };
         let fogged = get(D3DRS_FOGENABLE)? != 0;
+        if fogged && program.is_some() {
+            return Err(invalid("native programmable fog"));
+        }
         let secondary = input.channels.specular.is_some();
-        let vertex_specular = secondary && get(D3DRS_SPECULARENABLE)? != 0;
+        let vertex_specular = program.is_none() && secondary && get(D3DRS_SPECULARENABLE)? != 0;
         let mut lighting = None;
         let mut model = None;
         let mut camera = [IDENTITY; 2];
         let mut eye = None;
-        let fog = if screen {
+        let fog = if screen || custom_vertex {
             if fogged {
                 fog(d, get, transform(d, D3DTS_PROJECTION)?, None, secondary)?
             } else {
@@ -656,12 +695,14 @@ impl Material {
             _ => return Err(invalid("unsupported cull mode")),
         };
         let scissor = clip(d, extent)?;
-        let (base, detail) = match stage_texture(d, batch, coords, !screen, 0)? {
-            Some(layer) => (layer, stage_texture(d, batch, coords, !screen, 1)?),
+        let code = program.as_ref().map(|p| p.program.as_ref());
+        let (base, detail) = match stage_texture(d, batch, coords, !screen, 0, code)? {
+            Some(layer) => (layer, stage_texture(d, batch, coords, !screen, 1, code)?),
             None => (Layer::default(), None),
         };
         let sampling = base.sampling;
         Ok(Self {
+            program,
             skin,
             channels: input.channels,
             fvf,

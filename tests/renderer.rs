@@ -761,6 +761,233 @@ fn finish_offscreen(api: &device9::Adapter) -> Renderer {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_programs_replay_constants_and_restore_native_shader() {
+    use std::ptr::null;
+    let window = hidden_window();
+    let native = common::device9(window.0).unwrap();
+    let effect = common::effects::Effect::new(&native, 3);
+    let code = common::effects::compile(
+        "sampler2D image:register(s2); float4 main(float2 uv:TEXCOORD0):COLOR0 {return tex2D(image,uv);}",
+        windows::core::s!("ps_2_0"),
+    );
+    let unsupported = unsafe { native.CreatePixelShader(code.as_ptr()).unwrap() };
+    let paint = |d: &IDirect3DDevice9| {
+        effect.draw(d, true);
+        let overlay = screen_vertices();
+        unsafe {
+            d.BeginScene().unwrap();
+            d.SetFVF(SCREEN).unwrap();
+            d.SetPixelShader(&unsupported).unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, overlay.as_ptr().cast(), 28)
+                .unwrap();
+            d.EndScene().unwrap();
+            assert_eq!(d.GetPixelShader().unwrap(), unsupported);
+            d.SetPixelShader(None).unwrap();
+        }
+        read_back_buffer(d).unwrap()
+    };
+    let reference = paint(&native);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let replayed = paint(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = api.totals();
+    assert_eq!(
+        (t.native_frames, t.rejected_draws, t.replayed_draws),
+        (1, 1, 9)
+    );
+    assert_eq!(
+        reference
+            .iter()
+            .zip(replayed)
+            .filter(|(p, q)| **p != *q)
+            .count(),
+        0
+    );
+    api.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_programs_recreated_after_reset() {
+    use std::{
+        ptr::{null, null_mut},
+        time::{Duration, Instant},
+    };
+    use windows::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut params = D3DPRESENT_PARAMETERS::default();
+    unsafe {
+        native
+            .GetSwapChain(0)
+            .unwrap()
+            .GetPresentParameters(&mut params)
+            .unwrap();
+    }
+    let screen = [[-0.5f32, -0.5], [127.5, -0.5], [127.5, 63.5], [-0.5, 63.5]].map(|[x, y]| {
+        [
+            x.to_bits(),
+            y.to_bits(),
+            0.25f32.to_bits(),
+            1f32.to_bits(),
+            u32::MAX,
+            0,
+            0,
+        ]
+    });
+    let paint = |d: &IDirect3DDevice9| {
+        begin_native(d);
+        unsafe {
+            d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+            for i in 0..32 {
+                // ps_2_0: def c0, red, 0.25, 0.5, 1 followed by mov oC0, c0.
+                let code = [
+                    0xffff0200,
+                    0x05000051,
+                    0xa00f0000,
+                    ((i + 1) as f32 / 32.).to_bits(),
+                    0.25f32.to_bits(),
+                    0.5f32.to_bits(),
+                    1f32.to_bits(),
+                    0x02000001,
+                    0x800f0800,
+                    0xa0e40000,
+                    0xffff,
+                ];
+                let shader = d.CreatePixelShader(code.as_ptr()).unwrap();
+                d.SetPixelShader(&shader).unwrap();
+                d.SetScissorRect(&RECT {
+                    left: i * 4,
+                    top: 0,
+                    right: (i + 1) * 4,
+                    bottom: 64,
+                })
+                .unwrap();
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, screen.as_ptr().cast(), 28)
+                    .unwrap();
+            }
+            d.SetPixelShader(None).unwrap();
+            d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+            d.EndScene().unwrap();
+        }
+    };
+    paint(&native);
+    let reference = read_back_buffer(&native).unwrap();
+    assert!(
+        reference[..128]
+            .chunks_exact(4)
+            .map(|p| p[0][0])
+            .is_sorted_by(|r, s| r < s)
+    );
+    let api = device9::Adapter::windowed(&native, Executor::new(7).unwrap().into()).unwrap();
+    let d = api.device();
+    for (frame, uploads) in [(1, 33), (2, 33), (3, 34)] {
+        if frame == 3 {
+            unsafe { d.Reset(&mut params).unwrap() }
+        }
+        paint(d);
+        let start = Instant::now();
+        unsafe { d.Present(null(), null(), host.0, null()).unwrap() }
+        let micros = start.elapsed().as_micros();
+        let t = api.totals();
+        println!(
+            "shader bank frame={frame} present_us={micros} uploads={} helpers={} mask={:x} peak={} {:?}",
+            t.uploads,
+            t.helper_uploads,
+            t.upload_mask,
+            t.upload_peak,
+            api.last_error()
+        );
+        assert_eq!(
+            (t.frames, t.accepted_draws, t.native_frames, t.uploads),
+            (frame, frame * 32, 0, uploads)
+        );
+    }
+    api.close().unwrap();
+    let start = Instant::now();
+    let mut gpu = loop {
+        if let Some((gpu, progress)) = api.finish().unwrap() {
+            assert_eq!(progress.completed, 3);
+            break gpu;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        unsafe {
+            PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let pixels = gpu.pixels().unwrap();
+    assert_eq!(pixels.len(), reference.len());
+    assert_eq!(
+        pixels
+            .iter()
+            .zip(reference)
+            .filter(|(p, q)| **p != *q)
+            .count(),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_programs() {
+    use std::ptr::null;
+    for version in [1, 11, 12, 13, 14, 0, 2, 3] {
+        let host = hidden_window();
+        let d = common::device9(host.0).unwrap();
+        let effect = common::effects::Effect::new(&d, version);
+        effect.draw(&d, false);
+        let reference = read_back_buffer(&d).unwrap();
+        effect.draw(&d, true);
+        let reversed = read_back_buffer(&d).unwrap();
+        assert_ne!(reference[34 * 128 + 7], reversed[34 * 128 + 7]);
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&d, gpu, Executor::new(7).unwrap().into()).unwrap();
+        let dev = api.device();
+        let present = || unsafe {
+            dev.Present(null(), null(), HWND::default(), null())
+                .unwrap()
+        };
+        effect.draw(dev, false);
+        present();
+        let first = api.totals();
+        println!("program {version} {first:?} {:?}", api.last_error());
+        assert_eq!((first.frames, first.accepted_draws), (1, 9));
+        effect.draw(dev, true);
+        present();
+        assert_eq!(
+            (api.totals().frames, api.totals().uploads),
+            (2, first.uploads)
+        );
+        let mut renderer = finish_offscreen(&api);
+        let pixels = renderer.pixels().unwrap();
+        let differences = pixels.iter().zip(&reversed).filter(|(p, q)| p != q).count();
+        let max = pixels
+            .iter()
+            .flatten()
+            .zip(reversed.iter().flatten())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        println!(
+            "program {version} pixels={} differences={differences} max={max} first={:?} ref={:?}",
+            pixels.len(),
+            pixels[0],
+            reversed[0]
+        );
+        assert_eq!(pixels[32 * 128 + 64], [18, 188, 250, 255]);
+        assert!(max <= 1);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_buffers_and_texture() {
     use std::ptr::null;
     let host = hidden_window();

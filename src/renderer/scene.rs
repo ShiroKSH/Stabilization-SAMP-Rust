@@ -243,6 +243,7 @@ impl AlphaComparison {
 
 #[derive(Clone)]
 pub struct Draw {
+    pub(super) program: Option<super::shaders::Binding>,
     pub mesh: Mesh,
     pub texture: Option<Texture>,
     pub stage: TextureStage,
@@ -263,6 +264,7 @@ pub struct Draw {
 impl Draw {
     pub fn new(mesh: Mesh) -> Self {
         Self {
+            program: None,
             mesh,
             texture: None,
             stage: TextureStage::default(),
@@ -284,11 +286,17 @@ impl Draw {
     }
     pub(super) fn parameter_rows(&self) -> usize {
         self.lighting.as_ref().map_or(0, |light| light.rows.len())
+            + self.program.as_ref().map_or(0, |b| b.values.len())
             + 3 * (usize::from(self.uv_transform.is_some())
                 + usize::from(self.detail_transform().is_some()))
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
         self.mesh.matches(&next.mesh)
+            && match (&self.program, &next.program) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.program, &b.program),
+                (None, None) => true,
+                _ => false,
+            }
             && self.blend == next.blend
             && self.raster == next.raster
             && same_texture(&self.texture, &next.texture)
@@ -299,6 +307,12 @@ impl Draw {
                 (None, None) => true,
                 _ => false,
             }
+    }
+
+    pub(super) fn custom_vertex(&self) -> bool {
+        self.program
+            .as_ref()
+            .is_some_and(|p| p.program.custom_vertex())
     }
 }
 
@@ -418,7 +432,7 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
         } else {
             draw.world
         };
-        let clip = if draw.blend == Blend::Overlay {
+        let clip = if draw.blend == Blend::Overlay || draw.custom_vertex() {
             world
         } else if let Some(adjusted) = &job.correction
             && super::occlusion::depth(draw.blend).0
@@ -427,8 +441,8 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
         } else {
             compose(&world, &job.frame.view_projection)
         };
-        let keep =
-            clip.iter().flatten().all(|v| v.is_finite()) && draw.mesh.0.bounds.visible(&clip);
+        let keep = clip.iter().flatten().all(|v| v.is_finite())
+            && (draw.custom_vertex() || draw.mesh.0.bounds.visible(&clip));
         let value = keep.then_some(Instance {
             clip,
             tint: draw.tint,
@@ -490,6 +504,9 @@ impl Commands {
             let base = self.instances.len() as u32;
             let mut item = *instance;
             let draw = &frame.draws[index];
+            if let Some(binding) = &draw.program {
+                item.stage = binding.append(&mut self.parameters);
+            }
             if let Some(light) = &draw.lighting {
                 // Row count is capped at 2^22. Reserve the high bits for
                 // calculated lighting and unlit vertex highlights.

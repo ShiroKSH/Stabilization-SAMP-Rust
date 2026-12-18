@@ -211,15 +211,10 @@ float4 evaluate(uint2 stage, float4 texel, float4 current, float4 vertex) {
     return saturate(result);
 }
 
-float4 surface(Pixel p) : SV_Target {
-    float4 albedo = evaluate(p.stage, diffuse.Sample(linearWrap, p.uv.xy / p.divisor.x), p.color, p.color);
-#ifdef TWO_STAGES
-    albedo = evaluate(p.detail, detailMap.Sample(detailSampler, p.uv.zw / p.divisor.y), albedo, p.color);
-#endif
-    albedo.rgb = saturate(albedo.rgb + p.highlight);
-    if (p.threshold > 255) {
-        uint reference = p.threshold & 255;
-        uint allowed = (p.threshold >> 8) - 1;
+void testAlpha(uint threshold, float4 albedo) {
+    if (threshold > 255) {
+        uint reference = threshold & 255;
+        uint allowed = (threshold >> 8) - 1;
         float a = saturate(albedo.a);
 #ifdef NVIDIA_UNORM
         // The fixed-function test uses the same quantization as the colour
@@ -231,8 +226,17 @@ float4 surface(Pixel p) : SV_Target {
         uint result = value < reference ? 1 : (value == reference ? 2 : 4);
         if (!(allowed & result)) discard;
     } else {
-        clip(albedo.a - float(p.threshold) / 255.0);
+        clip(albedo.a - float(threshold) / 255.0);
     }
+}
+
+float4 surface(Pixel p) : SV_Target {
+    float4 albedo = evaluate(p.stage, diffuse.Sample(linearWrap, p.uv.xy / p.divisor.x), p.color, p.color);
+#ifdef TWO_STAGES
+    albedo = evaluate(p.detail, detailMap.Sample(detailSampler, p.uv.zw / p.divisor.y), albedo, p.color);
+#endif
+    albedo.rgb = saturate(albedo.rgb + p.highlight);
+    testAlpha(p.threshold, albedo);
     if (p.depthType != 0) {
         float factor = p.fogTerm;
         if (p.depthType != 3) {

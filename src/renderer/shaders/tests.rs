@@ -1,0 +1,96 @@
+use super::*;
+
+const MOV: [u32; 5] = [0xffff0200, 0x02000001, 0x800f0800, 0xa0e40003, 0xffff];
+
+fn annotated(id: u32) -> Vec<u32> {
+    let mut code = vec![MOV[0], 0x0002fffe, id, u32::MAX];
+    code.extend_from_slice(&MOV[1..]);
+    code
+}
+
+#[test]
+fn comments_are_opaque_and_truncation_is_rejected() {
+    let plain = Program::decode(None, &MOV).unwrap().pixel;
+    assert_eq!(plain.constants, [3]);
+    let code = annotated(0xdeadbeef);
+    let trimmed = Program::decode(None, &code).unwrap().pixel;
+    assert_eq!(trimmed.body, plain.body);
+    for n in 0..code.len() {
+        assert!(Program::decode(None, &code[..n]).is_none());
+    }
+    let mut trailing = code;
+    trailing.push(0);
+    assert!(Program::decode(None, &trailing).is_none());
+}
+
+#[test]
+fn malformed_programs_and_unsupported_registers_fall_back() {
+    for (index, word) in [
+        (0, 0xffff0300),
+        (0, 0xfffe0200),
+        (0, 0xffff0100),
+        (1, 0x7ffffffe),
+        (1, 0x12000001),
+        (1, 0x0f000001),
+        (1, 0x02000026),
+        (2, 0x800f0801),
+        (2, 0x80070800),
+        (3, 0xa0e42003),
+        (3, 0xa0e40020),
+        (3, 0xa0e407ff),
+    ] {
+        let mut code = MOV;
+        code[index] = word;
+        assert!(Program::decode(None, &code).is_none(), "{code:x?}");
+    }
+    for prefix in [
+        vec![0x05000051, 0xa00f0000, f32::NAN.to_bits(), 0, 0, 0],
+        vec![0x0200001f, 0x90000000, 0xa00f0802],
+        vec![0; 128],
+        vec![0; tokens::MAX_WORDS],
+    ] {
+        let mut code = vec![MOV[0]];
+        code.extend(prefix);
+        code.extend_from_slice(&MOV[1..]);
+        assert!(Program::decode(None, &code).is_none());
+    }
+}
+
+#[test]
+fn byte_count_must_be_bounded_aligned_and_stable() {
+    for bytes in [0, 4, 7, 11, 16388, u32::MAX] {
+        assert!(
+            words(|ptr, len| {
+                assert!(ptr.is_null());
+                *len = bytes;
+                Ok(())
+            })
+            .is_err()
+        );
+    }
+    assert!(
+        words(|ptr, len| {
+            *len = if ptr.is_null() { 16 } else { 8 };
+            Ok(())
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn bytecode_cache_reuses_only_exact_pairs_and_recovers_after_pressure() {
+    let mut cache = Cache::default();
+    let mut pinned: Vec<_> = (0..MAX_PROGRAMS)
+        .map(|n| cache.find(None, annotated(n as u32)).unwrap().unwrap())
+        .collect();
+    cache.reset();
+    let hit = cache.find(None, annotated(0)).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&pinned[0], &hit));
+    assert!(!Arc::ptr_eq(&pinned[1], &hit));
+    assert!(cache.find(Some(vec![0]), annotated(0)).unwrap().is_none());
+    assert!(cache.find(None, MOV.to_vec()).is_err());
+    pinned.pop();
+    let new = cache.find(None, MOV.to_vec()).unwrap().unwrap();
+    assert!(!Arc::ptr_eq(&new, &hit));
+    assert_eq!(cache.programs.len(), MAX_PROGRAMS);
+}

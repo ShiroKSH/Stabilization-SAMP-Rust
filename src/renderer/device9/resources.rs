@@ -109,6 +109,7 @@ unsafe fn assemble(raw: *const c_void, range: Range<usize>) {
 enum Task<'a> {
     Mesh(&'a Geometry, &'a Slot<Mesh>),
     Texture(&'a Surface, &'a Slot<Texture>),
+    Program(&'a super::super::shaders::Program),
 }
 struct Work<'a> {
     assets: &'a Assets,
@@ -124,6 +125,7 @@ unsafe fn upload(ptr: *const c_void, range: Range<usize>) {
     let work = unsafe { &*ptr.cast::<Work<'_>>() };
     for task in &work.tasks[range] {
         match task {
+            Task::Program(program) => program.prepare(work.assets),
             Task::Mesh(g, dest) => {
                 let _ = dest.set(g.upload(work.assets, work.extent, work.pool));
             }
@@ -200,6 +202,16 @@ impl Cache {
             }
         }
         let mut tasks = Vec::new();
+        let mut queued = std::collections::HashSet::new();
+        for binding in batch
+            .packets
+            .iter()
+            .filter_map(|p| p.material.program.as_ref())
+        {
+            if binding.program.pending() && queued.insert(Arc::as_ptr(&binding.program).addr()) {
+                tasks.push(Task::Program(&binding.program));
+            }
+        }
         for (key, slot) in &next.meshes {
             if slot.get().is_none() {
                 tasks.push(Task::Mesh(&key.geometry, slot))
@@ -222,12 +234,17 @@ impl Cache {
         let report = unsafe {
             pool.dispatch_tiled(
                 work.tasks.len(),
-                32,
+                if queued.is_empty() { 32 } else { 2 },
                 1,
                 upload,
                 std::ptr::from_ref(&work).cast(),
             )
         };
+        for task in &work.tasks[..queued.len()] {
+            if let Task::Program(code) = task {
+                code.ready()?;
+            }
+        }
         totals.uploads += report.items as u64;
         totals.helper_uploads += report.offloaded as u64;
         totals.upload_mask |= report.cpu_mask as u32;

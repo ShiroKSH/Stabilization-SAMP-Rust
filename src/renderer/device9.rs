@@ -81,6 +81,7 @@ struct State {
     game: Option<Arc<crate::game_device::Metrics>>,
     cache: resources::Cache,
     layout: declaration::Cache,
+    programs: super::shaders::Cache,
     lights: lights::Slots,
     pool: Arc<Executor>,
     assets: Assets,
@@ -232,6 +233,7 @@ impl Adapter {
             game: None,
             cache: Default::default(),
             layout: Default::default(),
+            programs: Default::default(),
             lights: lights::Slots::initial(native),
             pool,
             assets,
@@ -416,6 +418,7 @@ impl State {
         self.native_reason = None;
     }
     fn stop(&mut self) {
+        self.programs = Default::default();
         self.mouse = None;
         self.history = Default::default();
         self.layout = Default::default();
@@ -611,6 +614,7 @@ impl Device {
         // Release all native state blocks and vertex declarations before Reset.
         // The application owns the managed buffers, which survive a reset.
         state.phase = Phase::Resetting;
+        state.programs.reset();
         state.retry_at = None;
         state.native_reason = None;
         state.batch = None;
@@ -702,6 +706,8 @@ impl Device {
             .layout
             .read(&self.native)
             .and_then(|input| {
+                stage = "shader";
+                let program = state.programs.capture(&self.native, input.fvf)?;
                 stage = "material";
                 Material::read(
                     &self.native,
@@ -710,6 +716,7 @@ impl Device {
                     state.samples,
                     batch,
                     &state.lights,
+                    program,
                 )
             })
             .and_then(|material| unsafe {

@@ -13,6 +13,7 @@ mod occlusion;
 pub use occlusion::{Occlusion, OcclusionCounts};
 mod pipeline;
 mod scene;
+mod shaders;
 mod sharing;
 pub use sharing::SharedFrames;
 mod target;
@@ -216,6 +217,11 @@ impl Renderer {
                 .all(|v| v.is_finite())
             || frame.draws.iter().any(|d| {
                 !self.assets.owns(&d.mesh, d.texture.as_ref())
+                    || d.program.as_ref().is_some_and(|p| {
+                        !p.program
+                            .ready()
+                            .is_ok_and(|pair| pair.device == self.assets.device)
+                    })
                     || d.detail.as_ref().is_some_and(|layer| {
                         !self.assets.owns(&d.mesh, layer.texture.as_ref())
                             || (layer.sampling.anisotropy != Anisotropy::Off
@@ -281,6 +287,7 @@ impl Renderer {
             self.pipeline.bind(ctx);
             // SAFETY: the parameter table and normal buffers belong to this device.
             unsafe {
+                ctx.PSSetShaderResources(2, Some(std::slice::from_ref(&parameters)));
                 ctx.VSSetShaderResources(0, Some(&[parameters]));
             }
             let strides = [
@@ -292,6 +299,7 @@ impl Renderer {
             let mut last = None;
             let mut last_raster = None;
             let mut last_detail = None;
+            let mut last_program = None;
             let horizon =
                 self.ambient
                     .as_ref()
@@ -309,9 +317,19 @@ impl Renderer {
                 let image = &item.texture.as_ref().unwrap_or(&self.white).0.view;
                 let detail = item.detail.as_ref();
                 let sampling = detail.map(|d| d.sampling);
-                if last_detail != sampling {
-                    self.pipeline.detail(ctx, sampling);
+                let program = item
+                    .program
+                    .as_ref()
+                    .map(|b| std::sync::Arc::as_ptr(&b.program));
+                if last_detail != sampling || last_program != program {
+                    let pair = item
+                        .program
+                        .as_ref()
+                        .map(|b| b.program.ready())
+                        .transpose()?;
+                    self.pipeline.detail(ctx, sampling, pair);
                     last_detail = sampling;
+                    last_program = program;
                 }
                 if last_raster != Some(item.raster) {
                     self.pipeline.raster(ctx, item.raster, extent);
@@ -355,6 +373,7 @@ impl Renderer {
                     last = None;
                     last_raster = None;
                     last_detail = None;
+                    last_program = None;
                 }
             }
         }
@@ -362,7 +381,7 @@ impl Renderer {
         unsafe {
             ctx.OMSetRenderTargets(None, None);
             ctx.VSSetShaderResources(0, Some(&[None]));
-            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None, None]));
         }
         self.target.resolve(ctx);
         self.occlusion.finish(&self.assets.device, ctx);

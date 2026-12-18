@@ -478,6 +478,7 @@ unsafe extern "C" fn submit(input: *const Snapshot) -> i32 {
                 return Err(invalid("invalid model transform or reserved field"));
             }
             frame.draws.push(Draw {
+                program: None,
                 mesh,
                 texture,
                 world: item.world,

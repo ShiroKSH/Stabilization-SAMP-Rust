@@ -17,8 +17,8 @@ pub(super) fn bytes(blob: &ID3DBlob) -> &[u8] {
 }
 pub(super) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob> {
     let (mut code, mut diagnostics) = (None, None);
-    // SAFETY: the source is embedded at compile time. No includes, macros, or
-    // external shader files. All entry names and target profiles are static.
+    // SAFETY: source comes from embedded files or bounded instruction templates.
+    // No include handler or file access. Entry names and profiles are static.
     let result = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
@@ -368,11 +368,23 @@ impl Pipeline {
         &self.samplers[key]
     }
 
-    pub fn detail(&self, ctx: &ID3D11DeviceContext, sample: Option<Sampling>) {
-        // SAFETY: both variants use the same vertex outputs and input layout.
+    pub fn detail(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        sample: Option<Sampling>,
+        program: Option<&super::shaders::Pair>,
+    ) {
+        // SAFETY: programmable pairs have compatible signatures. All vertex
+        // paths use the same decoded mesh and per-instance layout.
         unsafe {
+            ctx.VSSetShader(
+                program.and_then(|p| p.vertex.as_ref()).unwrap_or(&self.vs),
+                None,
+            );
             ctx.PSSetShader(
-                if sample.is_some() {
+                if let Some(pair) = program {
+                    &pair.pixel
+                } else if sample.is_some() {
                     &self.layered
                 } else {
                     &self.ps

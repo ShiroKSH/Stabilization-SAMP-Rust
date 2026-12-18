@@ -421,6 +421,11 @@ impl Packet {
         bytes
             + self
                 .material
+                .program
+                .as_ref()
+                .map_or(0, |p| size_of_val(p.values.as_ref()))
+            + self
+                .material
                 .lighting
                 .as_ref()
                 .map_or(0, |l| size_of_val(l.rows.as_ref()))
@@ -441,6 +446,7 @@ impl Material {
         detail: Option<Texture>,
     ) -> Draw {
         let mut draw = Draw::new(mesh);
+        draw.program = self.program.clone();
         draw.world = self.clip_matrix(extent);
         draw.blend = self.blend;
         draw.raster = self.raster;

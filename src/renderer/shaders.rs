@@ -1,0 +1,322 @@
+//! Translate a bounded Direct3D 9 program once. Draws sharing the same
+//! instructions can retain distinct constant tables in one instanced draw.
+#[cfg(test)]
+mod tests;
+mod tokens;
+use super::{
+    Assets, invalid, output,
+    pipeline::{bytes, compile},
+};
+use std::fmt::Write;
+use std::sync::{Arc, OnceLock};
+use windows::Win32::Graphics::Direct3D9::*;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11PixelShader, ID3D11VertexShader};
+use windows::core::{Interface, Result, s};
+
+pub(super) struct Pair {
+    pub device: ID3D11Device,
+    pub vertex: Option<ID3D11VertexShader>,
+    pub pixel: ID3D11PixelShader,
+}
+pub(super) struct Program {
+    vertex: Option<tokens::Stage>,
+    pixel: tokens::Stage,
+    gpu: OnceLock<Result<Pair>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Binding {
+    pub program: Arc<Program>,
+    pub values: Arc<[[f32; 4]]>,
+    pub split: usize,
+}
+impl Binding {
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.program, &other.program) && self.values == other.values
+    }
+    pub fn append(&self, params: &mut Vec<[f32; 4]>) -> super::TextureStage {
+        let start = params.len() as u32;
+        params.extend_from_slice(&self.values);
+        super::TextureStage {
+            operations: start,
+            factor: (start + self.split as u32).to_le_bytes(),
+        }
+    }
+}
+
+impl Program {
+    fn decode(vertex: Option<&[u32]>, pixel: &[u32]) -> Option<Self> {
+        let (vertex, pixel) = tokens::translate(vertex, pixel)?;
+        Some(Self {
+            vertex,
+            pixel,
+            gpu: OnceLock::new(),
+        })
+    }
+    pub fn custom_vertex(&self) -> bool {
+        self.vertex.is_some()
+    }
+    pub fn samples(&self, index: u32) -> bool {
+        self.pixel.samplers & (1 << index) != 0
+    }
+    pub fn coordinate(&self, index: u32) -> bool {
+        self.vertex.is_none() && self.pixel.inputs[4 + index as usize] != 0
+    }
+
+    pub fn pending(&self) -> bool {
+        self.gpu.get().is_none()
+    }
+    pub fn ready(&self) -> Result<&Pair> {
+        self.gpu
+            .get()
+            .ok_or_else(|| invalid("missing shader compilation"))?
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+    pub fn prepare(&self, assets: &Assets) {
+        self.gpu.get_or_init(|| self.build(assets));
+    }
+    fn build(&self, assets: &Assets) -> Result<Pair> {
+        let device = &assets.device;
+        let mut source = String::from("#define TWO_STAGES 1\n");
+        if assets.description().is_ok_and(|d| d.VendorId == 0x10de) {
+            source.push_str("#define NVIDIA_UNORM 1\n");
+        }
+        source.push_str(include_str!("mesh.hlsl"));
+        source.push_str(
+            "
+Buffer<float4> coefficients:register(t2);
+struct Varying {
+    float4 position:SV_Position;
+    float4 c0:COLOR0;
+    float4 c1:COLOR1;
+    float4 uv0:TEXCOORD0;
+    float4 uv1:TEXCOORD1;
+    nointerpolation uint threshold:THRESHOLD;
+    nointerpolation uint2 stage:MATERIAL;
+};
+",
+        );
+        let mut locals = String::new();
+        for n in 0..32 {
+            let _ = writeln!(locals, "float4 r{n}=0;");
+        }
+        let vertex = if let Some(v) = &self.vertex {
+            source.push_str("Varying transform9(Input v) {\nVarying result=(Varying)0;\n");
+            source.push_str(&locals);
+            source.push_str(&v.body);
+            source.push_str(
+                "
+    result.position.xy+=v.origin.xy*result.position.w;
+    result.threshold=v.threshold;
+    result.stage=v.material.yz;
+    return result;
+}
+",
+            );
+            let code = compile(&source, s!("transform9"), s!("vs_5_0"))?;
+            // SAFETY: the compiler produced native bytecode for this device.
+            Some(unsafe { output(|out| device.CreateVertexShader(bytes(&code), None, Some(out)))? })
+        } else {
+            None
+        };
+        let input = if vertex.is_some() { "Varying" } else { "Pixel" };
+        let _ = writeln!(
+            source,
+            "float4 shade9({input} p):SV_Target {{\nfloat4 result=0;"
+        );
+        source.push_str(&locals);
+        source.push_str(&self.pixel.body);
+        source.push_str("testAlpha(p.threshold,saturate(result));\nreturn result;\n}\n");
+        let code = compile(&source, s!("shade9"), s!("ps_5_0"))?;
+        let pixel =
+            unsafe { output(|out| device.CreatePixelShader(bytes(&code), None, Some(out)))? };
+        Ok(Pair {
+            device: device.clone(),
+            vertex,
+            pixel,
+        })
+    }
+}
+
+// This cache and all D3D9 interfaces remain on the device owner. Keeping
+// references alongside the keys prevents pointer reuse across shader changes.
+struct Entry {
+    _vs: Option<IDirect3DVertexShader9>,
+    _ps: IDirect3DPixelShader9,
+    program: Option<Arc<Program>>,
+}
+const MAX_PROGRAMS: usize = 64;
+struct Recipe {
+    vertex: Option<Vec<u32>>,
+    pixel: Vec<u32>,
+    program: Arc<Program>,
+}
+#[derive(Default)]
+pub(super) struct Cache {
+    handles: std::collections::HashMap<(usize, usize), Entry>,
+    programs: std::collections::VecDeque<Recipe>,
+}
+
+fn words(mut read: impl FnMut(*mut std::ffi::c_void, &mut u32) -> Result<()>) -> Result<Vec<u32>> {
+    let mut size = 0;
+    read(std::ptr::null_mut(), &mut size)?;
+    if !size.is_multiple_of(4) || !(8..=tokens::MAX_WORDS * 4).contains(&(size as usize)) {
+        return Err(invalid("invalid shader length"));
+    }
+    let mut result = vec![0u32; size as usize / 4];
+    read(result.as_mut_ptr().cast(), &mut size)?;
+    if size as usize != result.len() * 4 {
+        return Err(invalid("changed shader length"));
+    }
+    Ok(result)
+}
+
+impl Cache {
+    // Reset invalidates native state. The D3D11 renderer and immutable
+    // programs survive. Reuse requires equality of both bytecode streams.
+    pub fn reset(&mut self) {
+        self.handles.clear();
+    }
+
+    fn find(&mut self, vertex: Option<Vec<u32>>, pixel: Vec<u32>) -> Result<Option<Arc<Program>>> {
+        if let Some(i) = self
+            .programs
+            .iter()
+            .position(|p| p.vertex == vertex && p.pixel == pixel)
+        {
+            let hit = self
+                .programs
+                .remove(i)
+                .ok_or_else(|| invalid("missing shader"))?;
+            let shader = hit.program.clone();
+            self.programs.push_back(hit);
+            return Ok(Some(shader));
+        }
+        let Some(decoded) = Program::decode(vertex.as_deref(), &pixel) else {
+            return Ok(None);
+        };
+        if self.programs.len() >= MAX_PROGRAMS {
+            self.handles.clear();
+            // Pinned entries can become available on the next frame. Do not
+            // permanently label the incoming shader as unsupported.
+            let index = self
+                .programs
+                .iter()
+                .position(|p| Arc::strong_count(&p.program) == 1)
+                .ok_or_else(|| invalid("shader cache in use"))?;
+            self.programs.remove(index);
+        }
+        let program = Arc::new(decoded);
+        self.programs.push_back(Recipe {
+            vertex,
+            pixel,
+            program: program.clone(),
+        });
+        Ok(Some(program))
+    }
+    pub fn capture(&mut self, device: &IDirect3DDevice9, fvf: u32) -> Result<Option<Binding>> {
+        // SAFETY: both methods return one owned reference or a successful null
+        // for the fixed function path. Consume each reference exactly once.
+        let (vs, ps) = unsafe {
+            let mut raw = std::ptr::null_mut();
+            (device.vtable().GetVertexShader)(device.as_raw(), &mut raw).ok()?;
+            let vs = (!raw.is_null()).then(|| IDirect3DVertexShader9::from_raw(raw));
+            let mut raw = std::ptr::null_mut();
+            (device.vtable().GetPixelShader)(device.as_raw(), &mut raw).ok()?;
+            let ps = (!raw.is_null()).then(|| IDirect3DPixelShader9::from_raw(raw));
+            (vs, ps)
+        };
+        let Some(ps) = ps else {
+            return if vs.is_none() {
+                Ok(None)
+            } else {
+                Err(invalid("native vertex program"))
+            };
+        };
+        let id = (
+            vs.as_ref().map_or(0, |v| v.as_raw().addr()),
+            ps.as_raw().addr(),
+        );
+        let entry = if let Some(entry) = self.handles.get(&id) {
+            entry
+        } else {
+            if self.handles.len() >= MAX_PROGRAMS {
+                self.handles.clear();
+            }
+            // SAFETY: each immutable object first returns its byte count, then
+            // writes at most that many bytes to a properly aligned allocation.
+            let (v, p) = unsafe {
+                (
+                    vs.as_ref()
+                        .map(|shader| words(|ptr, len| shader.GetFunction(ptr, len)))
+                        .transpose()?,
+                    words(|ptr, len| ps.GetFunction(ptr, len))?,
+                )
+            };
+            let program = self.find(v, p)?;
+            self.handles.entry(id).or_insert(Entry {
+                _vs: vs,
+                _ps: ps,
+                program,
+            })
+        };
+        let program = entry
+            .program
+            .as_ref()
+            .ok_or_else(|| invalid("unsupported shader instructions"))?;
+        if !program.pending() {
+            program.ready()?;
+        }
+        if let Some(v) = &program.vertex {
+            let coords = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+            let fields = [
+                fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZ,
+                fvf & D3DFVF_NORMAL != 0,
+                fvf & D3DFVF_DIFFUSE != 0,
+                fvf & D3DFVF_SPECULAR != 0,
+                coords > 0,
+                coords > 1,
+            ];
+            if !fields[0]
+                || v.inputs
+                    .iter()
+                    .zip(fields)
+                    .any(|(&used, have)| used != 0 && !have)
+            {
+                return Err(invalid("missing programmable vertex input"));
+            }
+        }
+        let vertex = program
+            .vertex
+            .as_ref()
+            .map_or(&[][..], |s| s.constants.as_slice());
+        let pixel = &program.pixel.constants;
+        let split = vertex.len();
+        let mut values = vec![[0f32; 4]; split + pixel.len()];
+        // SAFETY: read only referenced float4 registers from this device.
+        // Consecutive indices share one call, bounded by the snapshot size.
+        for (is_vertex, indices, offset) in [(true, vertex, 0), (false, pixel.as_slice(), split)] {
+            let mut start = offset;
+            for run in indices.chunk_by(|a, b| *b == *a + 1) {
+                unsafe {
+                    let dst = values.as_mut_ptr().add(start).cast::<f32>();
+                    if is_vertex {
+                        device.GetVertexShaderConstantF(run[0], dst, run.len() as u32)?;
+                    } else {
+                        device.GetPixelShaderConstantF(run[0], dst, run.len() as u32)?;
+                    }
+                }
+                start += run.len();
+            }
+        }
+        if !values.iter().flatten().all(|v| v.is_finite()) {
+            return Err(invalid("nonfinite shader constants"));
+        }
+        Ok(Some(Binding {
+            program: program.clone(),
+            values: values.into(),
+            split,
+        }))
+    }
+}

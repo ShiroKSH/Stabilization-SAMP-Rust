@@ -200,6 +200,7 @@ enum Scene {
     Depth,
     Dense,
     Perspective,
+    Effect(u32),
 }
 fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
     use windows::Win32::Graphics::Direct3D9::IDirect3DDevice9;
@@ -222,6 +223,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Effect(profile) => {
+            common::effects::Effect::new(&native, profile).draw(&native, true);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::AlphaMasks => {
             common::alpha_masks(&native, true);
             common::read_back_buffer(&native).unwrap()
@@ -298,6 +303,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         if matches!(
             scene,
             Scene::Lights
+                | Scene::Effect(_)
                 | Scene::TextureStages
                 | Scene::Depth
                 | Scene::Dense
@@ -307,7 +313,16 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::Matrices
                 | Scene::LargeTexture
         ) {
-            let (name, uploads, draws) = if matches!(scene, Scene::Lights) {
+            let (name, uploads, draws) = if let Scene::Effect(profile) = scene {
+                common::effects::Effect::new(&d, profile).draw(&d, true);
+                match profile {
+                    0 => ("pixel2", 12, 9),
+                    1 => ("pair1", 4, 9),
+                    14 => ("pixel14", 11, 9),
+                    2 => ("pair2", 5, 9),
+                    _ => ("pair3", 5, 9),
+                }
+            } else if matches!(scene, Scene::Lights) {
                 common::lights(&d, 0.63);
                 ("lights", 1, 16)
             } else if matches!(scene, Scene::Layers) {
@@ -486,6 +501,11 @@ fn main() -> std::io::Result<()> {
                 Scene::Depth,
                 Scene::Dense,
                 Scene::Perspective,
+                Scene::Effect(0),
+                Scene::Effect(1),
+                Scene::Effect(14),
+                Scene::Effect(2),
+                Scene::Effect(3),
             ] {
                 exercise_device(api, device_api, scene);
             }

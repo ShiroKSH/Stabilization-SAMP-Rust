@@ -99,7 +99,10 @@ impl Plan {
         for g in &groups[self.start..] {
             let item = state(g);
             let mesh = &item.mesh.0;
-            if !depth(item.blend).0 || (auto && g.count < 8 && mesh.count < 512) {
+            if item.custom_vertex()
+                || !depth(item.blend).0
+                || (auto && g.count < 8 && mesh.count < 512)
+            {
                 self.slots.push(DIRECT);
                 continue;
             }
