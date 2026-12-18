@@ -1678,6 +1678,121 @@ fn hardware_ordinary_camera_redraw_stops_at_native_present() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_motion_reaches_target_and_stops_on_native_present() {
+    use std::{
+        ptr::{null, null_mut},
+        time::{Duration, Instant},
+    };
+    use windows_numerics::Matrix4x4;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let scene = |d: &IDirect3DDevice9, x| {
+        let world = Matrix4x4 {
+            M11: 1.,
+            M22: 1.,
+            M33: 1.,
+            M44: 1.,
+            M41: x,
+            ..Default::default()
+        };
+        unsafe { d.SetTransform(D3DTRANSFORMSTATETYPE(256), &world).unwrap() }
+        common::horizon_scene(d, false, false);
+    };
+    scene(&native, 1.);
+    let reference = read_back_buffer(&native).unwrap();
+    let api = device9::Adapter::windowed(&native, Executor::new(7).unwrap().into()).unwrap();
+    assert!(api.set_motion_hz(10).is_err());
+    let d = api.device();
+    let pump = || {
+        unsafe {
+            PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE);
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    };
+    let wait = |ms| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            pump();
+        }
+    };
+    let present = || unsafe { d.Present(null(), null(), host.0, null()).unwrap() };
+    let draw = |x| {
+        scene(d, x);
+        present();
+        let start = Instant::now();
+        loop {
+            let p = api.progress().unwrap();
+            if p.rendered == api.totals().frames {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2), "{p:?}");
+            pump();
+        }
+    };
+    draw(-1.);
+    api.set_motion_hz(360).unwrap();
+    draw(-1.);
+    wait(16);
+    draw(1.);
+    wait(55);
+    let updates = api.progress().unwrap().motion_redraws;
+    assert!(updates >= 2, "{:?}", api.progress().unwrap());
+    wait(12);
+    assert_eq!(api.progress().unwrap().motion_redraws, updates);
+
+    draw(1.);
+    wait(16);
+    draw(-1.);
+    present();
+    let stopped = api.progress().unwrap().motion_redraws;
+    wait(8);
+    draw(1.);
+    wait(48);
+    assert_eq!(api.progress().unwrap().motion_redraws, stopped);
+    assert_eq!((api.totals().frames, api.totals().native_frames), (6, 1));
+    let mouse = camera::Mouse::with_refresh(500, 240).unwrap();
+    api.track_mouse(Some(mouse.clone())).unwrap();
+    draw(-1.);
+    wait(20);
+    draw(1.);
+    mouse.relative(20, 0);
+    let start = Instant::now();
+    while api.progress().unwrap().camera_redraws == 0 {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        pump();
+    }
+    mouse.relative(-20, 0);
+    wait(55);
+    assert!(api.progress().unwrap().motion_redraws > stopped);
+    api.close().unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some((mut gpu, progress)) = api.finish().unwrap() {
+            assert_eq!(progress.camera_redraws, 2);
+            assert_eq!(progress.rendered, 8);
+            let pixels = gpu.pixels().unwrap();
+            assert_eq!(
+                pixels
+                    .iter()
+                    .zip(&reference)
+                    .filter(|(p, q)| p != q)
+                    .count(),
+                0
+            );
+            println!(
+                "rigid window redraws={updates} native_stop={stopped} pixels={}",
+                pixels.len()
+            );
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        pump();
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_horizon() {
     use std::ptr::null;
     let host = hidden_window();

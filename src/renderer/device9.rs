@@ -52,6 +52,7 @@ pub struct WindowOptions {
     pub occlusion: super::Occlusion,
     pub ambient: u32,
     pub adaptive_filtering: bool,
+    pub motion_hz: u32,
 }
 
 struct Batch {
@@ -86,6 +87,8 @@ struct State {
     filter: Option<(Instant, Anisotropy)>,
     ambient: bool,
     mouse: Option<super::camera::Mouse>,
+    motion_interval: Option<Duration>,
+    history: super::motion::History,
     worker: Option<RenderWorker>,
     size: [u32; 2],
     samples: u32,
@@ -161,6 +164,9 @@ impl Adapter {
         if options.adaptive_filtering {
             adapter.adaptive_filtering(true)?;
         }
+        if options.motion_hz != 0 {
+            adapter.set_motion_hz(options.motion_hz)?;
+        }
         Ok(adapter)
     }
 
@@ -230,6 +236,8 @@ impl Adapter {
             filter: None,
             ambient,
             mouse: None,
+            motion_interval: None,
+            history: Default::default(),
             worker: Some(worker),
             size,
             samples,
@@ -324,6 +332,23 @@ impl Adapter {
         Ok(())
     }
 
+    /// Smooth unambiguous rigid objects between two translated frames.
+    /// Zero disables interpolation. This can add up to one tick of visual delay.
+    pub fn set_motion_hz(&self, hz: u32) -> Result<()> {
+        if hz != 0 && !(32..=1000).contains(&hz) {
+            return Err(invalid("invalid motion update frequency"));
+        }
+        let mut state = self.inner().borrow()?;
+        if state.phase != Phase::Ready || state.batch.is_some() {
+            return Err(invalid("motion changes require an idle adapter"));
+        }
+        state.drain()?;
+        state.history = Default::default();
+        state.motion_interval =
+            (hz != 0).then(|| Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(hz))));
+        Ok(())
+    }
+
     pub fn close(&self) -> Result<()> {
         self.inner().fallback()?;
         self.inner().borrow()?.stop();
@@ -369,6 +394,7 @@ impl State {
     }
     fn stop(&mut self) {
         self.mouse = None;
+        self.history = Default::default();
         self.layout = Default::default();
         self.phase = Phase::Closed;
         if let Some(worker) = &self.worker {
@@ -435,6 +461,7 @@ impl State {
     }
 
     fn send(&mut self) -> Result<()> {
+        let now = self.motion_interval.map(|_| Instant::now());
         let worker = self
             .worker
             .as_ref()
@@ -455,7 +482,22 @@ impl State {
         } else {
             camera
         };
-        worker.submit_with_camera(frame, projection, camera.and(batch.mouse.clone()))?;
+        let motion = now.zip(self.motion_interval).and_then(|(now, interval)| {
+            let poses = batch
+                .packets
+                .iter()
+                .zip(&frame.draws)
+                .map(|(packet, draw)| {
+                    let model = if super::occlusion::depth(draw.blend).0 {
+                        packet.material.model
+                    } else {
+                        None
+                    };
+                    (&draw.mesh, model)
+                });
+            self.history.capture(now, interval, poses)
+        });
+        worker.submit_scene(frame, projection, camera.and(batch.mouse.clone()), motion)?;
         Ok(())
     }
 }
@@ -539,6 +581,7 @@ impl Device {
         state.batch = None;
         state.scene = false;
         state.has_output = false;
+        state.history = Default::default();
         state.layout = Default::default();
         state.cache = Default::default();
         state.lights = Default::default();
@@ -684,6 +727,7 @@ impl Device {
         }
         state.flush(&self.native)?;
         state.drain()?;
+        state.history = Default::default();
         state.totals.native_frames += 1;
         state.report_frame();
         Ok(false)

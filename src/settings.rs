@@ -16,6 +16,7 @@ pub struct Settings {
     pub hbao: u32,
     pub late_mouse: u32,
     pub camera_hz: u32,
+    pub motion_hz: u32,
 }
 
 impl Default for Settings {
@@ -33,6 +34,7 @@ impl Default for Settings {
             hbao: 0,
             late_mouse: 0,
             camera_hz: 0,
+            motion_hz: 0,
         }
     }
 }
@@ -87,6 +89,7 @@ impl Settings {
                 "hbao" if n <= 100 => result.hbao = n,
                 "latemouse" if n <= 5000 => result.late_mouse = n,
                 "camerahz" if n == 0 || (32..=1000).contains(&n) => result.camera_hz = n,
+                "motionhz" if n == 0 || (32..=1000).contains(&n) => result.motion_hz = n,
                 _ => return Err(invalid()),
             }
         }
@@ -110,6 +113,13 @@ fn factory_settings_and_bounds() {
     assert_eq!(v.hbao, 0);
     assert_eq!(v.late_mouse, 0);
     assert_eq!(v.camera_hz, 0);
+    assert_eq!(v.motion_hz, 0);
+    assert_eq!(
+        Settings::parse("[Runtime]\nMotionHz=240")
+            .unwrap()
+            .motion_hz,
+        240
+    );
     assert_eq!(
         Settings::parse("[Runtime]\nCameraHz=240")
             .unwrap()
@@ -157,6 +167,8 @@ fn factory_settings_and_bounds() {
         "LateMouse=5001",
         "CameraHz=31",
         "CameraHz=1001",
+        "MotionHz=31",
+        "MotionHz=1001",
         "Enabled=-1",
         "MinBatch=0",
         "BurstBatch=8191",

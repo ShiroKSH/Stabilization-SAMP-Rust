@@ -7,6 +7,7 @@ pub mod device9;
 mod display;
 mod horizon;
 mod lighting;
+mod motion;
 pub use lighting::Lighting;
 mod occlusion;
 pub use occlusion::{Occlusion, OcclusionCounts};
@@ -195,7 +196,7 @@ impl Renderer {
         let correction = sample
             .zip(projection)
             .and_then(|(mouse, lens)| mouse.correction(lens));
-        self.draw_corrected(frame, pool, projection, correction.as_ref())
+        self.draw_corrected(frame, pool, projection, correction.as_ref(), None)
     }
 
     fn draw_corrected(
@@ -204,6 +205,7 @@ impl Renderer {
         pool: &Executor,
         projection: Option<&Matrix>,
         correction: Option<&Matrix>,
+        motion: Option<motion::Step<'_>>,
     ) -> Result<FrameStats> {
         if frame.draws.len() > 262_144
             || frame.draws.iter().map(Draw::parameter_rows).sum::<usize>() > 1 << 22
@@ -235,7 +237,7 @@ impl Renderer {
         {
             return Err(invalid("invalid frame or foreign device"));
         }
-        let preparation = self.commands.prepare(frame, pool, correction);
+        let preparation = self.commands.prepare(frame, pool, correction, motion);
         let instances = self.commands.instances.len();
         let mut stats = FrameStats {
             preparation,

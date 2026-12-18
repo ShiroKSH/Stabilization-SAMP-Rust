@@ -186,6 +186,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
                 adaptive_filtering: settings.adaptive_filtering,
                 occlusion: settings.occlusion,
                 ambient: settings.hbao,
+                motion_hz: settings.motion_hz,
             },
             settings.late_mouse,
             settings.camera_hz,

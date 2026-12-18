@@ -21,6 +21,7 @@ pub struct Progress {
     pub ambient_frames: u64,
     pub late_frames: u64,
     pub camera_redraws: u64,
+    pub motion_redraws: u64,
     pub output_busy: u64,
     pub completed: u64,
     pub latest: Option<Result<FrameStats>>,
@@ -29,8 +30,14 @@ pub struct Progress {
 struct View {
     projection: Option<Matrix>,
     sample: Option<super::camera::Sample>,
+    motion: Option<super::motion::Motion>,
+    camera_refresh: bool,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one pending job per worker avoids a heap allocation per frame"
+)]
 enum Job {
     Draw(u64, Frame, View),
     Refresh,
@@ -41,6 +48,7 @@ enum Job {
 struct Follow {
     serial: u64,
     requested: bool,
+    animating: bool,
     next: Instant,
     interval: Duration,
 }
@@ -97,7 +105,7 @@ impl Mailbox {
         }
     }
 
-    fn submit(self: &Arc<Self>, frame: Frame, view: View) -> Result<u64> {
+    fn submit(self: &Arc<Self>, frame: Frame, mut view: View) -> Result<u64> {
         let mut q = self.queue.lock().unwrap();
         if q.stop {
             return Err(invalid("render worker stopped"));
@@ -105,16 +113,25 @@ impl Mailbox {
         if matches!(q.pending, Some(Job::Reset(..))) {
             return Err(invalid("window reset pending"));
         }
-        let interval = view
+        let camera_rate = view
             .sample
             .as_ref()
             .zip(view.projection.as_ref())
             .and_then(|(sample, _)| sample.listen(self));
+        view.camera_refresh = camera_rate.is_some();
+        if let Some(rate) = camera_rate {
+            view.motion = view.motion.filter(|m| m.compatible_rate(rate));
+        }
+        let interval = camera_rate
+            .into_iter()
+            .chain(view.motion.as_ref().map(|m| m.interval))
+            .max();
         q.progress.submitted += 1;
         let serial = q.progress.submitted;
         q.follow = interval.map(|interval| Follow {
             serial,
             requested: false,
+            animating: false,
             next: Instant::now(),
             interval,
         });
@@ -132,16 +149,20 @@ impl Mailbox {
             if q.pending.is_some() || q.stop {
                 return q.pending.take();
             }
+            // Finish interpolating at the exact current pose even if the
+            // last camera sample expires, then release the retained scene.
             if let Some(expiry) = expires
-                && (q.follow.is_none() || Instant::now() >= expiry)
+                && q.follow
+                    .as_ref()
+                    .is_none_or(|f| !f.animating && Instant::now() >= expiry)
             {
                 q.follow = None;
                 return Some(Job::Discard);
             }
             if let Some(follow) = &mut q.follow
-                && follow.requested
+                && (follow.requested || follow.animating)
             {
-                if expires.is_some_and(|end| follow.next >= end) {
+                if !follow.animating && expires.is_some_and(|end| follow.next >= end) {
                     q.follow = None;
                     return Some(Job::Discard);
                 }
@@ -199,12 +220,12 @@ impl RenderWorker {
         let assets = renderer.assets();
         let thread = Builder::new().name("samp-render".into()).spawn(move || {
             let mut retained: Option<Snapshot> = None;
-            while let Some(job) = receiver.receive(
-                retained
+            while let Some(job) = receiver.receive(retained.as_ref().map(|s| {
+                s.view
+                    .sample
                     .as_ref()
-                    .and_then(|s| s.view.sample.as_ref())
-                    .map(|s| s.expires()),
-            ) {
+                    .map_or_else(Instant::now, |s| s.expires())
+            })) {
                 let redraw = matches!(job, Job::Refresh);
                 let mut snapshot = match job {
                     Job::Draw(id, frame, view) => {
@@ -237,13 +258,24 @@ impl RenderWorker {
                 let start = Instant::now();
                 let id = snapshot.id;
                 let view = &snapshot.view;
+                let step = view.motion.as_ref().and_then(|m| m.step(start));
+                let interpolating = step.is_some();
+                let motion_redraw = redraw && view.motion.is_some();
                 let update = view
                     .sample
                     .as_ref()
                     .zip(view.projection.as_ref())
                     .and_then(|(s, p)| s.update(p));
-                let correction = update.as_ref().and_then(|u| u.correction);
-                if redraw && (update.is_none() || snapshot.correction == correction) {
+                let correction = if redraw && !view.camera_refresh && update.is_some() {
+                    snapshot.correction
+                } else {
+                    update.as_ref().and_then(|u| u.correction)
+                };
+                let camera_redraw = redraw
+                    && view.camera_refresh
+                    && update.is_some()
+                    && snapshot.correction != correction;
+                if redraw && !motion_redraw && !camera_redraw {
                     let mut q = receiver.queue.lock().unwrap();
                     q.redrawing = false;
                     if q.follow.as_ref().is_some_and(|f| f.serial == id) {
@@ -263,6 +295,7 @@ impl RenderWorker {
                         &pool,
                         view.projection.as_ref(),
                         correction.as_ref(),
+                        step,
                     )
                     .and_then(|stats| {
                         if renderer.display.is_some() {
@@ -279,7 +312,8 @@ impl RenderWorker {
                 queue.progress.output_busy += u64::from(busy);
                 if let Ok(stats) = &result {
                     queue.progress.rendered += u64::from(!redraw);
-                    queue.progress.camera_redraws += u64::from(redraw);
+                    queue.progress.camera_redraws += u64::from(camera_redraw);
+                    queue.progress.motion_redraws += u64::from(motion_redraw);
                     queue.progress.preparation.add(stats.preparation);
                     queue.progress.ambient_frames += u64::from(stats.ambient_occlusion);
                     queue.progress.late_frames += u64::from(stats.late_camera);
@@ -304,8 +338,12 @@ impl RenderWorker {
                 if let Some(follow) = &mut queue.follow
                     && follow.serial == id
                 {
-                    if update.is_some() {
+                    if interpolating || (view.camera_refresh && update.is_some()) {
+                        follow.animating = interpolating;
                         follow.next = start + follow.interval;
+                        if !interpolating {
+                            snapshot.view.motion = None;
+                        }
                         retained = Some(snapshot);
                     } else {
                         queue.follow = None;
@@ -376,10 +414,28 @@ impl RenderWorker {
         projection: Option<Matrix>,
         sample: Option<super::camera::Sample>,
     ) -> Result<u64> {
+        self.submit_scene(frame, projection, sample, None)
+    }
+
+    pub(super) fn submit_scene(
+        &self,
+        frame: Frame,
+        projection: Option<Matrix>,
+        sample: Option<super::camera::Sample>,
+        motion: Option<super::motion::Motion>,
+    ) -> Result<u64> {
         if self.is_finished() {
             return Err(invalid("render worker exited"));
         }
-        self.inbox.submit(frame, View { projection, sample })
+        self.inbox.submit(
+            frame,
+            View {
+                projection,
+                sample,
+                motion,
+                ..Default::default()
+            },
+        )
     }
     pub fn progress(&self) -> Progress {
         self.inbox.queue.lock().unwrap().progress.clone()
@@ -432,6 +488,7 @@ fn new_submission_and_shutdown_preempt_camera_updates() {
     let view = || View {
         projection: Some(IDENTITY),
         sample: mouse.sample(),
+        ..Default::default()
     };
     inbox.submit(Frame::default(), view()).unwrap();
     assert!(matches!(inbox.receive(None), Some(Job::Draw(1, ..))));

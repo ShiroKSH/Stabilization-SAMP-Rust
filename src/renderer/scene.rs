@@ -399,6 +399,7 @@ pub fn compose(left: &Matrix, right: &Matrix) -> Matrix {
 struct Work<'a> {
     frame: &'a Frame,
     correction: Option<Matrix>,
+    motion: Option<super::motion::Step<'a>>,
     slots: *mut Option<Instance>,
 }
 
@@ -408,14 +409,23 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
     let job = unsafe { &*arg.cast::<Work<'_>>() };
     for i in range {
         let draw = unsafe { job.frame.draws.get_unchecked(i) };
-        let clip = if draw.blend == Blend::Overlay {
+        let mut fog = draw.fog;
+        let world = if let Some(local) = job.motion.and_then(|step| step.local(i)) {
+            if fog.depth == 3 {
+                fog.view_z = super::motion::column(&local, fog.view_z, false);
+            }
+            compose(&local, &draw.world)
+        } else {
             draw.world
+        };
+        let clip = if draw.blend == Blend::Overlay {
+            world
         } else if let Some(adjusted) = &job.correction
             && super::occlusion::depth(draw.blend).0
         {
-            compose(&draw.world, adjusted)
+            compose(&world, adjusted)
         } else {
-            compose(&draw.world, &job.frame.view_projection)
+            compose(&world, &job.frame.view_projection)
         };
         let keep =
             clip.iter().flatten().all(|v| v.is_finite()) && draw.mesh.0.bounds.visible(&clip);
@@ -425,7 +435,7 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
             cutoff: draw
                 .alpha_comparison
                 .map_or(u32::from(draw.alpha_test), |op| op.encode(draw.alpha_test)),
-            fog: draw.fog,
+            fog,
             light_base: 0,
             stage: draw.stage,
             detail: draw
@@ -460,12 +470,14 @@ impl Commands {
         frame: &Frame,
         pool: &Executor,
         correction: Option<&Matrix>,
+        motion: Option<super::motion::Step<'_>>,
     ) -> Report {
         let n = frame.draws.len();
         self.slots.resize(n, None);
         let job = Work {
             frame,
             correction: correction.map(|c| compose(&frame.view_projection, c)),
+            motion,
             slots: self.slots.as_mut_ptr(),
         };
         // SAFETY: all ranges fit both slices and project cannot unwind.
@@ -484,7 +496,13 @@ impl Commands {
                 item.light_base = self.parameters.len() as u32
                     | (u32::from(light.shaded) << 31)
                     | (u32::from(light.vertex_specular) << 30);
+                let start = self.parameters.len();
                 self.parameters.extend_from_slice(&light.rows);
+                if let Some(local) = motion.and_then(|step| step.local(index)) {
+                    for (i, row) in self.parameters[start..].iter_mut().take(6).enumerate() {
+                        *row = super::motion::column(&local, *row, i >= 3);
+                    }
+                }
             }
             // Bits 0 and 1 choose the UV set. Bits 2 and 3 select matrices.
             // Keep the row offset in the instance so compaction preserves it.
