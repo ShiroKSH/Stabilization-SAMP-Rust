@@ -11,6 +11,7 @@ mod resources;
 mod stage;
 mod state;
 mod textures;
+use super::merger::{self, Clear};
 use super::{Anisotropy, Assets, Driver, Frame, Progress, RenderWorker, Renderer, invalid};
 use crate::executor::Executor;
 use input::{Packet, RawDraw};
@@ -62,6 +63,7 @@ struct Batch {
     clear: Option<[f32; 4]>,
     filtering: Anisotropy,
     depth: bool,
+    stencil: Option<Clear>,
     packets: Vec<Packet>,
     state_blocks: usize,
     textures: HashMap<usize, Arc<textures::Surface>>,
@@ -82,6 +84,7 @@ struct State {
     cache: resources::Cache,
     layout: declaration::Cache,
     programs: super::shaders::Cache,
+    outputs: super::merger::Cache,
     lights: lights::Slots,
     pool: Arc<Executor>,
     assets: Assets,
@@ -150,11 +153,12 @@ impl Adapter {
     ) -> Result<Self> {
         let p = Self::presentation(native)?;
         let samples = state::samples(p.MultiSampleType, p.MultiSampleQuality)?;
-        let mut gpu = Renderer::with_samples(
+        let mut gpu = Renderer::create(
             Driver::Hardware,
             p.BackBufferWidth,
             p.BackBufferHeight,
             samples,
+            true,
         )?;
         gpu.set_occlusion(options.occlusion);
         gpu.set_ambient_occlusion(options.ambient)?;
@@ -205,7 +209,7 @@ impl Adapter {
 
     fn wrap(
         native: &IDirect3DDevice9,
-        renderer: Renderer,
+        mut renderer: Renderer,
         pool: Arc<Executor>,
         output_window: HWND,
     ) -> Result<Self> {
@@ -223,6 +227,10 @@ impl Adapter {
             return Err(invalid("unexpected initial back buffer"));
         }
         let assets = renderer.assets();
+        if !renderer.target.stencil {
+            renderer.target =
+                super::target::Target::new(&assets.device, size[0], size[1], samples, true)?;
+        }
         let ambient = renderer.ambient.is_some();
         let worker =
             RenderWorker::spawn(renderer, pool.clone()).map_err(|_| Error::from_hresult(E_FAIL))?;
@@ -234,6 +242,7 @@ impl Adapter {
             cache: Default::default(),
             layout: Default::default(),
             programs: Default::default(),
+            outputs: Default::default(),
             lights: lights::Slots::initial(native),
             pool,
             assets,
@@ -418,6 +427,7 @@ impl State {
         self.native_reason = None;
     }
     fn stop(&mut self) {
+        self.outputs = Default::default();
         self.programs = Default::default();
         self.mouse = None;
         self.history = Default::default();
@@ -471,15 +481,43 @@ impl State {
             if !self.scene {
                 d.BeginScene()?;
             }
-            let mut answer = Ok(());
-            let mut images = HashMap::new();
-            for packet in &batch.packets {
-                if let Err(e) = packet.replay(d, &mut images) {
-                    answer = Err(e);
-                    break;
+            let answer = (|| -> Result<()> {
+                let mut images = HashMap::new();
+                // Clear already ran on D3D9. Rewind only if a draw needs an
+                // earlier stencil value. Preserve the final clear for the caller.
+                let mut active = batch.stencil;
+                let mut reset = |stamp: Option<Clear>| -> Result<()> {
+                    if let Some(stamp) = stamp
+                        && Some(stamp) != active
+                    {
+                        d.SetViewport(&D3DVIEWPORT9 {
+                            Width: self.size[0],
+                            Height: self.size[1],
+                            MaxZ: 1.,
+                            ..Default::default()
+                        })?;
+                        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0)?;
+                        d.Clear(
+                            0,
+                            std::ptr::null(),
+                            D3DCLEAR_STENCIL as u32,
+                            0,
+                            1.,
+                            u32::from(stamp.value),
+                        )?;
+                        active = Some(stamp);
+                    }
+                    Ok(())
+                };
+                for packet in &batch.packets {
+                    // A change of stencil pass also starts a fresh state block
+                    // which restores the packet's viewport and scissor.
+                    reset(packet.material.output.as_ref().and_then(|b| b.initial))?;
+                    packet.replay(d, &mut images)?;
+                    self.totals.replayed_draws += 1;
                 }
-                self.totals.replayed_draws += 1;
-            }
+                reset(batch.stencil)
+            })();
             let restored = current.Apply();
             let ended = if !self.scene { d.EndScene() } else { Ok(()) };
             answer.and(restored).and(ended)
@@ -542,6 +580,34 @@ impl Device {
             state.scene = live;
         }
     }
+    fn full_clear(&self, state: &State, area: Option<D3DRECT>) -> bool {
+        let [w, h] = state.size;
+        area.is_none_or(|r| [r.x1, r.y1, r.x2, r.y2] == [0, 0, w as i32, h as i32])
+            && state::full_target(&self.native, state.size, state.samples).unwrap_or(false)
+            && state::clip(&self.native, state.size)
+                .is_ok_and(|area| area.is_none_or(|r| r == [0, 0, w, h]))
+    }
+
+    fn stencil_pass(
+        &self,
+        area: Option<D3DRECT>,
+        value: u32,
+        clear: impl FnOnce() -> windows::core::HRESULT,
+    ) -> Option<windows::core::HRESULT> {
+        let mut state = self.borrow().ok()?;
+        let count = state.batch.as_ref()?.packets.len();
+        if count == 0 || !self.full_clear(&state, area) {
+            return None;
+        }
+        let stamp = merger::stencil_clear(&self.native, state.size, state.samples, value, count)?;
+        let batch = state.batch.as_mut()?;
+        let hr = clear();
+        if hr.is_ok() {
+            batch.stencil = Some(stamp);
+        }
+        Some(hr)
+    }
+
     fn before_clear(&self) -> Result<Option<Batch>> {
         let mut state = self.borrow()?;
         if state.batch.as_ref().is_some_and(|b| !b.packets.is_empty()) {
@@ -550,19 +616,21 @@ impl Device {
         }
         Ok(state.batch.take())
     }
-    fn clear(&self, color: u32, flags: u32, area: Option<D3DRECT>, previous: Option<Batch>) {
+    fn clear(
+        &self,
+        color: u32,
+        flags: u32,
+        stencil: u32,
+        area: Option<D3DRECT>,
+        previous: Option<Batch>,
+    ) {
         let Ok(mut state) = self.borrow() else { return };
         if state.phase != Phase::Ready
             || state
                 .retry_at
                 .is_some_and(|deadline| Instant::now() < deadline)
-            || area.is_some_and(|r| {
-                [r.x1, r.y1, r.x2, r.y2] != [0, 0, state.size[0] as i32, state.size[1] as i32]
-            })
             || state.worker.as_ref().is_none_or(RenderWorker::is_finished)
-            || !state::full_target(&self.native, state.size, state.samples).unwrap_or(false)
-            || !state::clip(&self.native, state.size)
-                .is_ok_and(|area| area.is_none_or(|r| r == [0, 0, state.size[0], state.size[1]]))
+            || !self.full_clear(&state, area)
         {
             return;
         }
@@ -586,6 +654,7 @@ impl Device {
             filtering: Anisotropy::Off,
             clear: None,
             depth: false,
+            stencil: None,
             packets: Vec::new(),
             state_blocks: 0,
             textures: HashMap::new(),
@@ -595,6 +664,10 @@ impl Device {
         // A depth-only clear cannot start an independent colour frame. Merge
         // full clears only until the first draw or a native target barrier.
         batch.depth |= flags & D3DCLEAR_ZBUFFER as u32 != 0;
+        if flags & D3DCLEAR_STENCIL as u32 != 0 {
+            batch.stencil =
+                merger::stencil_clear(&self.native, state.size, state.samples, stencil, 0);
+        }
         if flags & D3DCLEAR_TARGET as u32 != 0 {
             batch.clear = Some([r, g, b, a].map(|x| f32::from(x) / 255.));
             batch.mouse = state.mouse.as_ref().and_then(super::camera::Mouse::sample);
@@ -709,7 +782,7 @@ impl Device {
                 stage = "shader";
                 let program = state.programs.capture(&self.native, input.fvf)?;
                 stage = "material";
-                Material::read(
+                let mut material = Material::read(
                     &self.native,
                     input,
                     state.size,
@@ -717,7 +790,15 @@ impl Device {
                     batch,
                     &state.lights,
                     program,
-                )
+                )?;
+                stage = "output";
+                material.output = state.outputs.capture(
+                    &self.native,
+                    &state.assets,
+                    material.blend,
+                    batch.stencil,
+                )?;
+                Ok(material)
             })
             .and_then(|material| unsafe {
                 stage = "geometry";

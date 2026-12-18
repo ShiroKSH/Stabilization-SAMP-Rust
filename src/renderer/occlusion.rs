@@ -81,6 +81,14 @@ impl Plan {
             return;
         }
         let state = |g: &Group| &frame.draws[g.state];
+        // A non-monotone depth write can remove an occluder. Never use a
+        // hierarchy that is older than such a write.
+        if groups
+            .iter()
+            .any(|g| state(g).output.as_ref().is_some_and(|o| o.can_recede()))
+        {
+            return;
+        }
         // A single prop rarely fills the screen. In automatic mode allow
         // more of the scene to accumulate before sampling current depth.
         // Later LESS_EQUAL writes can only bring the nearest sample closer.
@@ -99,7 +107,10 @@ impl Plan {
         for g in &groups[self.start..] {
             let item = state(g);
             let mesh = &item.mesh.0;
-            if item.custom_vertex()
+            // Stencil depth failures can modify a later draw even when every
+            // fragment would have failed the depth test.
+            if item.output.is_some()
+                || item.custom_vertex()
                 || !depth(item.blend).0
                 || (auto && g.count < 8 && mesh.count < 512)
             {

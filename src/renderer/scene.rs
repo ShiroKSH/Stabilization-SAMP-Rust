@@ -243,6 +243,7 @@ impl AlphaComparison {
 
 #[derive(Clone)]
 pub struct Draw {
+    pub(super) output: Option<super::merger::Binding>,
     pub(super) program: Option<super::shaders::Binding>,
     pub mesh: Mesh,
     pub texture: Option<Texture>,
@@ -264,6 +265,7 @@ pub struct Draw {
 impl Draw {
     pub fn new(mesh: Mesh) -> Self {
         Self {
+            output: None,
             program: None,
             mesh,
             texture: None,
@@ -292,6 +294,7 @@ impl Draw {
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
         self.mesh.matches(&next.mesh)
+            && self.output == next.output
             && match (&self.program, &next.program) {
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.program, &b.program),
                 (None, None) => true,

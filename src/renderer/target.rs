@@ -12,6 +12,7 @@ pub(super) struct Target {
     pub height: u32,
     pub color: ID3D11Texture2D,
     pub samples: u32,
+    pub stencil: bool,
     multisampled: Option<ID3D11Texture2D>,
     pub view: ID3D11RenderTargetView,
     pub depth: ID3D11DepthStencilView,
@@ -35,7 +36,13 @@ pub(super) fn spec(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
     }
 }
 impl Target {
-    pub fn new(device: &ID3D11Device, width: u32, height: u32, samples: u32) -> Result<Self> {
+    pub fn new(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        samples: u32,
+        stencil: bool,
+    ) -> Result<Self> {
         if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
             return Err(invalid("invalid render target size"));
         }
@@ -59,8 +66,21 @@ impl Target {
             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
             ..rgba
         };
+        let (storage, attachment, sampled) = if stencil {
+            (
+                DXGI_FORMAT_R24G8_TYPELESS,
+                DXGI_FORMAT_D24_UNORM_S8_UINT,
+                DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            )
+        } else {
+            (
+                DXGI_FORMAT_R32_TYPELESS,
+                DXGI_FORMAT_D32_FLOAT,
+                DXGI_FORMAT_R32_FLOAT,
+            )
+        };
         let z = D3D11_TEXTURE2D_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
+            Format: storage,
             BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             ..raster
         };
@@ -70,7 +90,7 @@ impl Target {
             if samples > 1
                 && (device.CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, samples)? == 0
                     || device.CheckMultisampleQualityLevels(rgba.Format, samples)? == 0
-                    || device.CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, samples)? == 0)
+                    || device.CheckMultisampleQualityLevels(attachment, samples)? == 0)
             {
                 return Err(invalid("multisampling unavailable on this device"));
             }
@@ -95,7 +115,7 @@ impl Target {
             })?;
             let buffer = output(|out| device.CreateTexture2D(&z, None, Some(out)))?;
             let write = D3D11_DEPTH_STENCIL_VIEW_DESC {
-                Format: DXGI_FORMAT_D32_FLOAT,
+                Format: attachment,
                 ViewDimension: if samples == 1 {
                     D3D11_DSV_DIMENSION_TEXTURE2D
                 } else {
@@ -104,7 +124,7 @@ impl Target {
                 ..Default::default()
             };
             let mut read = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_FLOAT,
+                Format: sampled,
                 ViewDimension: if samples == 1 {
                     D3D11_SRV_DIMENSION_TEXTURE2D
                 } else {
@@ -127,6 +147,7 @@ impl Target {
                 height,
                 color,
                 samples,
+                stencil,
                 multisampled,
                 view,
                 depth,
@@ -158,6 +179,14 @@ impl Target {
             ctx.RSSetViewports(Some(&[viewport]));
             ctx.ClearRenderTargetView(&self.view, clear);
             ctx.ClearDepthStencilView(&self.depth, D3D11_CLEAR_DEPTH.0, 1., 0);
+        }
+    }
+
+    pub fn clear_stencil(&self, ctx: &ID3D11DeviceContext, value: u8) {
+        debug_assert!(self.stencil);
+        // SAFETY: only the D24S8 adapter can produce a stencil binding.
+        unsafe {
+            ctx.ClearDepthStencilView(&self.depth, D3D11_CLEAR_STENCIL.0, 1., value);
         }
     }
 

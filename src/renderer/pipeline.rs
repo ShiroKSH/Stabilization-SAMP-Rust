@@ -118,10 +118,11 @@ const EQUATIONS: &[(D3DBLEND, D3DBLEND)] = &[
     (ZERO, INV_ALPHA),
     (ZERO, ALPHA),
     (INV_ALPHA, ALPHA),
+    (ZERO, ONE),
 ];
 
 /// Fixed-function blending with independent depth testing and writing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FixedBlend {
     pub(super) test: bool,
     pub(super) write: bool,
@@ -129,6 +130,11 @@ pub struct FixedBlend {
 }
 
 impl FixedBlend {
+    pub(super) fn masked(self, device: &ID3D11Device, mask: u8) -> Result<ID3D11BlendState> {
+        let pair = self.equation.map_or((ONE, ZERO), |i| EQUATIONS[i]);
+        blending(device, pair, true, mask)
+    }
+
     pub fn new(test: bool, write: bool, pair: (D3DBLEND, D3DBLEND)) -> Result<Self> {
         let equation = if pair == (ONE, ZERO) {
             None
@@ -168,11 +174,12 @@ fn blending(
     device: &ID3D11Device,
     pair: (D3DBLEND, D3DBLEND),
     legacy_alpha: bool,
+    mask: u8,
 ) -> Result<ID3D11BlendState> {
     let (src, src_alpha) = factor(pair.0)?;
     let (dst, dst_alpha) = factor(pair.1)?;
     let rt = D3D11_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: true.into(),
+        BlendEnable: (pair != (ONE, ZERO)).into(),
         SrcBlend: src,
         DestBlend: dst,
         BlendOp: D3D11_BLEND_OP_ADD,
@@ -187,7 +194,7 @@ fn blending(
             D3D11_BLEND_INV_SRC_ALPHA
         },
         BlendOpAlpha: D3D11_BLEND_OP_ADD,
-        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        RenderTargetWriteMask: mask,
     };
     let spec = D3D11_BLEND_DESC {
         RenderTarget: [rt; 8],
@@ -310,11 +317,11 @@ impl Pipeline {
                 opaque: depth(device, true, true)?,
                 transparent: depth(device, true, false)?,
                 overlay: depth(device, false, false)?,
-                alpha: blending(device, (ALPHA, INV_ALPHA), false)?,
-                additive: blending(device, (ALPHA, ONE), false)?,
+                alpha: blending(device, (ALPHA, INV_ALPHA), false, 15)?,
+                additive: blending(device, (ALPHA, ONE), false, 15)?,
                 fixed: EQUATIONS
                     .iter()
-                    .map(|&pair| blending(device, pair, true))
+                    .map(|&pair| blending(device, pair, true, 15))
                     .collect::<Result<_>>()?,
             })
         }

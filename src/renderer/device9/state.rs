@@ -12,6 +12,7 @@ use windows::core::{IUnknown, Interface, Result};
 use windows_numerics::Matrix4x4;
 
 pub(super) struct Material {
+    pub output: Option<super::super::merger::Binding>,
     pub program: Option<super::super::shaders::Binding>,
     pub channels: super::super::d3d9::Channels,
     skin: Option<Skin>,
@@ -491,6 +492,7 @@ impl Material {
     // Check the state actually read for this draw before sharing a snapshot.
     pub fn same_pose_state(&self, previous: &Self) -> bool {
         self.skin == previous.skin
+            && self.output == previous.output
             && match (&self.program, &previous.program) {
                 (Some(a), Some(b)) => a.same(b),
                 (None, None) => true,
@@ -581,8 +583,6 @@ impl Material {
             || get(D3DRS_SHADEMODE)? != D3DSHADE_GOURAUD.0 as u32
             || get(D3DRS_DITHERENABLE)? != 0
             || get(D3DRS_FILLMODE)? != D3DFILL_SOLID.0 as u32
-            || get(D3DRS_COLORWRITEENABLE)? != 15
-            || get(D3DRS_STENCILENABLE)? != 0
             || get(D3DRS_SRGBWRITEENABLE)? != 0
             || get(D3DRS_CLIPPLANEENABLE)? != 0
             || get(D3DRS_CLIPPING)? == 0
@@ -598,7 +598,6 @@ impl Material {
         if z != 0
             && (!batch.depth
                 || z != 1
-                || get(D3DRS_ZFUNC)? != D3DCMP_LESSEQUAL.0 as u32
                 || get(D3DRS_DEPTHBIAS)? != 0
                 || get(D3DRS_SLOPESCALEDEPTHBIAS)? != 0)
         {
@@ -715,6 +714,7 @@ impl Material {
         };
         let sampling = base.sampling;
         Ok(Self {
+            output: None,
             program,
             skin,
             channels: input.channels,

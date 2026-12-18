@@ -1,0 +1,392 @@
+use super::{common, finish_offscreen, hidden_window, read_back_buffer};
+use common::stencil::{attach, rect};
+use samp_stabilizer::{executor::Executor, renderer::*};
+use std::ptr::null;
+use windows::Win32::{Foundation::HWND, Graphics::Direct3D9::*};
+
+fn begin(d: &IDirect3DDevice9, initial: u8) {
+    attach(d, D3DMULTISAMPLE_NONE);
+    common::begin_native(d);
+    unsafe {
+        d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+        d.Clear(
+            0,
+            null(),
+            (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL | D3DCLEAR_TARGET) as u32,
+            0xc1234567,
+            1.,
+            u32::from(initial),
+        )
+        .unwrap();
+        d.SetRenderState(D3DRS_ZENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_ZWRITEENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL.0 as u32)
+            .unwrap();
+        d.SetRenderState(D3DRS_COLORWRITEENABLE, 15).unwrap();
+        d.SetRenderState(D3DRS_STENCILENABLE, 0).unwrap();
+    }
+}
+
+fn compare(draw: impl Fn(&IDirect3DDevice9), expected_draws: u64) -> Vec<[u8; 4]> {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    draw(&native);
+    let reference = read_back_buffer(&native).unwrap();
+    let mut gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    gpu.set_occlusion(Occlusion::On);
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    draw(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = api.totals();
+    assert_eq!(
+        (t.frames, t.rejected_draws, t.accepted_draws),
+        (1, 0, expected_draws),
+        "{:?}",
+        api.last_error()
+    );
+    let pixels = finish_offscreen(&api).pixels().unwrap();
+    assert_eq!(pixels.len(), reference.len());
+    if let Some((i, (a, b))) = pixels
+        .iter()
+        .zip(&reference)
+        .enumerate()
+        .find(|(_, (a, b))| a != b)
+    {
+        panic!("({},{}) {a:?} != {b:?}", i % 128, i / 128);
+    }
+    pixels
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_stencil_operations() {
+    for (initial, write_mask) in [(0u8, 255u8), (255, 255), (0xa6, 0x33)] {
+        let cases = [
+            (D3DSTENCILOP_KEEP, initial),
+            (D3DSTENCILOP_ZERO, 0),
+            (D3DSTENCILOP_REPLACE, 0x4c),
+            (D3DSTENCILOP_INCRSAT, initial.saturating_add(1)),
+            (D3DSTENCILOP_DECRSAT, initial.saturating_sub(1)),
+            (D3DSTENCILOP_INVERT, !initial),
+            (D3DSTENCILOP_INCR, initial.wrapping_add(1)),
+            (D3DSTENCILOP_DECR, initial.wrapping_sub(1)),
+        ];
+        for branch in [D3DRS_STENCILPASS, D3DRS_STENCILFAIL, D3DRS_STENCILZFAIL] {
+            let pixels = compare(
+                |d| {
+                    begin(d, initial);
+                    let set = |k, v| unsafe { d.SetRenderState(k, v).unwrap() };
+                    set(D3DRS_STENCILENABLE, 1);
+                    set(D3DRS_STENCILREF, 0x4c);
+                    set(D3DRS_STENCILMASK, 255);
+                    set(D3DRS_STENCILWRITEMASK, write_mask as u32);
+                    set(D3DRS_COLORWRITEENABLE, 0);
+                    set(
+                        D3DRS_STENCILFUNC,
+                        if branch == D3DRS_STENCILFAIL {
+                            D3DCMP_NEVER
+                        } else {
+                            D3DCMP_ALWAYS
+                        }
+                        .0 as u32,
+                    );
+                    set(
+                        D3DRS_ZFUNC,
+                        if branch == D3DRS_STENCILZFAIL {
+                            D3DCMP_NEVER
+                        } else {
+                            D3DCMP_ALWAYS
+                        }
+                        .0 as u32,
+                    );
+                    for (i, (op, _)) in cases.iter().enumerate() {
+                        let x = i as u32 * 16;
+                        set(branch, op.0 as u32);
+                        rect(d, x, x + 16, 0.5, 0xffffffff, false);
+                    }
+                    set(branch, D3DSTENCILOP_KEEP.0 as u32);
+                    set(D3DRS_COLORWRITEENABLE, 15);
+                    set(D3DRS_ZENABLE, 0);
+                    set(D3DRS_STENCILFUNC, D3DCMP_EQUAL.0 as u32);
+                    set(D3DRS_STENCILWRITEMASK, 0);
+                    for (i, (_, expected)) in cases.into_iter().enumerate() {
+                        let x = i as u32 * 16;
+                        set(
+                            D3DRS_STENCILREF,
+                            u32::from((initial & !write_mask) | (expected & write_mask)),
+                        );
+                        rect(d, x, x + 16, 0., 0xffde4822, false);
+                    }
+                    unsafe {
+                        d.EndScene().unwrap();
+                    }
+                },
+                16,
+            );
+            assert!(
+                pixels.iter().all(|p| *p == [222, 72, 34, 255]),
+                "initial={initial} branch={branch:?}"
+            );
+        }
+    }
+    println!(
+        "stencil operations=8 branches=3 masks=3 pixels={} differences=0",
+        9 * 8192
+    );
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_stencil_channels_and_depth_functions() {
+    let pixels = compare(
+        |d| {
+            begin(d, 0);
+            let set = |k, v| unsafe { d.SetRenderState(k, v).unwrap() };
+            rect(d, 0, 128, 0.5, 0xc1234567, false);
+            set(D3DRS_ZWRITEENABLE, 0);
+            for mask in 0..16 {
+                set(D3DRS_COLORWRITEENABLE, mask);
+                rect(d, mask * 4, mask * 4 + 4, 0.25, 0x1678abed, false);
+            }
+            set(D3DRS_COLORWRITEENABLE, 15);
+            for (i, func) in [
+                D3DCMP_NEVER,
+                D3DCMP_LESS,
+                D3DCMP_EQUAL,
+                D3DCMP_LESSEQUAL,
+                D3DCMP_GREATER,
+                D3DCMP_NOTEQUAL,
+                D3DCMP_GREATEREQUAL,
+                D3DCMP_ALWAYS,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                set(D3DRS_ZFUNC, func.0 as u32);
+                let x = 64 + i as u32 * 8;
+                for (j, z) in [0.25, 0.5, 0.75].into_iter().enumerate() {
+                    let left = x + j as u32 * 2;
+                    rect(d, left, left + 2, z, 0xff89fa56, false);
+                }
+            }
+            unsafe {
+                d.EndScene().unwrap();
+            }
+        },
+        41,
+    );
+    for mask in 0..16 {
+        let foreground = [0x78, 0xab, 0xed, 0x16];
+        let base = [0x23, 0x45, 0x67, 0xc1];
+        assert_eq!(
+            pixels[mask * 4],
+            std::array::from_fn(|i| if mask & (1 << i) != 0 {
+                foreground[i]
+            } else {
+                base[i]
+            })
+        );
+    }
+    println!(
+        "color masks=16 depth functions=8 pixels={} differences=0",
+        pixels.len()
+    );
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_stencil_depth_can_move_backwards() {
+    let pixels = compare(
+        |d| {
+            begin(d, 0);
+            rect(d, 0, 128, 0.2, 0xffff0000, false);
+            unsafe {
+                d.SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS.0 as u32)
+                    .unwrap();
+            }
+            rect(d, 0, 128, 0.8, 0xff00ff00, false);
+            unsafe {
+                d.SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL.0 as u32)
+                    .unwrap();
+            }
+            rect(d, 0, 128, 0.5, 0xff0000ff, false);
+            unsafe {
+                d.EndScene().unwrap();
+            }
+        },
+        3,
+    );
+    assert!(pixels.iter().all(|p| *p == [0, 0, 255, 255]));
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_stencil_requires_a_known_initial_value() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    attach(&native, D3DMULTISAMPLE_NONE);
+    unsafe {
+        native
+            .Clear(0, null(), D3DCLEAR_STENCIL as u32, 0, 1., 73)
+            .unwrap();
+    }
+    let paint = |d: &IDirect3DDevice9| {
+        common::begin_native(d);
+        unsafe {
+            d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+            d.SetRenderState(D3DRS_STENCILENABLE, 0).unwrap();
+            rect(d, 0, 128, 0., 0xff338817, false);
+            d.SetRenderState(D3DRS_STENCILENABLE, 1).unwrap();
+            d.SetRenderState(D3DRS_STENCILREF, 73).unwrap();
+            d.SetRenderState(D3DRS_STENCILFUNC, D3DCMP_EQUAL.0 as u32)
+                .unwrap();
+            rect(d, 0, 64, 0., 0xff291518, false);
+            d.EndScene().unwrap();
+        }
+        read_back_buffer(d).unwrap()
+    };
+    let expected = paint(&native);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let actual = paint(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = api.totals();
+    assert_eq!(
+        (t.native_frames, t.rejected_draws, t.replayed_draws),
+        (1, 1, 1)
+    );
+    assert_ne!(expected[20], expected[100]);
+    assert!(actual == expected);
+    api.close().unwrap();
+}
+
+fn repeat_passes(d: &IDirect3DDevice9, native_after_clear: bool) {
+    begin(d, 21);
+    let set = |key, value| unsafe { d.SetRenderState(key, value).unwrap() };
+    let clear = |value| unsafe {
+        d.Clear(0, null(), D3DCLEAR_STENCIL as u32, 0, 1., value)
+            .unwrap();
+    };
+    set(D3DRS_ZENABLE, 0);
+    set(D3DRS_STENCILENABLE, 1);
+    set(D3DRS_STENCILMASK, 255);
+    set(D3DRS_STENCILWRITEMASK, 255);
+    set(D3DRS_STENCILFUNC, D3DCMP_ALWAYS.0 as u32);
+    set(D3DRS_STENCILPASS, D3DSTENCILOP_INCR.0 as u32);
+    set(D3DRS_COLORWRITEENABLE, 0);
+    rect(d, 0, 128, 0., 0xff000000, false);
+    clear(21);
+    rect(d, 0, 128, 0., 0xff000000, false);
+    set(D3DRS_COLORWRITEENABLE, 15);
+    set(D3DRS_STENCILFUNC, D3DCMP_EQUAL.0 as u32);
+    set(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP.0 as u32);
+    set(D3DRS_STENCILREF, 22);
+    rect(d, 0, 128, 0., 0xff458603, false);
+    clear(63);
+    set(D3DRS_STENCILREF, 63);
+    rect(d, 64, 128, 0., 0xff751629, false);
+    if native_after_clear {
+        clear(71);
+        let region = windows::Win32::Foundation::RECT {
+            left: 96,
+            top: 0,
+            right: 128,
+            bottom: 64,
+        };
+        unsafe { d.SetScissorRect(&region).unwrap() };
+        set(D3DRS_SCISSORTESTENABLE, 1);
+        // Force native replay before the last stencil value has a consumer.
+        let _target = unsafe { d.GetRenderTarget(0).unwrap() };
+        set(D3DRS_STENCILREF, 71);
+        rect(d, 0, 128, 0., 0xffed8516, false);
+        set(D3DRS_SCISSORTESTENABLE, 0);
+    }
+    unsafe { d.EndScene().unwrap() };
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_stencil_repeated_clears() {
+    let pixels = compare(|d| repeat_passes(d, false), 4);
+    assert_eq!(pixels[0], [0x45, 0x86, 3, 255]);
+    assert_eq!(pixels[64], [0x75, 0x16, 0x29, 255]);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_stencil_native_rewind() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    repeat_passes(&native, true);
+    let expected = read_back_buffer(&native).unwrap();
+    assert_eq!(expected[0], [0x45, 0x86, 3, 255]);
+    assert_eq!(expected[95], [0x75, 0x16, 0x29, 255]);
+    assert_eq!(expected[96], [0xed, 0x85, 0x16, 255]);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    repeat_passes(api.device(), true);
+    let t = api.totals();
+    assert_eq!(
+        (t.accepted_draws, t.replayed_draws, t.rejected_draws),
+        (4, 4, 0)
+    );
+    let actual = read_back_buffer(api.device()).unwrap();
+    assert!(
+        actual == expected,
+        "replay pixels {:?} {:?} {:?}",
+        actual[0],
+        actual[95],
+        actual[96]
+    );
+    api.close().unwrap();
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_stencil_partial_clear_stays_native() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let paint = |d: &IDirect3DDevice9| {
+        begin(d, 1);
+        let set = |key, value| unsafe { d.SetRenderState(key, value).unwrap() };
+        set(D3DRS_ZENABLE, 0);
+        set(D3DRS_STENCILENABLE, 1);
+        set(D3DRS_STENCILFUNC, D3DCMP_EQUAL.0 as u32);
+        set(D3DRS_STENCILREF, 1);
+        rect(d, 0, 128, 0., 0xff012345, false);
+        let part = D3DRECT {
+            x1: 0,
+            y1: 0,
+            x2: 64,
+            y2: 64,
+        };
+        unsafe {
+            d.Clear(1, &part, D3DCLEAR_STENCIL as u32, 0, 1., 2)
+                .unwrap()
+        };
+        set(D3DRS_STENCILREF, 2);
+        rect(d, 0, 128, 0., 0xff6789ab, false);
+        unsafe { d.EndScene().unwrap() };
+        read_back_buffer(d).unwrap()
+    };
+    let expected = paint(&native);
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let actual = paint(api.device());
+    let t = api.totals();
+    assert_eq!(
+        (t.accepted_draws, t.replayed_draws, t.rejected_draws),
+        (1, 1, 0)
+    );
+    assert_ne!(expected[63], expected[64]);
+    assert!(actual == expected);
+    api.close().unwrap();
+}

@@ -160,6 +160,8 @@ use windows::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 #[path = "../examples/common/mod.rs"]
 mod common;
+#[path = "renderer/output.rs"]
+mod output_tests;
 use common::{
     SCREEN, begin_native, device9ex, hidden_window, read_back_buffer, reference_image,
     screen_vertices,
@@ -557,13 +559,19 @@ fn mix_native(device: &IDirect3DDevice9) -> Vec<[u8; 4]> {
         };
         device.SetScissorRect(&clip).unwrap();
         device.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
-        // A partial color mask must still trigger native replay after a
-        // supported scissor rectangle has been set.
+        // Flat shading needs native replay. All four vertices of the second
+        // quad have the same colour, so the interior remains a solid fill.
         device.SetRenderState(D3DRS_COLORWRITEENABLE, 7).unwrap();
+        device
+            .SetRenderState(D3DRS_SHADEMODE, D3DSHADE_FLAT.0 as u32)
+            .unwrap();
         device
             .DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
             .unwrap();
         device.SetRenderState(D3DRS_COLORWRITEENABLE, 15).unwrap();
+        device
+            .SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD.0 as u32)
+            .unwrap();
         device.EndScene().unwrap();
         let mut enabled = 0;
         device
@@ -756,6 +764,62 @@ fn finish_offscreen(api: &device9::Adapter) -> Renderer {
         }
         assert!(start.elapsed() < Duration::from_secs(8));
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_stencil_volume() {
+    use std::ptr::null;
+    for (samples, mode) in [
+        (1, D3DMULTISAMPLE_NONE),
+        (2, D3DMULTISAMPLE_2_SAMPLES),
+        (4, D3DMULTISAMPLE_4_SAMPLES),
+    ] {
+        let host = hidden_window();
+        let native = common::device9_mode(host.0, [128, 64], mode).unwrap();
+        common::stencil::volume(&native, mode);
+        let reference = read_back_buffer(&native).unwrap();
+        println!(
+            "native stencil samples={samples} left={:?} right={:?}",
+            reference[16], reference[112]
+        );
+        assert_eq!(reference[16], [132, 81, 99, 255]);
+        assert_eq!(reference[112], [42, 96, 237, 255]);
+        let mut gpu = Renderer::with_samples(Driver::Hardware, 128, 64, samples).unwrap();
+        gpu.set_occlusion(Occlusion::On);
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        common::stencil::volume(api.device(), mode);
+        unsafe {
+            api.device()
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let t = api.totals();
+        println!("volume {t:?} {:?}", api.last_error());
+        assert_eq!(
+            (
+                t.frames,
+                t.native_frames,
+                t.accepted_draws,
+                t.rejected_draws
+            ),
+            (1, 0, 5, 0)
+        );
+        let mut output = finish_offscreen(&api);
+        let actual = output.pixels().unwrap();
+        let diff = actual
+            .iter()
+            .zip(&reference)
+            .filter(|(p, q)| p != q)
+            .count();
+        println!(
+            "stencil samples={samples} pixels={} differences={diff} left={:?} right={:?}",
+            actual.len(),
+            actual[16],
+            actual[112]
+        );
+        assert_eq!(diff, 0);
     }
 }
 

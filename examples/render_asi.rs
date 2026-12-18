@@ -200,6 +200,7 @@ enum Scene {
     Depth,
     Dense,
     Perspective,
+    Stencil,
     Effect(u32),
 }
 fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
@@ -223,6 +224,13 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Stencil => {
+            common::stencil::volume(
+                &native,
+                windows::Win32::Graphics::Direct3D9::D3DMULTISAMPLE_NONE,
+            );
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Effect(profile) => {
             common::effects::Effect::new(&native, profile).draw(&native, true);
             common::read_back_buffer(&native).unwrap()
@@ -303,6 +311,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         if matches!(
             scene,
             Scene::Lights
+                | Scene::Stencil
                 | Scene::Effect(_)
                 | Scene::TextureStages
                 | Scene::Depth
@@ -325,6 +334,12 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                     102 => ("vertex2", 4, 9),
                     _ => ("pair3", 5, 9),
                 }
+            } else if matches!(scene, Scene::Stencil) {
+                common::stencil::volume(
+                    &d,
+                    windows::Win32::Graphics::Direct3D9::D3DMULTISAMPLE_NONE,
+                );
+                ("stencil", 4, 5)
             } else if matches!(scene, Scene::Lights) {
                 common::lights(&d, 0.63);
                 ("lights", 1, 16)
@@ -504,6 +519,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Depth,
                 Scene::Dense,
                 Scene::Perspective,
+                Scene::Stencil,
                 Scene::Effect(0),
                 Scene::Effect(1),
                 Scene::Effect(14),

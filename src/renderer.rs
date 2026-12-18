@@ -11,6 +11,7 @@ mod motion;
 pub use lighting::Lighting;
 mod occlusion;
 pub use occlusion::{Occlusion, OcclusionCounts};
+mod merger;
 mod pipeline;
 mod scene;
 mod shaders;
@@ -83,8 +84,17 @@ impl Renderer {
         Self::with_samples(driver, width, height, 1)
     }
     pub fn with_samples(driver: Driver, width: u32, height: u32, samples: u32) -> Result<Self> {
+        Self::create(driver, width, height, samples, false)
+    }
+    fn create(
+        driver: Driver,
+        width: u32,
+        height: u32,
+        samples: u32,
+        stencil: bool,
+    ) -> Result<Self> {
         let (assets, context) = Assets::create(driver)?;
-        let target = Target::new(&assets.device, width, height, samples)?;
+        let target = Target::new(&assets.device, width, height, samples, stencil)?;
         let pipeline = Pipeline::new(&assets)?;
         let white = assets.texture(1, 1, &[[255; 4]])?;
         Ok(Self {
@@ -149,7 +159,13 @@ impl Renderer {
             if self.publisher.is_some() {
                 return Err(invalid("detach shared output before resizing"));
             }
-            let next = Target::new(&self.assets.device, width, height, samples)?;
+            let next = Target::new(
+                &self.assets.device,
+                width,
+                height,
+                samples,
+                self.target.stencil,
+            )?;
             // Only the depth sampler changes type between 1x and MSAA. Prepare
             // all replacements before changing the swap chain or active pass.
             let replacement = self
@@ -298,6 +314,7 @@ impl Renderer {
             let offsets = [0u32; 3];
             let mut last = None;
             let mut last_raster = None;
+            let mut last_clear = None;
             let mut last_detail = None;
             let mut last_program = None;
             let horizon =
@@ -335,9 +352,19 @@ impl Renderer {
                     self.pipeline.raster(ctx, item.raster, extent);
                     last_raster = Some(item.raster);
                 }
-                if last != Some(item.blend) {
+                let output = (item.blend, item.output.as_ref());
+                if last != Some(output) {
                     self.pipeline.material(ctx, item.blend);
-                    last = Some(item.blend);
+                    if let Some(binding) = &item.output {
+                        if let Some(stamp) = binding.initial
+                            && last_clear != Some(stamp)
+                        {
+                            self.target.clear_stencil(ctx, stamp.value);
+                            last_clear = Some(stamp);
+                        }
+                        binding.bind(ctx);
+                    }
+                    last = Some(output);
                 }
                 let buffers = [
                     Some(mesh.vertices.clone()),
