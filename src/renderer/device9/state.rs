@@ -64,7 +64,7 @@ impl Batch {
             if m.fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZRHW
                 || m.program
                     .as_ref()
-                    .is_some_and(|p| p.program.custom_vertex())
+                    .is_some_and(|p| p.program.custom_vertex() || p.program.writes_depth())
                 || common.is_some_and(|c| c != &m.camera)
             {
                 return None;

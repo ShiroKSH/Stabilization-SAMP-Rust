@@ -59,6 +59,9 @@ impl Program {
     pub fn custom_pixel(&self) -> bool {
         self.pixel.is_some()
     }
+    pub fn writes_depth(&self) -> bool {
+        self.pixel.as_ref().is_some_and(|p| p.writes_depth)
+    }
     pub fn outputs_uv(&self, index: usize) -> bool {
         self.vertex
             .as_ref()
@@ -164,9 +167,14 @@ Pixel fixedSurfaceInput(Input v) {
             });
         };
         let input = if vertex.is_some() { "Varying" } else { "Pixel" };
+        let depth = if pixel.writes_depth {
+            ",out float depth9:SV_Depth"
+        } else {
+            ""
+        };
         let _ = writeln!(
             source,
-            "float4 shade9({input} p):SV_Target {{\nfloat4 result=0;"
+            "float4 shade9({input} p{depth}):SV_Target {{\nfloat4 result=0;"
         );
         source.push_str(&locals);
         let _ = writeln!(source, "const uint boolOffset={}u;", pixel.constants.len());

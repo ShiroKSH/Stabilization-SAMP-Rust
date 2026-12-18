@@ -171,3 +171,41 @@ fn bytecode_cache_reuses_only_exact_pairs_and_recovers_after_pressure() {
     assert!(!Arc::ptr_eq(&new, &hit));
     assert_eq!(cache.programs.len(), MAX_PROGRAMS);
 }
+
+#[test]
+fn depth_register_requires_a_scalar_and_a_write_on_each_path() {
+    let vertex = [
+        0xfffe0300, 0x0200001f, 0x80000000, 0xe00f0000, 0x02000001, 0xe00f0000, 0xa0e40000, 0xffff,
+    ];
+    let write = [0x02000001, 0x900f0800, 0xa0000007];
+    let condition = [0x01000028, 0xe0e40802];
+    let depth = |sm3: bool, parts: &[&[u32]]| {
+        let mut words = vec![if sm3 { 0xffff0300 } else { MOV[0] }];
+        words.extend_from_slice(&MOV[1..4]);
+        for part in parts {
+            words.extend_from_slice(part);
+        }
+        words.push(0xffff);
+        Program::decode(sm3.then_some(&vertex[..]), Some(&words))
+    };
+    assert!(!depth(false, &[]).unwrap().writes_depth());
+    assert!(depth(false, &[&write]).unwrap().writes_depth());
+    assert!(depth(false, &[&write, &write]).is_none());
+    assert!(depth(false, &[&condition, &write, &[42], &write, &[43]]).is_none());
+    assert!(
+        depth(true, &[&condition, &write, &[42], &write, &[43]])
+            .unwrap()
+            .writes_depth()
+    );
+    assert!(depth(true, &[&condition, &write, &[43]]).is_none());
+    for (i, word) in [
+        (1, 0x90010800),
+        (1, 0x900f0801),
+        (2, 0xa0e40007),
+        (2, 0xa1000007),
+    ] {
+        let mut invalid = write;
+        invalid[i] = word;
+        assert!(depth(false, &[&invalid]).is_none());
+    }
+}

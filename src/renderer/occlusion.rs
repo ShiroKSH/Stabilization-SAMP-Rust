@@ -108,9 +108,14 @@ impl Plan {
             let item = state(g);
             let mesh = &item.mesh.0;
             // Stencil depth failures can modify a later draw even when every
-            // fragment would have failed the depth test.
+            // fragment would have failed the depth test. An explicit pixel
+            // depth can also make a hidden primitive pass that test.
             if item.output.is_some()
                 || item.custom_vertex()
+                || item
+                    .program
+                    .as_ref()
+                    .is_some_and(|p| p.program.writes_depth())
                 || !depth(item.blend).0
                 || (auto && g.count < 8 && mesh.count < 512)
             {

@@ -2,6 +2,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D9::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub mod effects;
+pub mod shader_depth;
 pub mod stencil;
 
 pub struct Window(pub HWND);

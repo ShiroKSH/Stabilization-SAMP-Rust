@@ -390,3 +390,57 @@ fn hardware_ordinary_stencil_partial_clear_stays_native() {
     assert!(actual == expected);
     api.close().unwrap();
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_shader_depth() {
+    for pair in [false, true] {
+        for (samples, mode) in [
+            (1, D3DMULTISAMPLE_NONE),
+            (2, D3DMULTISAMPLE_2_SAMPLES),
+            (4, D3DMULTISAMPLE_4_SAMPLES),
+        ] {
+            let host = hidden_window();
+            let native = common::device9_mode(host.0, [128, 64], mode).unwrap();
+            common::shader_depth::draw(&native, mode, pair);
+            let expected = read_back_buffer(&native).unwrap();
+            // In clip space the top row can have partial MSAA coverage.
+            assert_eq!(expected[32 * 128 + 20], [255, 0, 0, 255]);
+            assert_eq!(expected[32 * 128 + 82], [0, 0, 255, 255]);
+            assert_eq!(expected[32 * 128 + 112], [0, 255, 0, 255]);
+            let mut gpu = Renderer::with_samples(Driver::Hardware, 128, 64, samples).unwrap();
+            gpu.set_occlusion(Occlusion::On);
+            let api =
+                device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+            common::shader_depth::draw(api.device(), mode, pair);
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap()
+            };
+            let t = api.totals();
+            println!(
+                "depth pair={pair} samples={samples} {t:?} {:?}",
+                api.last_error()
+            );
+            assert_eq!(
+                (
+                    t.frames,
+                    t.native_frames,
+                    t.accepted_draws,
+                    t.rejected_draws
+                ),
+                (1, 0, 4, 0)
+            );
+            let mut rendered = finish_offscreen(&api);
+            let actual = rendered.pixels().unwrap();
+            let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+            println!(
+                "depth pair={pair} samples={samples} pixels={} differences={diff}",
+                actual.len()
+            );
+            assert_eq!(actual.len(), 8192);
+            assert_eq!(diff, 0);
+        }
+    }
+}

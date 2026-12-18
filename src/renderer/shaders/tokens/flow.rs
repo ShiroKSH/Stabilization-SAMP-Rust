@@ -40,7 +40,7 @@ impl Writer {
         Some(format!("{table}[{base}+boolOffset+{row}u].x {test} 0.0"))
     }
 
-    fn scalar(&mut self, word: u32) -> Option<String> {
+    pub(super) fn scalar(&mut self, word: u32) -> Option<String> {
         let order = (word & D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT;
         if order != (order & 3) * 0x55 {
             return None;

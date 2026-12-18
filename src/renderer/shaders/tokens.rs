@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct3D9::{
 
 pub(super) const MAX_WORDS: usize = 4096;
 const MAX_INSTRUCTIONS: usize = 128;
+const DEPTH: u8 = 1 << 4;
 const POSITION: usize = 0;
 const NORMAL: usize = 1;
 const COLOR: usize = 2;
@@ -24,6 +25,7 @@ pub(super) struct Stage {
     pub inputs: [u8; 6],
     pub outputs: [u8; 6],
     pub samplers: u8,
+    pub writes_depth: bool,
     pub version: u8,
 }
 
@@ -494,6 +496,29 @@ impl Writer {
         }
         self.started = true;
         let (&dst, src) = params.split_first()?;
+        if let (D3DSPR_DEPTHOUT, index) = register(dst)? {
+            if self.kind == Kind::Vertex
+                || self.stage.version < 2
+                || index != 0
+                || dst & 0x0fff_0000 != D3DSP_WRITEMASK_ALL
+                || op != D3DSIO_MOV
+            {
+                return None;
+            }
+            let &[value] = src else { return None };
+            if self.stage.version == 2
+                && (self.stage.writes_depth
+                    || !self.branches.is_empty()
+                    || value & D3DSP_SRCMOD_MASK != 0)
+            {
+                return None;
+            }
+            let z = self.scalar(value)?;
+            // Track writes through both sides of IF just like color channels.
+            self.written |= DEPTH;
+            self.stage.writes_depth = true;
+            return writeln!(self.stage.body, "depth9=saturate({z});").ok();
+        }
         if mask(dst) == 0 || dst & 0x0fc0_0000 != 0 || src.len() > 3 {
             return None;
         }
@@ -552,7 +577,12 @@ fn parse(words: &[u32], kind: Kind) -> Option<Stage> {
             if version == 1 && kind != Kind::Vertex {
                 writer.stage.body.push_str("result=r0;\n");
             }
-            return (tail.is_empty() && writer.written == 15 && writer.branches.is_empty())
+            let required = if writer.stage.writes_depth {
+                15 | DEPTH
+            } else {
+                15
+            };
+            return (tail.is_empty() && writer.written == required && writer.branches.is_empty())
                 .then_some(writer.stage);
         }
         if word & 0x8000_ffff == D3DSIO_COMMENT.0 as u32 {
