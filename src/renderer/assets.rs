@@ -84,10 +84,14 @@ impl Assets {
         }
     }
 
-    pub fn adapter(&self) -> Result<String> {
+    pub(super) fn description(&self) -> Result<windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC> {
         let dx: IDXGIDevice = self.device.cast()?;
-        // SAFETY: the adapter and returned description are owned throughout conversion.
-        let desc = unsafe { dx.GetAdapter()?.GetDesc()? };
+        // SAFETY: the adapter is retained through the query.
+        unsafe { dx.GetAdapter()?.GetDesc() }
+    }
+
+    pub fn adapter(&self) -> Result<String> {
+        let desc = self.description()?;
         let end = desc
             .Description
             .iter()

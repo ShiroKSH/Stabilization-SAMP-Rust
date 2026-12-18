@@ -69,7 +69,7 @@ fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 18] {
         element(s!("TRANSFORM"), 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32),
         element(s!("TRANSFORM"), 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48),
         element(s!("COLOR"), 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 64),
-        element(s!("THRESHOLD"), 0, DXGI_FORMAT_R32_FLOAT, 1, 68),
+        element(s!("THRESHOLD"), 0, DXGI_FORMAT_R32_UINT, 1, 68),
         element(s!("HAZE"), 0, DXGI_FORMAT_R8G8B8A8_UINT, 1, 72),
         element(s!("HAZE"), 1, DXGI_FORMAT_R32_UINT, 1, 76),
         element(s!("HAZE"), 2, DXGI_FORMAT_R32G32_FLOAT, 1, 80),
@@ -211,10 +211,16 @@ pub(super) struct Pipeline {
     fixed: Vec<ID3D11BlendState>,
 }
 impl Pipeline {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(assets: &super::Assets) -> Result<Self> {
+        let device = &assets.device;
         let source = include_str!("mesh.hlsl");
         let v = compile(source, s!("project"), s!("vs_5_0"))?;
-        let p = compile(source, s!("surface"), s!("ps_5_0"))?;
+        let source = if assets.description().is_ok_and(|d| d.VendorId == 0x10de) {
+            std::borrow::Cow::Owned(format!("#define NVIDIA_UNORM 1\n{source}"))
+        } else {
+            std::borrow::Cow::Borrowed(source)
+        };
+        let p = compile(&source, s!("surface"), s!("ps_5_0"))?;
         let layered = compile(
             &format!("#define TWO_STAGES 1\n{source}"),
             s!("surface"),

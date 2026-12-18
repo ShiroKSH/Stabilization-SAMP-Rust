@@ -1,6 +1,6 @@
 use super::super::{
-    Anisotropy, Blend, Cull, Fog, FogCurve, FogDepth, IDENTITY, Matrix, MipFilter, RasterState,
-    Sampling, TextureStage, TextureTransform, compose, invalid,
+    AlphaComparison, Anisotropy, Blend, Cull, Fog, FogCurve, FogDepth, IDENTITY, Matrix, MipFilter,
+    RasterState, Sampling, TextureStage, TextureTransform, compose, invalid,
 };
 use super::Batch;
 use super::textures::{Surface, capture};
@@ -24,6 +24,7 @@ pub(super) struct Material {
     pub fog: Fog,
     pub lighting: Option<super::super::Lighting>,
     pub cutoff: u8,
+    pub alpha_comparison: AlphaComparison,
     pub base: Layer,
     pub detail: Option<Layer>,
 }
@@ -454,6 +455,7 @@ impl Material {
                 _ => false,
             }
             && self.cutoff == previous.cutoff
+            && self.alpha_comparison == previous.alpha_comparison
             && match (&self.detail, &previous.detail) {
                 (Some(a), Some(b)) => a.matches(b),
                 (None, None) => true,
@@ -562,16 +564,22 @@ impl Material {
             z != 0 && get(D3DRS_ZWRITEENABLE)? != 0,
             factors,
         )?);
-        let cutoff = if get(D3DRS_ALPHATESTENABLE)? == 0 {
-            0
+        let (cutoff, alpha_comparison) = if get(D3DRS_ALPHATESTENABLE)? == 0 {
+            (0, AlphaComparison::Always)
         } else {
             let value = (get(D3DRS_ALPHAREF)? & 255) as u8;
-            match D3DCMPFUNC(get(D3DRS_ALPHAFUNC)? as i32) {
-                D3DCMP_GREATEREQUAL => value,
-                D3DCMP_GREATER if value < 255 => value + 1,
-                D3DCMP_ALWAYS => 0,
+            let comparison = match D3DCMPFUNC(get(D3DRS_ALPHAFUNC)? as i32) {
+                D3DCMP_NEVER => AlphaComparison::Never,
+                D3DCMP_LESS => AlphaComparison::Less,
+                D3DCMP_EQUAL => AlphaComparison::Equal,
+                D3DCMP_LESSEQUAL => AlphaComparison::LessEqual,
+                D3DCMP_GREATER => AlphaComparison::Greater,
+                D3DCMP_NOTEQUAL => AlphaComparison::NotEqual,
+                D3DCMP_GREATEREQUAL => AlphaComparison::GreaterEqual,
+                D3DCMP_ALWAYS => AlphaComparison::Always,
                 _ => return Err(invalid("unsupported alpha test")),
-            }
+            };
+            (value, comparison)
         };
         let fogged = get(D3DRS_FOGENABLE)? != 0;
         let secondary = input.channels.specular.is_some();
@@ -649,6 +657,7 @@ impl Material {
             camera,
             blend,
             cutoff,
+            alpha_comparison,
             base,
             detail,
             fog,

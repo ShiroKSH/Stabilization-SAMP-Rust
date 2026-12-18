@@ -193,6 +193,7 @@ enum Scene {
     Lights,
     TextureStages,
     Layers,
+    AlphaMasks,
     Matrices,
     LargeTexture,
     Depth,
@@ -219,6 +220,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::AlphaMasks => {
+            common::alpha_masks(&native, true);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Matrices => {
             common::texture_matrices(&native, false);
             common::read_back_buffer(&native).unwrap()
@@ -291,6 +296,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::Depth
                 | Scene::Perspective
                 | Scene::Layers
+                | Scene::AlphaMasks
                 | Scene::Matrices
                 | Scene::LargeTexture
         ) {
@@ -303,6 +309,9 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::Matrices) {
                 common::texture_matrices(&d, false);
                 ("texture_matrices", 3, 8)
+            } else if matches!(scene, Scene::AlphaMasks) {
+                common::alpha_masks(&d, true);
+                ("alpha_masks", 2, 32)
             } else if matches!(scene, Scene::LargeTexture) {
                 common::last_texel(&d, true);
                 ("large_texture", 3, 32)
@@ -448,6 +457,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Lights,
                 Scene::TextureStages,
                 Scene::Layers,
+                Scene::AlphaMasks,
                 Scene::Matrices,
                 Scene::LargeTexture,
                 Scene::Depth,

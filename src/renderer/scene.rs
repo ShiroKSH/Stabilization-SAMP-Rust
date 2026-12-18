@@ -218,6 +218,29 @@ fn same_texture(left: &Option<Texture>, right: &Option<Texture>) -> bool {
     }
 }
 
+/// Bits 0, 1 and 2 allow an alpha value below, equal to or above the reference.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum AlphaComparison {
+    Never = 0,
+    Less = 1,
+    Equal = 2,
+    LessEqual = 3,
+    Greater = 4,
+    NotEqual = 5,
+    #[default]
+    GreaterEqual = 6,
+    Always = 7,
+}
+impl AlphaComparison {
+    fn encode(self, reference: u8) -> u32 {
+        if self == Self::Always || (self == Self::GreaterEqual && reference == 0) {
+            return 0;
+        }
+        ((self as u32 + 1) << 8) | u32::from(reference)
+    }
+}
+
 #[derive(Clone)]
 pub struct Draw {
     pub mesh: Mesh,
@@ -229,6 +252,9 @@ pub struct Draw {
     pub world: Matrix,
     pub tint: [u8; 4],
     pub alpha_test: u8,
+    /// An explicit comparison uses the eight-bit D3D9 alpha test. None keeps
+    /// the original continuous cutoff used by the scene API and the C bridge.
+    pub alpha_comparison: Option<AlphaComparison>,
     pub blend: Blend,
     pub raster: RasterState,
     pub fog: Fog,
@@ -246,6 +272,7 @@ impl Draw {
             world: IDENTITY,
             tint: [255; 4],
             alpha_test: 0,
+            alpha_comparison: None,
             blend: Blend::Opaque,
             raster: Default::default(),
             fog: Fog::default(),
@@ -349,7 +376,7 @@ impl Bounds {
 pub(super) struct Instance {
     pub clip: Matrix,
     pub tint: [u8; 4],
-    pub cutoff: f32,
+    pub cutoff: u32,
     pub fog: Fog,
     pub light_base: u32,
     pub stage: TextureStage,
@@ -395,7 +422,9 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
         let value = keep.then_some(Instance {
             clip,
             tint: draw.tint,
-            cutoff: f32::from(draw.alpha_test) / 255.,
+            cutoff: draw
+                .alpha_comparison
+                .map_or(u32::from(draw.alpha_test), |op| op.encode(draw.alpha_test)),
             fog: draw.fog,
             light_base: 0,
             stage: draw.stage,

@@ -364,6 +364,7 @@ impl Packet {
         draw.fog = self.material.fog;
         draw.lighting = self.material.lighting.clone();
         draw.alpha_test = self.material.cutoff;
+        draw.alpha_comparison = Some(self.material.alpha_comparison);
         draw.texture = texture;
         draw.stage = self.material.base.stage;
         draw.uv1 = self.material.base.uv1;

@@ -842,6 +842,96 @@ pub fn last_texel(d: &IDirect3DDevice9, measure: bool) {
     }
 }
 
+pub fn alpha_masks(d: &IDirect3DDevice9, mixed: bool) {
+    use std::ptr::{null, null_mut};
+    use windows::Win32::Foundation::RECT;
+    let points = [[0f32, 0f32], [128., 0.], [128., 64.], [0., 64.]].map(|[x, y]| {
+        [
+            (x - 0.5).to_bits(),
+            (y - 0.5).to_bits(),
+            0.25f32.to_bits(),
+            1f32.to_bits(),
+            0x80ffffff,
+            (x / 32.).to_bits(),
+            0.5f32.to_bits(),
+        ]
+    });
+    let tests = [
+        D3DCMP_NEVER,
+        D3DCMP_LESS,
+        D3DCMP_EQUAL,
+        D3DCMP_LESSEQUAL,
+        D3DCMP_GREATER,
+        D3DCMP_NOTEQUAL,
+        D3DCMP_GREATEREQUAL,
+        D3DCMP_ALWAYS,
+    ];
+    let alpha = [
+        0u32, 1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 65, 123, 124, 125, 126, 127, 128, 129, 130,
+        131, 185, 196, 215, 223, 248, 251, 252, 253, 254, 255,
+    ];
+    // SAFETY: all samples of the 32x1 managed image and all four screen
+    // vertices are initialized before submitting the visible strips.
+    unsafe {
+        let mut slot = None;
+        d.CreateTexture(
+            32,
+            1,
+            1,
+            0,
+            D3DFMT_A8R8G8B8,
+            D3DPOOL_MANAGED,
+            &mut slot,
+            null_mut(),
+        )
+        .unwrap();
+        let texture = slot.unwrap();
+        let mut map = D3DLOCKED_RECT::default();
+        texture.LockRect(0, &mut map, null(), 0).unwrap();
+        assert!(!map.pBits.is_null() && map.Pitch >= 128);
+        for (i, a) in alpha.into_iter().enumerate() {
+            map.pBits
+                .cast::<u32>()
+                .add(i)
+                .write_unaligned(0x00ee9933 | (a << 24));
+        }
+        texture.UnlockRect(0).unwrap();
+        begin_native(d);
+        d.SetTexture(0, &texture).unwrap();
+        for state in [D3DTSS_COLORARG1, D3DTSS_ALPHAARG1] {
+            d.SetTextureStageState(0, state, D3DTA_TEXTURE).unwrap();
+        }
+        if mixed {
+            d.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE.0 as u32)
+                .unwrap();
+            d.SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE)
+                .unwrap();
+        }
+        d.SetRenderState(D3DRS_ALPHATESTENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        for (row, func) in tests.into_iter().enumerate() {
+            d.SetRenderState(D3DRS_ALPHAFUNC, func.0 as u32).unwrap();
+            let top = row as i32 * 8;
+            for (col, reference) in [0, 64, 127, 255].into_iter().enumerate() {
+                let left = col as i32 * 32;
+                d.SetScissorRect(&RECT {
+                    left,
+                    top,
+                    right: left + 32,
+                    bottom: top + 8,
+                })
+                .unwrap();
+                d.SetRenderState(D3DRS_ALPHAREF, reference).unwrap();
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, points.as_ptr().cast(), 28)
+                    .unwrap();
+            }
+        }
+        d.SetRenderState(D3DRS_ALPHATESTENABLE, 0).unwrap();
+        d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        d.EndScene().unwrap();
+    }
+}
+
 pub fn texture_matrices(d: &IDirect3DDevice9, screen: bool) {
     use std::ptr::{null, null_mut};
     use windows::Win32::Foundation::RECT;

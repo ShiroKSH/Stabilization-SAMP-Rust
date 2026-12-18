@@ -477,6 +477,7 @@ unsafe extern "C" fn submit(input: *const Snapshot) -> i32 {
                 world: item.world,
                 tint: item.tint,
                 alpha_test: item.alpha_test,
+                alpha_comparison: None,
                 blend,
                 raster: Default::default(),
                 fog: Default::default(),

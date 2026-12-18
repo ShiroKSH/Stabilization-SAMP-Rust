@@ -21,8 +21,9 @@ pub use assets::{Assets, Mesh, Texture};
 pub use pipeline::FixedBlend;
 use pipeline::Pipeline;
 pub use scene::{
-    Anisotropy, Blend, Cull, Draw, Fog, FogCurve, FogDepth, Frame, IDENTITY, Matrix, MipFilter,
-    RasterState, Sampling, TextureLayer, TextureStage, TextureTransform, Vertex, compose,
+    AlphaComparison, Anisotropy, Blend, Cull, Draw, Fog, FogCurve, FogDepth, Frame, IDENTITY,
+    Matrix, MipFilter, RasterState, Sampling, TextureLayer, TextureStage, TextureTransform, Vertex,
+    compose,
 };
 use scene::{Commands, Instance};
 use target::{Stream, Target};
@@ -82,7 +83,7 @@ impl Renderer {
     pub fn with_samples(driver: Driver, width: u32, height: u32, samples: u32) -> Result<Self> {
         let (assets, context) = Assets::create(driver)?;
         let target = Target::new(&assets.device, width, height, samples)?;
-        let pipeline = Pipeline::new(&assets.device)?;
+        let pipeline = Pipeline::new(&assets)?;
         let white = assets.texture(1, 1, &[[255; 4]])?;
         Ok(Self {
             assets,

@@ -1149,6 +1149,211 @@ fn hardware_ordinary_texture_matrices() {
     }
 }
 
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_alpha_masks() {
+    let host = hidden_window();
+    let pool = std::sync::Arc::new(Executor::new(7).unwrap());
+    for (mixed, replay) in [(false, false), (true, false), (true, true)] {
+        let native = common::device9(host.0).unwrap();
+        common::alpha_masks(&native, mixed);
+        let reference = read_back_buffer(&native).unwrap();
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, pool.clone()).unwrap();
+        let d = api.device();
+        common::alpha_masks(d, mixed);
+        assert_eq!(api.totals().accepted_draws, 32, "{:?}", api.last_error());
+        let actual = if replay {
+            let pixels = read_back_buffer(d).unwrap();
+            assert_eq!(api.totals().replayed_draws, 32);
+            api.close().unwrap();
+            pixels
+        } else {
+            unsafe {
+                d.Present(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    HWND::default(),
+                    std::ptr::null(),
+                )
+                .unwrap();
+            }
+            let t = api.totals();
+            assert_eq!(
+                (t.frames, t.uploads, t.native_frames),
+                (1, 2, 0),
+                "{:?}",
+                api.last_error()
+            );
+            finish_offscreen(&api).pixels().unwrap()
+        };
+        assert_eq!(actual.len(), 8192);
+        assert_eq!(reference.len(), 8192);
+        let mut errors = [0; 8];
+        let mut visible = [0; 8];
+        for (i, (a, b)) in actual.iter().zip(&reference).enumerate() {
+            let op = i / 1024;
+            visible[op] += usize::from(b[0] != 0);
+            if a != b {
+                if errors[op] == 0 {
+                    println!("op={op} x={} actual={a:?} reference={b:?}", i % 128);
+                }
+                errors[op] += 1;
+            }
+        }
+        println!(
+            "D3D9 alpha tests mixed={mixed} replay={replay} pixels={} visible={visible:?} errors={errors:?}",
+            actual.len()
+        );
+        for op in 0..4 {
+            assert_eq!(visible[op] + visible[7 - op], 1024);
+        }
+        assert_eq!(visible[0], 0);
+        assert!(visible[2] > 0);
+        assert_eq!(errors, [0; 8]);
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_alpha_ramp() {
+    use std::ptr::{null, null_mut};
+    let host = common::hidden_window_size(256, 256);
+    let native = common::device9_mode(host.0, [256, 256], D3DMULTISAMPLE_NONE).unwrap();
+    let fan = [[0f32, 0f32], [256., 0.], [256., 256.], [0., 256.]].map(|[x, y]| {
+        [
+            (x - 0.5).to_bits(),
+            (y - 0.5).to_bits(),
+            0.25f32.to_bits(),
+            1f32.to_bits(),
+            (x / 256.).to_bits(),
+            0.5f32.to_bits(),
+            (y / 256.).to_bits(),
+            0.5f32.to_bits(),
+        ]
+    });
+    // Sample all pairs of eight-bit alpha values. The one matching alpha
+    // reference records its value in red and the output alpha in the same pixel.
+    let draw = |d: &IDirect3DDevice9| unsafe {
+        let mut slot = None;
+        d.CreateTexture(
+            256,
+            1,
+            1,
+            0,
+            D3DFMT_A8R8G8B8,
+            D3DPOOL_MANAGED,
+            &mut slot,
+            null_mut(),
+        )
+        .unwrap();
+        let image = slot.unwrap();
+        let mut map = D3DLOCKED_RECT::default();
+        image.LockRect(0, &mut map, null(), 0).unwrap();
+        assert!(!map.pBits.is_null() && map.Pitch >= 1024);
+        for i in 0..256usize {
+            map.pBits
+                .cast::<u32>()
+                .add(i)
+                .write_unaligned((i as u32) << 24);
+        }
+        image.UnlockRect(0).unwrap();
+        begin_native(d);
+        d.SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX2).unwrap();
+        d.SetTexture(0, &image).unwrap();
+        d.SetTexture(1, &image).unwrap();
+        d.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR)
+            .unwrap();
+        d.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE)
+            .unwrap();
+        for (state, value) in [
+            (D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32),
+            (D3DTSS_COLORARG1, D3DTA_CURRENT),
+            (D3DTSS_ALPHAOP, D3DTOP_MODULATE.0 as u32),
+            (D3DTSS_ALPHAARG1, D3DTA_TEXTURE),
+            (D3DTSS_ALPHAARG2, D3DTA_CURRENT),
+        ] {
+            d.SetTextureStageState(1, state, value).unwrap();
+        }
+        d.SetRenderState(D3DRS_ALPHATESTENABLE, 1).unwrap();
+        d.SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_EQUAL.0 as u32)
+            .unwrap();
+        for value in 0..256u32 {
+            d.SetRenderState(D3DRS_TEXTUREFACTOR, 0xff00ff33 | value << 16)
+                .unwrap();
+            d.SetRenderState(D3DRS_ALPHAREF, value).unwrap();
+            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, fan.as_ptr().cast(), 32)
+                .unwrap();
+        }
+        d.EndScene().unwrap();
+    };
+    draw(&native);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 256, 256).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    draw(api.device());
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = api.totals();
+    assert_eq!(
+        (t.frames, t.accepted_draws, t.uploads),
+        (1, 256, 2),
+        "{:?}",
+        api.last_error()
+    );
+    let output = finish_offscreen(&api).pixels().unwrap();
+    assert_eq!(expected.len(), 65536);
+    assert_eq!(output.len(), expected.len());
+    assert!(expected.iter().all(|pixel| pixel[1] == 255));
+    let mismatches = output.iter().zip(&expected).filter(|(p, q)| p != q).count();
+    println!("alpha matrix pixels={} errors={mismatches}", expected.len());
+    assert_eq!(mismatches, 0);
+}
+
+#[test]
+fn warp_alpha_comparison_preserves_continuous_cutoff() {
+    use AlphaComparison::*;
+    let mut gpu = Renderer::new(Driver::Warp, 8, 2).unwrap();
+    let pool = Executor::new(0).unwrap();
+    let assets = gpu.assets();
+    let mut draw = Draw::new(quad(&assets));
+    draw.texture = Some(assets.texture(1, 1, &[[255, 0, 0, 1]]).unwrap());
+    draw.tint[3] = 128;
+    draw.alpha_test = 1;
+    let mut frame = Frame {
+        draws: vec![draw],
+        ..Default::default()
+    };
+    gpu.draw(&frame, &pool).unwrap();
+    assert_eq!(gpu.pixels().unwrap()[0][0], 0);
+    for (column, mode) in [
+        Never,
+        Less,
+        Equal,
+        LessEqual,
+        Greater,
+        NotEqual,
+        GreaterEqual,
+        Always,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut d = frame.draws[0].clone();
+        d.alpha_comparison = Some(mode);
+        d.raster.scissor = Some([column as u32, 0, column as u32 + 1, 2]);
+        frame.draws.push(d);
+    }
+    gpu.draw(&frame, &pool).unwrap();
+    let output = gpu.pixels().unwrap();
+    for (column, red) in [0, 0, 255, 255, 0, 0, 255, 255].into_iter().enumerate() {
+        assert_eq!(output[column][0], red);
+    }
+}
+
 fn check_late_camera(driver: Driver) {
     let mut gpu = Renderer::new(driver, 320, 160).unwrap();
     let pool = Executor::new(7).unwrap();

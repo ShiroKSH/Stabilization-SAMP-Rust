@@ -8,7 +8,7 @@ struct Input {
     float4 z : TRANSFORM2;
     float4 origin : TRANSFORM3;
     float4 tint : COLOR1;
-    float threshold : THRESHOLD;
+    uint threshold : THRESHOLD;
     uint4 fogColor : HAZE0;
     uint depthType : HAZE1;
     float2 curve : HAZE2;
@@ -24,7 +24,7 @@ struct Pixel {
     float4 color : COLOR0;
     float4 uv : TEXCOORD0;
     float2 divisor : TEXCOORD1;
-    nointerpolation float threshold : THRESHOLD;
+    nointerpolation uint threshold : THRESHOLD;
     nointerpolation uint4 fogColor : HAZE0;
     nointerpolation uint depthType : HAZE1;
     nointerpolation float2 curve : HAZE2;
@@ -217,7 +217,22 @@ float4 surface(Pixel p) : SV_Target {
     albedo = evaluate(p.detail, detailMap.Sample(detailSampler, p.uv.zw / p.divisor.y), albedo, p.color);
 #endif
     albedo.rgb = saturate(albedo.rgb + p.highlight);
-    clip(albedo.a - p.threshold);
+    if (p.threshold > 255) {
+        uint reference = p.threshold & 255;
+        uint allowed = (p.threshold >> 8) - 1;
+        float a = saturate(albedo.a);
+#ifdef NVIDIA_UNORM
+        // The fixed-function test uses the same quantization as the colour
+        // target. The low four bits repeat the observed rounding pattern.
+        uint value = (uint)(a * 256 - floor(a * 16) / 16 + 7.0 / 16);
+#else
+        uint value = (uint)round(a * 255);
+#endif
+        uint result = value < reference ? 1 : (value == reference ? 2 : 4);
+        if (!(allowed & result)) discard;
+    } else {
+        clip(albedo.a - float(p.threshold) / 255.0);
+    }
     if (p.depthType != 0) {
         float factor = p.fogTerm;
         if (p.depthType != 3) {
