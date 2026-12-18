@@ -335,7 +335,7 @@ mod tests {
         ];
         let start = std::sync::Barrier::new(3);
         let sizes = [65_537, 131_075, 262_151];
-        let coverage = engine.pool.telemetry();
+        let mut coverage = engine.pool.telemetry();
         let calls = 128u32;
         std::thread::scope(|scope| {
             for (id, size) in sizes.into_iter().enumerate() {

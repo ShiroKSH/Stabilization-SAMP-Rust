@@ -1,21 +1,36 @@
 //! One observation per contributor to a scheduled job. The counters are
 //! optional and updated by the publisher after every ticket is reclaimed.
-use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+};
 
 pub(crate) struct Coverage {
     allowed: usize,
-    singles: usize,
-    shared: Vec<usize>,
-    widths: Box<[AtomicU32]>,
+    groups: Box<[usize]>,
+    identity: bool,
+    bins: Box<[AtomicU32]>,
 }
 
-pub(crate) struct Sample {
+/// Independent baseline for the pool's physical core counters.
+pub struct Reader {
+    source: Arc<Coverage>,
+    last: Box<[u32]>,
+}
+
+/// Completed jobs since the previous read. A core contributes at most once
+/// per job, even when both SMT siblings took part in the calculation.
+pub struct Sample {
     pub jobs: u64,
     pub target: usize,
     pub widest: usize,
     pub full: u32,
     pub unknown: u32,
+    /// Participation counts ordered by the lowest allowed CPU of each core.
+    pub hits: Vec<u64>,
 }
 
 impl Coverage {
@@ -25,9 +40,8 @@ impl Coverage {
     }
 
     fn new(allowed: usize, cores: &[usize]) -> Self {
-        let mut singles = 0;
-        let mut shared = Vec::new();
         let mut available = allowed;
+        let mut groups = Vec::new();
         for &siblings in cores {
             let group = siblings & allowed;
             if group == 0 {
@@ -37,69 +51,114 @@ impl Coverage {
                 return Self::unavailable();
             }
             available &= !group;
-            if group.is_power_of_two() {
-                singles |= group;
-            } else {
-                shared.push(group);
-            }
+            groups.push(group);
         }
         if available != 0 {
             return Self::unavailable();
         }
-        let count = singles.count_ones() as usize + shared.len();
+        groups.sort_by_key(|mask| mask.trailing_zeros());
+        let identity = groups.iter().enumerate().all(|(i, &g)| g == 1usize << i);
+        let n = groups.len();
+        // One atomic increment per job for up to eight cores, regardless of how
+        // many participated. Bound memory on wider machines with separate totals.
+        let bins = if n <= 8 { 1 << n } else { 1 + 2 * n };
         Self {
             allowed,
-            singles,
-            shared,
-            widths: (0..=count).map(|_| AtomicU32::new(0)).collect(),
+            groups: groups.into_boxed_slice(),
+            identity,
+            bins: (0..bins).map(|_| AtomicU32::new(0)).collect(),
         }
     }
 
     fn unavailable() -> Self {
-        Self {
-            allowed: 0,
-            singles: 0,
-            shared: Vec::new(),
-            widths: Box::new([AtomicU32::new(0)]),
-        }
+        Self::new(0, &[])
     }
 
     pub fn record(&self, mask: usize) {
-        // Bucket zero means Windows did not identify every participating
-        // processor within the original affinity and physical core mapping.
-        let width = if mask & !self.allowed != 0 {
+        let bits = if mask & !self.allowed != 0 {
             0
+        } else if self.identity {
+            mask
         } else {
-            (self.singles & mask).count_ones() as usize
-                + self
-                    .shared
-                    .iter()
-                    .filter(|&&group| mask & group != 0)
-                    .count()
+            self.groups
+                .iter()
+                .enumerate()
+                .fold(0usize, |bits, (i, &group)| {
+                    bits | (usize::from(group & mask != 0) << i)
+                })
         };
-        self.widths[width].fetch_add(1, Relaxed);
+        let n = self.groups.len();
+        if n <= 8 {
+            self.bins[bits].fetch_add(1, Relaxed);
+        } else {
+            self.bins[bits.count_ones() as usize].fetch_add(1, Relaxed);
+            let mut active = bits;
+            while active != 0 {
+                self.bins[n + 1 + active.trailing_zeros() as usize].fetch_add(1, Relaxed);
+                active &= active - 1;
+            }
+        }
     }
 
-    pub fn sample(&self) -> Sample {
-        let unknown = self.widths[0].swap(0, Relaxed);
+    pub fn reader(self: &Arc<Self>) -> Reader {
+        Reader {
+            source: self.clone(),
+            last: self.bins.iter().map(|b| b.load(Relaxed)).collect(),
+        }
+    }
+}
+
+impl Reader {
+    /// Advances this reader only. On machines with more than eight physical
+    /// cores a job crossing the boundary may update its width and its per-core
+    /// counts in adjacent intervals. Read regularly before a bin wraps twice.
+    pub fn sample(&mut self) -> Sample {
+        let n = self.source.groups.len();
         let mut result = Sample {
-            jobs: u64::from(unknown),
-            target: self.widths.len() - 1,
+            target: n,
+            jobs: 0,
             widest: 0,
             full: 0,
-            unknown,
+            unknown: 0,
+            hits: vec![0; n],
         };
-        for (width, bucket) in self.widths.iter().enumerate().skip(1) {
-            let jobs = bucket.swap(0, Relaxed);
-            if jobs > 0 {
-                result.jobs += u64::from(jobs);
-                result.widest = width;
-                if width == result.target {
-                    result.full = jobs;
+        for (i, (bin, before)) in self.source.bins.iter().zip(&mut self.last).enumerate() {
+            let current = bin.load(Relaxed);
+            let count = current.wrapping_sub(*before);
+            *before = current;
+            if count == 0 {
+                continue;
+            }
+            let width = if n <= 8 {
+                for (id, hits) in result.hits.iter_mut().enumerate() {
+                    if i & (1 << id) != 0 {
+                        *hits += u64::from(count);
+                    }
+                }
+                i.count_ones() as usize
+            } else if i > n {
+                result.hits[i - n - 1] = u64::from(count);
+                continue;
+            } else {
+                i
+            };
+            result.jobs += u64::from(count);
+            if width == 0 {
+                result.unknown = count;
+            } else {
+                result.widest = result.widest.max(width);
+                if width == n {
+                    result.full = count;
                 }
             }
         }
         result
+    }
+}
+
+impl Sample {
+    pub fn active(&self) -> usize {
+        self.hits.iter().filter(|&&hits| hits != 0).count()
     }
 }
 
@@ -109,26 +168,37 @@ impl fmt::Display for Sample {
         if self.target == 0 {
             return write!(
                 f,
-                " pool_target_cores=na widest_job_cores=na all_core_jobs=na"
+                " pool_target_cores=na widest_job_cores=na all_core_jobs=na pool_active_cores=na pool_core_jobs=na"
             );
         }
         write!(
             f,
-            " pool_target_cores={} widest_job_cores={} all_core_jobs={}",
-            self.target, self.widest, self.full
-        )
+            " pool_target_cores={} widest_job_cores={} all_core_jobs={} pool_active_cores={} pool_core_jobs=",
+            self.target,
+            self.widest,
+            self.full,
+            self.active()
+        )?;
+        for (i, count) in self.hits.iter().enumerate() {
+            if i != 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{count}")?;
+        }
+        Ok(())
     }
 }
 
 #[test]
 fn jobs_require_distinct_physical_cores_in_the_same_batch() {
-    let c = Coverage::new(0b110_1111, &[3, 12, 48, 192]);
+    let c = Arc::new(Coverage::new(0b110_1111, &[192, 3, 48, 12]));
+    let mut log = c.reader();
     c.record(3);
     c.record(12);
     c.record(96);
     assert_eq!(
-        c.sample().to_string(),
-        "pool_jobs=3 pool_unmapped=0 pool_target_cores=4 widest_job_cores=2 all_core_jobs=0"
+        log.sample().to_string(),
+        "pool_jobs=3 pool_unmapped=0 pool_target_cores=4 widest_job_cores=2 all_core_jobs=0 pool_active_cores=4 pool_core_jobs=1,1,1,1"
     );
     c.record(0b110_0101);
     c.record(0b010_1111);
@@ -136,20 +206,61 @@ fn jobs_require_distinct_physical_cores_in_the_same_batch() {
     c.record(16);
     c.record(0);
     assert_eq!(
-        c.sample().to_string(),
-        "pool_jobs=5 pool_unmapped=2 pool_target_cores=4 widest_job_cores=4 all_core_jobs=2"
+        log.sample().to_string(),
+        "pool_jobs=5 pool_unmapped=2 pool_target_cores=4 widest_job_cores=4 all_core_jobs=2 pool_active_cores=4 pool_core_jobs=3,3,3,2"
     );
-    assert_eq!(c.sample().jobs, 0);
+    assert_eq!(log.sample().jobs, 0);
 }
 
 #[test]
 fn incomplete_or_overlapping_topology_cannot_report_success() {
     for groups in [vec![], vec![1, 2], vec![3, 6, 8]] {
-        let c = Coverage::new(15, &groups);
+        let c = Arc::new(Coverage::new(15, &groups));
+        let mut log = c.reader();
         c.record(15);
         assert_eq!(
-            c.sample().to_string(),
-            "pool_jobs=1 pool_unmapped=1 pool_target_cores=na widest_job_cores=na all_core_jobs=na"
+            log.sample().to_string(),
+            "pool_jobs=1 pool_unmapped=1 pool_target_cores=na widest_job_cores=na all_core_jobs=na pool_active_cores=na pool_core_jobs=na"
         );
     }
+}
+
+#[test]
+fn log_and_display_sample_independently_across_wraps() {
+    let c = Arc::new(Coverage::new(255, &[1, 2, 4, 8, 16, 32, 64, 128]));
+    c.bins[255].store(u32::MAX - 1, Relaxed);
+    let mut log = c.reader();
+    c.record(1);
+    c.record(255);
+    let mut hud = c.reader();
+    c.record(255);
+    c.record(128);
+    assert_eq!(hud.sample().hits, [1, 1, 1, 1, 1, 1, 1, 2]);
+    assert_eq!(hud.sample().active(), 0);
+    c.record(128);
+    let report = log.sample();
+    assert_eq!((report.jobs, report.full, report.active()), (5, 2, 8));
+    assert_eq!(report.hits, [3, 2, 2, 2, 2, 2, 2, 4]);
+    assert_eq!(hud.sample().hits, [0, 0, 0, 0, 0, 0, 0, 1]);
+}
+
+#[test]
+fn wide_topology_has_bounded_storage_and_independent_totals() {
+    let groups: Vec<_> = (0..usize::BITS).rev().map(|i| 1usize << i).collect();
+    let c = Arc::new(Coverage::new(usize::MAX, &groups));
+    assert_eq!(c.bins.len(), 1 + groups.len() * 2);
+    let mut log = c.reader();
+    c.record(usize::MAX);
+    c.record(1);
+    c.record(groups[0]);
+    c.record(0);
+    let report = log.sample();
+    assert_eq!((report.jobs, report.full, report.unknown), (4, 1, 1));
+    assert_eq!(
+        (report.active(), report.widest),
+        (groups.len(), groups.len())
+    );
+    assert_eq!((report.hits[0], report.hits[groups.len() - 1]), (2, 2));
+    assert_eq!(report.hits.iter().sum::<u64>(), groups.len() as u64 + 2);
+    assert_eq!(log.sample().active(), 0);
 }

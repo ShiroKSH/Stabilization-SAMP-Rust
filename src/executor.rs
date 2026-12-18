@@ -226,8 +226,7 @@ impl Team {
 pub struct Executor {
     team: Arc<Team>,
     threads: Vec<JoinHandle<()>>,
-    #[cfg(any(test, target_arch = "x86"))]
-    telemetry: std::sync::OnceLock<crate::counters::cores::Coverage>,
+    telemetry: std::sync::OnceLock<Arc<crate::counters::cores::Coverage>>,
 }
 impl Executor {
     pub fn new(helpers: u32) -> io::Result<Self> {
@@ -241,7 +240,6 @@ impl Executor {
         let mut pool = Self {
             team,
             threads: Vec::with_capacity(helpers),
-            #[cfg(any(test, target_arch = "x86"))]
             telemetry: Default::default(),
         };
         for lane in 0..helpers {
@@ -258,10 +256,12 @@ impl Executor {
         1 + self.threads.len()
     }
 
-    #[cfg(any(test, target_arch = "x86"))]
-    pub(crate) fn telemetry(&self) -> &crate::counters::cores::Coverage {
+    /// Start a reader at the current counters. The first call enables
+    /// per-job observations for the remaining lifetime of this pool.
+    pub fn telemetry(&self) -> crate::counters::cores::Reader {
         self.telemetry
-            .get_or_init(crate::counters::cores::Coverage::discover)
+            .get_or_init(|| Arc::new(crate::counters::cores::Coverage::discover()))
+            .reader()
     }
 
     #[cfg(any(test, target_arch = "x86"))]
@@ -352,7 +352,6 @@ impl Executor {
         self.team.reclaim(slot, requested);
         self.team.entries[slot].store(ptr::null_mut(), Release);
         let cpu_mask = batch.processors.load(Acquire);
-        #[cfg(any(test, target_arch = "x86"))]
         if let Some(coverage) = self.telemetry.get() {
             coverage.record(cpu_mask);
         }

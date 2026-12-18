@@ -11,6 +11,7 @@ pub struct Settings {
     pub burst_batch: usize,
     pub log_seconds: u32,
     pub windowed_d3d9: bool,
+    pub hud: bool,
     pub adaptive_filtering: bool,
     pub occlusion: Occlusion,
     pub hbao: u32,
@@ -30,6 +31,7 @@ impl Default for Settings {
             burst_batch: 8192,
             log_seconds: 5,
             windowed_d3d9: false,
+            hud: false,
             adaptive_filtering: false,
             occlusion: Occlusion::Auto,
             hbao: 0,
@@ -85,6 +87,7 @@ impl Settings {
                 }
                 "logseconds" if n <= 600 => result.log_seconds = n,
                 "windowedd3d9" if n <= 1 => result.windowed_d3d9 = n == 1,
+                "hud" if n <= 1 => result.hud = n == 1,
                 "adaptivefiltering" if n <= 1 => result.adaptive_filtering = n == 1,
                 "hiz" if n == 0 => result.occlusion = Occlusion::Off,
                 "hiz" if n == 1 => result.occlusion = Occlusion::Auto,
@@ -111,6 +114,8 @@ fn factory_settings_and_bounds() {
             .unwrap();
     assert!(!v.enabled && !v.expand && v.threads == 4);
     assert!(!v.windowed_d3d9);
+    assert!(!v.hud);
+    assert!(Settings::parse("[Runtime]\nHUD=1").unwrap().hud);
     assert!(!v.adaptive_filtering);
     assert_eq!(v.occlusion, Occlusion::Auto);
     assert_eq!(v.hbao, 0);
@@ -173,6 +178,7 @@ fn factory_settings_and_bounds() {
     );
     for line in [
         "WindowedD3D9=2",
+        "Hud=2",
         "AdaptiveFiltering=2",
         "HiZ=2",
         "HBAO=101",

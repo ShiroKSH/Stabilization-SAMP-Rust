@@ -274,7 +274,7 @@ fn transforms_and_sampling_cost() {
     use std::time::{Duration, Instant};
     let pool = Executor::new(7).unwrap();
     let workers = pool.worker_ids();
-    let coverage = pool.telemetry();
+    let mut coverage = pool.telemetry();
     let counters = super::Counters::default();
     let matrix = Axes::new([
         [0.5, 0.1, 0.6],

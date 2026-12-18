@@ -7,6 +7,8 @@ pub mod d3d9;
 pub mod device9;
 mod display;
 mod horizon;
+#[cfg(target_arch = "x86")]
+mod hud;
 mod lighting;
 mod motion;
 pub use lighting::Lighting;

@@ -1,6 +1,7 @@
-//! Observe an existing foreground WM_INPUT route in the pinned game module.
+//! Observe foreground relative motion and the optional HUD key in the pinned game module.
 //! Never register devices or consume messages on behalf of the application.
 use super::{Motion, Mouse};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
@@ -8,17 +9,31 @@ use windows_sys::Win32::UI::Input::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-static ROUTE: Mutex<Option<(usize, Weak<Motion>)>> = Mutex::new(None);
+struct Route {
+    window: usize,
+    mouse: Weak<Motion>,
+    hud: Weak<AtomicBool>,
+}
+
+static ROUTE: Mutex<Option<Route>> = Mutex::new(None);
 
 pub(crate) fn attached() -> bool {
     ROUTE.lock().is_ok_and(|route| {
         route
             .as_ref()
-            .is_some_and(|(_, source)| source.strong_count() > 0)
+            .is_some_and(|source| source.mouse.strong_count() > 0)
     })
 }
 
-pub(crate) fn listen(window: usize, mouse: &Mouse) -> bool {
+pub(crate) fn hud_requested() -> Option<bool> {
+    let route = ROUTE.lock().ok()?;
+    Some(route.as_ref()?.hud.upgrade()?.load(Relaxed))
+}
+
+pub(crate) fn listen(window: usize, mouse: Option<&Mouse>, hud: Option<&Arc<AtomicBool>>) -> bool {
+    if mouse.is_none() && hud.is_none() {
+        return false;
+    }
     let hwnd = window as HWND;
     let mut process = 0;
     // SAFETY: this is called only from the supported host's window thread.
@@ -35,7 +50,11 @@ pub(crate) fn listen(window: usize, mouse: &Mouse) -> bool {
         if route.is_some() {
             return false;
         }
-        *route = Some((window, Arc::downgrade(&mouse.0)));
+        *route = Some(Route {
+            window,
+            mouse: mouse.map(|m| Arc::downgrade(&m.0)).unwrap_or_default(),
+            hud: hud.map(Arc::downgrade).unwrap_or_default(),
+        });
         drop(route);
         if SetWindowSubclass(hwnd, Some(receive), 1, 0) == 0 {
             if let Ok(mut route) = ROUTE.lock() {
@@ -96,6 +115,12 @@ fn read(mouse: &Mouse, lparam: LPARAM) {
     }
 }
 
+fn hud_key(msg: u32, key: WPARAM, flags: LPARAM) -> bool {
+    // Bit 30 is set for repeated key-down messages.
+    const F12: WPARAM = 0x7b;
+    msg == WM_KEYDOWN && key == F12 && (flags & (1 << 30)) == 0
+}
+
 unsafe extern "system" fn receive(
     hwnd: HWND,
     msg: u32,
@@ -104,27 +129,43 @@ unsafe extern "system" fn receive(
     id: usize,
     _: usize,
 ) -> LRESULT {
-    if matches!(
-        msg,
-        WM_INPUT | WM_KILLFOCUS | WM_SETFOCUS | WM_CANCELMODE | WM_NCDESTROY
-    ) {
-        let mouse = ROUTE.lock().ok().and_then(|mut slot| {
-            let (window, reader) = slot.as_ref()?;
-            if *window != hwnd.addr() {
-                return None;
-            }
-            let mouse = reader.upgrade().map(Mouse);
-            if msg == WM_NCDESTROY || mouse.is_none() {
-                *slot = None;
-            }
-            mouse
-        });
-        if msg == WM_NCDESTROY || mouse.is_none() {
+    let toggle = hud_key(msg, w, l);
+    if toggle
+        || matches!(
+            msg,
+            WM_INPUT | WM_KILLFOCUS | WM_SETFOCUS | WM_CANCELMODE | WM_NCDESTROY
+        )
+    {
+        let mut remove = msg == WM_NCDESTROY;
+        let (mouse, hud) = ROUTE
+            .lock()
+            .ok()
+            .and_then(|mut slot| {
+                let route = slot.as_ref()?;
+                if route.window != hwnd.addr() {
+                    return None;
+                }
+                let mouse = route.mouse.upgrade().map(Mouse);
+                let hud = toggle.then(|| route.hud.upgrade()).flatten();
+                remove |= mouse.is_none() && route.hud.strong_count() == 0;
+                if remove {
+                    *slot = None;
+                }
+                Some((mouse, hud))
+            })
+            .unwrap_or_default();
+        if remove {
             unsafe {
                 RemoveWindowSubclass(hwnd, Some(receive), id);
             }
         }
-        if let Some(mouse) = mouse {
+        if toggle {
+            if let Some(visible) = hud
+                && unsafe { GetForegroundWindow() } == hwnd
+            {
+                visible.fetch_xor(true, Relaxed);
+            }
+        } else if let Some(mouse) = mouse {
             if msg != WM_INPUT
                 || w != RIM_INPUT as usize
                 || unsafe { GetForegroundWindow() } != hwnd
@@ -138,6 +179,15 @@ unsafe extern "system" fn receive(
     // SAFETY: all messages, including foreground input cleanup, follow the
     // original window procedure. No lock is held across this call.
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
+#[test]
+fn hud_key_only_accepts_first_f12_press() {
+    assert!(hud_key(WM_KEYDOWN, 0x7b, 1));
+    assert!(!hud_key(WM_KEYDOWN, 0x7b, (1 << 30) | 1));
+    assert!(!hud_key(WM_KEYDOWN, 0x7a, 1));
+    assert!(!hud_key(WM_KEYUP, 0x7b, 1));
+    assert!(!hud_key(WM_INPUT, 0x7b, 1));
 }
 
 #[test]

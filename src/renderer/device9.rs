@@ -217,6 +217,15 @@ impl Adapter {
         pool: Arc<Executor>,
         options: WindowOptions,
     ) -> Result<Self> {
+        Self::windowed_setup(native, pool, options, |_, _| {})
+    }
+
+    pub(crate) fn windowed_setup(
+        native: &IDirect3DDevice9,
+        pool: Arc<Executor>,
+        options: WindowOptions,
+        configure: impl FnOnce(&mut Renderer, &Executor),
+    ) -> Result<Self> {
         let p = Self::presentation(native)?;
         let samples = state::samples(p.MultiSampleType, p.MultiSampleQuality)?;
         let mut gpu = Renderer::create(
@@ -233,6 +242,7 @@ impl Adapter {
             p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
             true,
         )?;
+        configure(&mut gpu, &pool);
         let adapter = Self::wrap(native, gpu, pool, p.hDeviceWindow)?;
         if options.adaptive_filtering {
             adapter.adaptive_filtering(true)?;

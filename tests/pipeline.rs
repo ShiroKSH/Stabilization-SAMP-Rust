@@ -205,6 +205,7 @@ fn sustained_producer_load() {
     const N: usize = 262144;
     let layout = Layout::discover(false, 8).unwrap();
     let pool = Executor::new(layout.helpers()).unwrap();
+    let mut coverage = pool.telemetry();
     let matrix = Axes::new([
         [0.5, 0.25, 1.],
         [-1., 0.5, 0.],
@@ -247,6 +248,7 @@ fn sustained_producer_load() {
                 .collect::<Vec<_>>();
             // Warm-up and output comparisons are outside the measured interval.
             start.wait();
+            coverage.sample();
             let activity = pool.activity();
             let mut clock = ProcessMeter::start();
             let begin = Instant::now();
@@ -289,12 +291,23 @@ fn sustained_producer_load() {
             .map(|(end, begin)| end.items - begin.items)
             .sum();
         assert_eq!(contributed, accounted);
+        let jobs = coverage.sample();
+        if parallel && pool.lanes() > 1 {
+            assert_eq!(jobs.jobs, count / N as u64);
+            assert!(
+                jobs.hits
+                    .iter()
+                    .all(|&n| n <= jobs.jobs && n >= u64::from(jobs.full))
+            );
+        } else {
+            assert_eq!((jobs.jobs, jobs.active()), (0, 0));
+        }
         if !parallel {
             assert_eq!(contributed, 0);
         }
         let rate = count as f64 / elapsed.as_secs_f64() * 1e-6;
         println!(
-            "sustained sources=3 parallel={parallel} n={N} elapsed_ms={} mvec_s={rate:.1} process_cores={cores:.2} helper_cores={occupied:.2} mask={mask:08X} offloaded_pct={share:?} {helpers}",
+            "sustained sources=3 parallel={parallel} n={N} elapsed_ms={} mvec_s={rate:.1} process_cores={cores:.2} helper_cores={occupied:.2} mask={mask:08X} offloaded_pct={share:?} {jobs} {helpers}",
             elapsed.as_millis()
         );
     }

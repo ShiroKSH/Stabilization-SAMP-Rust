@@ -13,7 +13,7 @@ use std::ptr::null_mut;
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{
-        AtomicPtr, AtomicU32, AtomicUsize,
+        AtomicBool, AtomicPtr, AtomicU32, AtomicUsize,
         Ordering::{AcqRel, Acquire, Release},
     },
 };
@@ -36,6 +36,7 @@ struct Plan {
     options: WindowOptions,
     late_mouse: u32,
     camera_hz: u32,
+    hud: bool,
 }
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -147,9 +148,16 @@ pub(crate) fn status() -> String {
             } else {
                 "unavailable"
             };
+            let hud = match raw::hud_requested() {
+                _ if s.stopped => "off",
+                Some(true) => "on",
+                Some(false) => "hidden",
+                None if PLAN.get().is_some_and(|p| p.hud) => "unavailable",
+                None => "off",
+            };
             let t = s.totals;
             format!(
-                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} indices_total={} helper_indices_total={} index_mask={:08X} index_peak={} quads_total={} helper_quads_total={} quad_mask={:08X} quad_peak={} reused_quads_total={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} retries_total={} last_native={}",
+                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} indices_total={} helper_indices_total={} index_mask={:08X} index_peak={} quads_total={} helper_quads_total={} quad_mask={:08X} quad_peak={} reused_quads_total={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} hud={hud} retries_total={} last_native={}",
                 s.resets,
                 s.reset_errors,
                 t.frames,
@@ -204,7 +212,13 @@ fn window() -> Option<(usize, u32)> {
         (thread != 0 && process == GetCurrentProcessId()).then_some((hwnd, thread))
     }
 }
-pub(crate) fn arm(table: usize, options: WindowOptions, late_mouse: u32, camera_hz: u32) {
+pub(crate) fn arm(
+    table: usize,
+    options: WindowOptions,
+    late_mouse: u32,
+    camera_hz: u32,
+    hud: bool,
+) {
     let Some((window, owner)) = window() else {
         set(Status::Info("no_window"));
         return;
@@ -216,6 +230,7 @@ pub(crate) fn arm(table: usize, options: WindowOptions, late_mouse: u32, camera_
             options,
             late_mouse,
             camera_hz,
+            hud,
         })
         .is_ok()
     {
@@ -267,6 +282,7 @@ unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
     let mouse = (plan.late_mouse != 0)
         .then(|| Mouse::with_refresh(plan.late_mouse, plan.camera_hz).ok())
         .flatten();
+    let hud = plan.hud.then(|| Arc::new(AtomicBool::new(true)));
     let outcome = unsafe {
         connect(
             slot,
@@ -274,13 +290,16 @@ unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
             runtime.pool.clone(),
             plan.options,
             mouse.as_ref(),
+            hud.as_ref(),
             same,
         )
     };
     if outcome.is_ok()
-        && let Some(input) = mouse
+        && (mouse.is_some() || hud.is_some())
+        && !raw::listen(plan.window, mouse.as_ref(), hud.as_ref())
+        && let Some(switch) = hud
     {
-        raw::listen(plan.window, &input);
+        switch.store(false, Release);
     }
     set(match outcome {
         Ok(report) => Status::Running(report),
@@ -365,6 +384,7 @@ unsafe fn connect(
     pool: Arc<Executor>,
     options: WindowOptions,
     mouse: Option<&Mouse>,
+    hud: Option<&Arc<AtomicBool>>,
     same: impl FnOnce() -> bool,
 ) -> Result<Weak<Metrics>, &'static str> {
     let raw = slot.load(Acquire);
@@ -399,8 +419,12 @@ unsafe fn connect(
         return Err("renderer_busy");
     }
     let report = Arc::downgrade(&metrics);
-    let adapter = Adapter::windowed_with_options(&native, pool, options)
-        .map_err(|_| "unsupported_display")?;
+    let adapter = Adapter::windowed_setup(&native, pool, options, |renderer, executor| {
+        if let Some(visible) = hud {
+            renderer.enable_hud(executor, visible);
+        }
+    })
+    .map_err(|_| "unsupported_display")?;
     if let Some(mouse) = mouse {
         adapter
             .track_mouse(Some(mouse.clone()))
@@ -422,7 +446,7 @@ unsafe fn connect(
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../examples/common/mod.rs"]
-mod fixture;
+pub(crate) mod fixture;
 
 #[test]
 fn stops_paying_for_unsupported_scenes() {
@@ -553,6 +577,7 @@ fn hardware_owner_thread_transfer() {
                 pool.clone(),
                 WindowOptions::default(),
                 None,
+                None,
                 || true
             )
             .unwrap_err(),
@@ -565,6 +590,7 @@ fn hardware_owner_thread_transfer() {
                 window,
                 pool.clone(),
                 WindowOptions::default(),
+                None,
                 None,
                 || false
             )
@@ -579,13 +605,36 @@ fn hardware_owner_thread_transfer() {
             ..Default::default()
         };
         let mouse = Mouse::new(500).unwrap();
-        let info = connect(&slot, window, pool.clone(), options, Some(&mouse), || true).unwrap();
-        assert!(raw::listen(window, &mouse));
+        let hud = Arc::new(AtomicBool::new(true));
+        let info = connect(
+            &slot,
+            window,
+            pool.clone(),
+            options,
+            Some(&mouse),
+            Some(&hud),
+            || true,
+        )
+        .unwrap();
+        assert!(raw::listen(window, Some(&mouse), Some(&hud)));
         assert!(raw::attached());
         set(Status::Running(info.clone()));
+        assert!(status().contains("hud=on "));
+        hud.store(false, Release);
+        assert!(status().contains("hud=hidden "));
+        hud.store(true, Release);
         assert_ne!(slot.load(Acquire), ptr);
         assert_eq!(
-            connect(&slot, window, pool, WindowOptions::default(), None, || true).unwrap_err(),
+            connect(
+                &slot,
+                window,
+                pool,
+                WindowOptions::default(),
+                None,
+                None,
+                || true
+            )
+            .unwrap_err(),
             "nonstandard_device"
         );
         let d = IDirect3DDevice9::from_raw(slot.swap(null_mut(), AcqRel));

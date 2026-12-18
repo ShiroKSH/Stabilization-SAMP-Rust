@@ -243,6 +243,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
             },
             settings.late_mouse,
             settings.camera_hz,
+            settings.hud,
         );
     }
     write_line(

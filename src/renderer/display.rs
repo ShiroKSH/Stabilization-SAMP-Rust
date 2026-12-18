@@ -9,6 +9,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 pub(super) struct Display {
     chain: IDXGISwapChain1,
     interval: u32,
+    #[cfg(target_arch = "x86")]
+    hud: Option<super::hud::Hud>,
 }
 impl Display {
     pub fn resize(&self, width: u32, height: u32) -> Result<()> {
@@ -89,20 +91,48 @@ impl Renderer {
         self.display = Some(Display {
             chain,
             interval: u32::from(vsync),
+            #[cfg(target_arch = "x86")]
+            hud: None,
         });
         Ok(())
     }
 
-    pub fn present(&mut self) -> Result<()> {
+    #[cfg(target_arch = "x86")]
+    pub(crate) fn enable_hud(
+        &mut self,
+        pool: &crate::executor::Executor,
+        visible: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        if let Some(display) = &mut self.display {
+            display.hud = Some(super::hud::Hud::new(pool.telemetry(), visible.clone()));
+        }
+    }
+
+    fn window_image(&mut self) -> Result<ID3D11Texture2D> {
+        #[cfg(target_arch = "x86")]
+        let size = self.size();
         let display = self
             .display
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| invalid("no window attached"))?;
         // SAFETY: identical formats and extents. Copy on the same context that drew
         // the frame. The temporary back buffer is dropped before the next resize.
         unsafe {
             let dst: ID3D11Texture2D = display.chain.GetBuffer(0)?;
             self.context.CopyResource(&dst, &self.target.color);
+            #[cfg(target_arch = "x86")]
+            if let Some(hud) = &mut display.hud {
+                hud.draw(&self.assets.device, &self.context, &dst, size);
+            }
+            Ok(dst)
+        }
+    }
+
+    pub fn present(&mut self) -> Result<()> {
+        self.window_image()?;
+        let display = self.display.as_ref().unwrap();
+        // SAFETY: window_image validated the display and released the buffer.
+        unsafe {
             display
                 .chain
                 .Present(display.interval, DXGI_PRESENT(0))
@@ -118,4 +148,57 @@ impl Renderer {
             }
         }
     }
+}
+
+#[cfg(all(test, target_arch = "x86"))]
+#[test]
+#[ignore = "requires a desktop and a native D3D11 swap chain"]
+fn hardware_hud_is_only_on_the_display() {
+    use super::{Driver, Frame, Target};
+    use crate::{executor::Executor, game_device::fixture::hidden_window_size};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+    let host = hidden_window_size(800, 600);
+    let pool = Executor::new(2).unwrap();
+    let mut gpu = Renderer::with_samples(Driver::Hardware, 800, 600, 2).unwrap();
+    gpu.attach_display(host.0, false, true).unwrap();
+    let visible = Arc::new(AtomicBool::new(true));
+    gpu.enable_hud(&pool, &visible);
+    for [w, h] in [[800, 600], [640, 400], [1920, 1080]] {
+        gpu.resize(w, h).unwrap();
+        gpu.draw(
+            &Frame {
+                clear: [1., 0., 0., 1.],
+                ..Default::default()
+            },
+            &pool,
+        )
+        .unwrap();
+        let mut output = Target::new(&gpu.assets.device, w, h, 1, false).unwrap();
+        let mut read = |enabled| {
+            visible.store(enabled, Relaxed);
+            let image = gpu.window_image().unwrap();
+            // SAFETY: both resources belong to this device and match the window.
+            unsafe {
+                gpu.context.CopyResource(&output.color, &image);
+            }
+            output.pixels(&gpu.assets.device, &gpu.context).unwrap()
+        };
+        let frame = read(true);
+        assert!(read(true) == frame);
+        let hidden = read(false);
+        assert!(hidden.iter().all(|&p| p == [255, 0, 0, 255]));
+        let expected = 202 * 30 * h.div_ceil(540).pow(2);
+        let changed = frame.iter().zip(&hidden).filter(|(a, b)| a != b).count();
+        assert_eq!(changed as u32, expected);
+        visible.store(true, Relaxed);
+        gpu.present().unwrap();
+        assert!(gpu.pixels().unwrap() == hidden);
+        println!(
+            "display hud width={w} height={h} overlay={changed} scene_differences=0 hidden_differences=0"
+        );
+    }
+    gpu.detach_window();
 }
