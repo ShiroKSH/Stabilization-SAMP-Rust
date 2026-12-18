@@ -1,12 +1,9 @@
-use super::super::{
-    Instance, Target, invalid, output,
-    pipeline::{bytes, compile},
-};
+use super::super::{Instance, Target, compiler::INSTANCE_WORDS as WORDS, invalid, output};
 use super::Tile;
-use windows::Win32::Graphics::Direct3D::{D3D11_SRV_DIMENSION_BUFFER, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_BUFFER;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Result, s};
+use windows::core::Result;
 
 struct Level {
     width: u32,
@@ -110,7 +107,7 @@ impl Output {
     }
 }
 
-const WORDS: u32 = (size_of::<Instance>() / 4) as u32;
+const _: () = assert!(size_of::<Instance>() == WORDS as usize * 4);
 pub(super) struct Buffers {
     source: ID3D11Buffer,
     instances: ID3D11ShaderResourceView,
@@ -308,20 +305,13 @@ pub(super) struct Kernels {
 }
 impl Kernels {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
-        let depth = include_str!("../depth_reduce.hlsl");
-        let ms = format!("#define MULTISAMPLED 1\n{depth}");
-        let cull = format!(
-            "#define INSTANCE_WORDS {WORDS}\n{}",
-            include_str!("../occlusion.hlsl")
-        );
-        let shader = |code: ID3DBlob| unsafe {
-            output(|p| device.CreateComputeShader(bytes(&code), None, Some(p)))
-        };
+        let create =
+            |code: &[u8]| unsafe { output(|p| device.CreateComputeShader(code, None, Some(p))) };
         Ok(Self {
-            reduce: shader(compile(depth, s!("reduce"), s!("cs_5_0"))?)?,
-            multisampled: shader(compile(&ms, s!("reduce"), s!("cs_5_0"))?)?,
-            classify: shader(compile(&cull, s!("classify"), s!("cs_5_0"))?)?,
-            compact: shader(compile(&cull, s!("compact"), s!("cs_5_0"))?)?,
+            reduce: create(shader!("reduce"))?,
+            multisampled: create(shader!("reduce_ms"))?,
+            classify: create(shader!("classify"))?,
+            compact: create(shader!("compact"))?,
         })
     }
 

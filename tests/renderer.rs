@@ -1012,6 +1012,59 @@ fn hardware_ordinary_programs_recreated_after_reset() {
 
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_programs_share_stages() {
+    use std::{ptr::null, time::Instant};
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    common::effects::combinations(&native, false);
+    let first = read_back_buffer(&native).unwrap();
+    common::effects::combinations(&native, true);
+    let reference = read_back_buffer(&native).unwrap();
+    assert_eq!(
+        first.iter().collect::<std::collections::HashSet<_>>().len(),
+        64
+    );
+    assert!(first.iter().rev().eq(reference.iter()));
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let adapter = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let device = adapter.device();
+    for frame in 1..=2 {
+        common::effects::combinations(device, frame == 2);
+        let start = Instant::now();
+        unsafe {
+            device
+                .Present(null(), null(), HWND::default(), null())
+                .unwrap();
+        }
+        let us = start.elapsed().as_micros();
+        let t = adapter.totals();
+        println!(
+            "stage grid frame={frame} present_us={us} {t:?} {:?}",
+            adapter.last_error()
+        );
+        assert_eq!(
+            (t.frames, t.accepted_draws, t.native_frames),
+            (frame, frame * 64, 0)
+        );
+        // Eight vertex shaders, eight pixel shaders, one shared quad.
+        assert_eq!(t.uploads, 17);
+    }
+    let mut gpu = finish_offscreen(&adapter);
+    let actual = gpu.pixels().unwrap();
+    let differences = actual
+        .iter()
+        .zip(&reference)
+        .filter(|(p, q)| p != q)
+        .count();
+    println!(
+        "stage grid pixels={} differences={differences}",
+        actual.len()
+    );
+    assert_eq!((actual.len(), differences), (8192, 0));
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_programs() {
     use std::ptr::null;
     for version in [34, 103, 33, 101, 102, 1, 11, 12, 13, 14, 0, 2, 3] {

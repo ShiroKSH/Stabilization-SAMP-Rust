@@ -20,6 +20,10 @@ test = true
 windows-core = "=0.62.2"
 windows-numerics = "=0.3.1"
 
+[build-dependencies.windows]
+version = "=0.62.2"
+features = ["Win32_Graphics_Direct3D_Fxc"]
+
 [dependencies.windows]
 version = "=0.62.2"
 features = [

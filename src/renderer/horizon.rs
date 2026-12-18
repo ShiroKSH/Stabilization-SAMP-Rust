@@ -1,10 +1,10 @@
 //! Screen-space ambient occlusion from current-frame perspective depth.
-use super::pipeline::{Pipeline, bytes, compile};
+use super::pipeline::Pipeline;
 use super::{Blend, FixedBlend, Matrix, Target, invalid, output};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D9::{D3DBLEND_SRCCOLOR, D3DBLEND_ZERO};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::core::{Result, s};
+use windows::core::Result;
 
 #[repr(C)]
 struct Lens {
@@ -48,14 +48,11 @@ impl Pass {
         if !(1..=100).contains(&percent) {
             return Err(invalid("ambient occlusion strength must be 1..100"));
         }
-        let source = include_str!("horizon.hlsl");
-        let variant = if samples > 1 {
-            format!("#define MULTISAMPLED 1\n{source}")
+        let ps = if samples > 1 {
+            shader!("shade_ms")
         } else {
-            source.to_owned()
+            shader!("shade")
         };
-        let vs = compile(source, s!("screen"), s!("vs_5_0"))?;
-        let ps = compile(&variant, s!("shade"), s!("ps_5_0"))?;
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: size_of::<Lens>() as u32,
             Usage: D3D11_USAGE_DEFAULT,
@@ -66,8 +63,8 @@ impl Pass {
         unsafe {
             Ok(Self {
                 percent,
-                vs: output(|p| device.CreateVertexShader(bytes(&vs), None, Some(p)))?,
-                ps: output(|p| device.CreatePixelShader(bytes(&ps), None, Some(p)))?,
+                vs: output(|p| device.CreateVertexShader(shader!("screen"), None, Some(p)))?,
+                ps: output(|p| device.CreatePixelShader(ps, None, Some(p)))?,
                 constants: output(|p| device.CreateBuffer(&desc, None, Some(p)))?,
                 blend: Blend::Fixed(FixedBlend::new(
                     false,

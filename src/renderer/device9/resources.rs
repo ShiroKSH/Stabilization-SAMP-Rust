@@ -134,7 +134,7 @@ unsafe fn prepare_quads(ptr: *const c_void, range: Range<usize>) {
 enum Task<'a> {
     Mesh(&'a Geometry, &'a Slot<Mesh>),
     Texture(&'a Surface, &'a Slot<Texture>),
-    Program(&'a super::super::shaders::Program),
+    Shader(super::super::shaders::Job<'a>),
 }
 struct Work<'a> {
     assets: &'a Assets,
@@ -150,7 +150,7 @@ unsafe fn upload(ptr: *const c_void, range: Range<usize>) {
     let work = unsafe { &*ptr.cast::<Work<'_>>() };
     for task in &work.tasks[range] {
         match task {
-            Task::Program(program) => program.prepare(work.assets),
+            Task::Shader(job) => job.prepare(work.assets),
             Task::Mesh(g, dest) => {
                 let _ = dest.set(g.upload(work.assets, work.extent, work.pool));
             }
@@ -274,8 +274,12 @@ impl Cache {
             .iter()
             .filter_map(|p| p.material.program.as_ref())
         {
-            if binding.program.pending() && queued.insert(Arc::as_ptr(&binding.program).addr()) {
-                tasks.push(Task::Program(&binding.program));
+            if binding.program.pending() {
+                for job in binding.program.jobs().into_iter().flatten() {
+                    if queued.insert(job.id()) {
+                        tasks.push(Task::Shader(job));
+                    }
+                }
             }
         }
         let mut quads = Vec::new();
@@ -331,7 +335,7 @@ impl Cache {
             )
         };
         for task in &work.tasks[..queued.len()] {
-            if let Task::Program(code) = task {
+            if let Task::Shader(code) = task {
                 code.ready()?;
             }
         }

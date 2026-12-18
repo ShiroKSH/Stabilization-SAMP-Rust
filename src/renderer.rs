@@ -1,8 +1,14 @@
 //! Retained geometry, parallel visibility and an immediate Direct3D 11 context.
+macro_rules! shader {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso")).as_slice()
+    };
+}
 mod assets;
 mod blit;
 pub mod bridge;
 pub mod camera;
+mod compiler;
 pub mod d3d9;
 pub mod device9;
 mod display;

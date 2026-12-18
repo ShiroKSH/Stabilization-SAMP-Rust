@@ -145,6 +145,63 @@ fn byte_count_must_be_bounded_aligned_and_stable() {
 }
 
 #[test]
+fn fixed_pipeline_is_precompiled_and_runtime_stages_are_device_local() {
+    use crate::renderer::{Driver, Renderer, compiler::INVOCATIONS};
+    let before = INVOCATIONS.get();
+    let mut gpu = Renderer::new(Driver::Warp, 64, 32).unwrap();
+    gpu.set_ambient_occlusion(25).unwrap();
+    let mut other = Renderer::with_samples(Driver::Warp, 64, 32, 2).unwrap();
+    other.set_ambient_occlusion(25).unwrap();
+    assert_eq!(INVOCATIONS.get(), before);
+    let mut v = vec![
+        0xfffe0200, 0x02000001, 0xc00f0000, 0xa0e40000, 0x02000001, 0xd00f0000, 0xa0e40001, 0xffff,
+    ];
+    let mut p = MOV.to_vec();
+    let mut cache = Cache::default();
+    let a = cache
+        .find(Some(v.clone()), Some(p.clone()))
+        .unwrap()
+        .unwrap();
+    let fixed_output = cache.find(Some(v.clone()), None).unwrap().unwrap();
+    let fixed_input = cache.find(None, Some(p.clone())).unwrap().unwrap();
+    assert!(!Arc::ptr_eq(&a.vs, &fixed_output.vs));
+    assert!(!Arc::ptr_eq(&a.ps, &fixed_input.ps));
+    p[3] = 0xa0e40004;
+    let b = cache
+        .find(Some(v.clone()), Some(p.clone()))
+        .unwrap()
+        .unwrap();
+    v[6] = 0xa0e40002;
+    let c = cache
+        .find(Some(v.clone()), Some(p.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&a.vs, &b.vs) && !Arc::ptr_eq(&a.ps, &b.ps));
+    assert!(Arc::ptr_eq(&b.ps, &c.ps) && !Arc::ptr_eq(&b.vs, &c.vs));
+    let resources = gpu.assets();
+    for pair in [&a, &c] {
+        assert!(pair.pending());
+        for job in pair.jobs().into_iter().flatten() {
+            job.prepare(&resources);
+            job.ready().unwrap();
+        }
+    }
+    assert!(!b.pending());
+    assert!(b.jobs().iter().all(Option::is_none));
+    assert!(b.ready_on(&resources) && !b.ready_on(&other.assets()));
+    assert_eq!(INVOCATIONS.get() - before, 4);
+    assert!(fixed_output.pending() && fixed_input.pending());
+    cache.reset();
+    assert!(
+        cache
+            .find(Some(v), Some(p))
+            .unwrap()
+            .unwrap()
+            .ready_on(&resources)
+    );
+}
+
+#[test]
 fn bytecode_cache_reuses_only_exact_pairs_and_recovers_after_pressure() {
     let mut cache = Cache::default();
     let mut pinned: Vec<_> = (0..MAX_PROGRAMS)

@@ -1,14 +1,10 @@
 //! Capture the current colour buffer between groups without a CPU readback.
 //! All copies and updates run on the same immediate context as the draws.
-use super::{
-    Assets, Target, Texture, invalid, output,
-    pipeline::{bytes, compile},
-    target::spec,
-};
+use super::{Assets, Target, Texture, invalid, output, target::spec};
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-use windows::core::{Result, s};
+use windows::core::Result;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -50,17 +46,16 @@ struct Kernel {
 }
 impl Kernel {
     fn new(device: &ID3D11Device) -> Result<Self> {
-        let cs = compile(include_str!("blit.hlsl"), s!("transfer"), s!("cs_5_0"))?;
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: size_of::<Parameters>() as u32,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
         };
-        // SAFETY: the blob remains live and the buffer matches the shader layout.
+        // SAFETY: the embedded code is static and the buffer matches the shader layout.
         unsafe {
             Ok(Self {
-                shader: output(|p| device.CreateComputeShader(bytes(&cs), None, Some(p)))?,
+                shader: output(|p| device.CreateComputeShader(shader!("transfer"), None, Some(p)))?,
                 params: output(|p| device.CreateBuffer(&desc, None, Some(p)))?,
             })
         }

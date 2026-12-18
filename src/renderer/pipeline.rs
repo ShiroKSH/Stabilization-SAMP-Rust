@@ -1,7 +1,6 @@
 use super::scene::{Anisotropy, Blend, Cull, MipFilter, RasterState, Sampling};
 use super::{invalid, output};
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::{Fxc::*, ID3DBlob};
 use windows::Win32::Graphics::Direct3D9::{
     D3DBLEND, D3DBLEND_DESTCOLOR as DEST, D3DBLEND_INVDESTCOLOR as INV_DEST,
     D3DBLEND_INVSRCALPHA as INV_ALPHA, D3DBLEND_INVSRCCOLOR as INV_COLOR, D3DBLEND_ONE as ONE,
@@ -9,42 +8,7 @@ use windows::Win32::Graphics::Direct3D9::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Error, PCSTR, Result, s};
-
-pub(super) fn bytes(blob: &ID3DBlob) -> &[u8] {
-    // SAFETY: shader bytecode and diagnostics are valid while the blob is alive.
-    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
-}
-pub(super) fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob> {
-    let (mut code, mut diagnostics) = (None, None);
-    // SAFETY: source comes from embedded files or bounded instruction templates.
-    // No include handler or file access. Entry names and profiles are static.
-    let result = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            entry,
-            profile,
-            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut diagnostics),
-        )
-    };
-    if let Err(e) = result {
-        if let Some(log) = diagnostics {
-            return Err(Error::new(
-                e.code(),
-                String::from_utf8_lossy(bytes(&log)).trim_end_matches('\0'),
-            ));
-        }
-        return Err(e);
-    }
-    code.ok_or_else(|| invalid("shader compiler produced no code"))
-}
+use windows::core::{Result, s};
 fn layout() -> [D3D11_INPUT_ELEMENT_DESC; 20] {
     let element = |semantic, index, format, slot, offset| D3D11_INPUT_ELEMENT_DESC {
         SemanticName: semantic,
@@ -271,40 +235,28 @@ pub(super) struct Pipeline {
 impl Pipeline {
     pub fn new(assets: &super::Assets) -> Result<Self> {
         let device = &assets.device;
-        let source = include_str!("mesh.hlsl");
-        let v = compile(source, s!("project"), s!("vs_5_0"))?;
-        let line = compile(
-            &format!("{source}\n{}", include_str!("line.hlsl")),
-            s!("lineStrip"),
-            s!("gs_5_0"),
-        )?;
         let line_desc = D3D11_BUFFER_DESC {
             ByteWidth: 16,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
         };
-        let animated = compile(source, s!("animate"), s!("vs_5_0"))?;
-        let screen = compile(source, s!("screenQuad"), s!("vs_5_0"))?;
-        let source = if assets.description().is_ok_and(|d| d.VendorId == 0x10de) {
-            std::borrow::Cow::Owned(format!("#define NVIDIA_UNORM 1\n{source}"))
-        } else {
-            std::borrow::Cow::Borrowed(source)
-        };
-        let p = compile(&source, s!("surface"), s!("ps_5_0"))?;
-        let line_pixel = |header: &str| -> Result<ID3D11PixelShader> {
-            let code = compile(
-                &format!("{header}{source}\n{}", include_str!("line.hlsl")),
-                s!("lineSurface"),
-                s!("ps_5_0"),
-            )?;
-            unsafe { output(|out| device.CreatePixelShader(bytes(&code), None, Some(out))) }
-        };
-        let layered = compile(
-            &format!("#define TWO_STAGES 1\n{source}"),
-            s!("surface"),
-            s!("ps_5_0"),
-        )?;
+        let [surface, layered, lines, line_layers] =
+            if assets.description().is_ok_and(|d| d.VendorId == 0x10de) {
+                [
+                    shader!("surface_nv"),
+                    shader!("layers_nv"),
+                    shader!("lines_nv"),
+                    shader!("line_layers_nv"),
+                ]
+            } else {
+                [
+                    shader!("surface"),
+                    shader!("layers"),
+                    shader!("lines"),
+                    shader!("line_layers"),
+                ]
+            };
         let sampler = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
@@ -359,20 +311,25 @@ impl Pipeline {
         // SAFETY: the compiled vertex shader defines the exact input signature.
         unsafe {
             Ok(Self {
-                layout: output(|out| device.CreateInputLayout(&layout(), bytes(&v), Some(out)))?,
+                layout: output(|out| {
+                    device.CreateInputLayout(&layout(), shader!("project"), Some(out))
+                })?,
                 line_state: make_raster(device, Cull::None, 0, 0., false)?,
                 line_shader: output(|out| {
-                    device.CreateGeometryShader(bytes(&line), None, Some(out))
+                    device.CreateGeometryShader(shader!("strip"), None, Some(out))
                 })?,
                 line_view: output(|out| device.CreateBuffer(&line_desc, None, Some(out)))?,
-                line_pixels: [line_pixel("")?, line_pixel("#define TWO_STAGES 1\n")?],
-                vs: output(|out| device.CreateVertexShader(bytes(&v), None, Some(out)))?,
+                line_pixels: [
+                    output(|out| device.CreatePixelShader(lines, None, Some(out)))?,
+                    output(|out| device.CreatePixelShader(line_layers, None, Some(out)))?,
+                ],
+                vs: output(|out| device.CreateVertexShader(shader!("project"), None, Some(out)))?,
                 animated: output(|out| {
-                    device.CreateVertexShader(bytes(&animated), None, Some(out))
+                    device.CreateVertexShader(shader!("animate"), None, Some(out))
                 })?,
-                screen: output(|out| device.CreateVertexShader(bytes(&screen), None, Some(out)))?,
-                ps: output(|out| device.CreatePixelShader(bytes(&p), None, Some(out)))?,
-                layered: output(|out| device.CreatePixelShader(bytes(&layered), None, Some(out)))?,
+                screen: output(|out| device.CreateVertexShader(shader!("quad"), None, Some(out)))?,
+                ps: output(|out| device.CreatePixelShader(surface, None, Some(out)))?,
+                layered: output(|out| device.CreatePixelShader(layered, None, Some(out)))?,
                 raster: [
                     raster_state(device, Cull::None, 0, 0.)?,
                     raster_state(device, Cull::Clockwise, 0, 0.)?,
@@ -480,7 +437,7 @@ impl Pipeline {
         &self,
         ctx: &ID3D11DeviceContext,
         sample: Option<Sampling>,
-        program: Option<&super::shaders::Pair>,
+        program: Option<super::shaders::Pair<'_>>,
         mode: VertexMode,
     ) {
         // SAFETY: programmable pairs have compatible signatures. All vertex
@@ -488,7 +445,8 @@ impl Pipeline {
         unsafe {
             ctx.VSSetShader(
                 program
-                    .and_then(|p| p.vertex.as_ref())
+                    .as_ref()
+                    .and_then(|p| p.vertex)
                     .unwrap_or(match mode {
                         VertexMode::Model => &self.vs,
                         VertexMode::Animated => &self.animated,
@@ -497,7 +455,7 @@ impl Pipeline {
                 None,
             );
             ctx.PSSetShader(
-                if let Some(shader) = program.and_then(|p| p.pixel.as_ref()) {
+                if let Some(shader) = program.and_then(|p| p.pixel) {
                     shader
                 } else if sample.is_some() {
                     &self.layered

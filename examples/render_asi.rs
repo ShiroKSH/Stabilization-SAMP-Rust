@@ -82,7 +82,12 @@ fn exercise(api: &Api, flags: u32) {
     // returns. No frame references a caller's arrays after submission.
     unsafe {
         assert!((api.open)(null()) < 0);
+        let start = Instant::now();
         ok((api.open)(&config));
+        println!(
+            "renderer_open flags={flags} us={}",
+            start.elapsed().as_micros()
+        );
         assert!((api.open)(&config) < 0);
         assert!((api.submit)(&frame) < 0);
         ok((api.model)(17, &mesh));
@@ -213,6 +218,7 @@ enum Scene {
     Decals,
     Lines { msaa: bool },
     ShaderDepth,
+    Stages,
     Palette,
     Effect(u32),
 }
@@ -244,6 +250,18 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Stages => {
+            common::effects::combinations(&native, false);
+            let pixels = common::read_back_buffer(&native).unwrap();
+            assert_eq!(
+                pixels
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                64
+            );
+            pixels
+        }
         Scene::Copies => {
             common::copies::layers(&native);
             common::read_back_buffer(&native).unwrap()
@@ -396,7 +414,19 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         std::thread::scope(|s| {
             s.spawn(|| assert!((device_api.stop)() < 0)).join().unwrap();
         });
-        if matches!(
+        if matches!(scene, Scene::Stages) {
+            common::effects::combinations(&d, false);
+            let start = Instant::now();
+            d.Present(null(), null(), Default::default(), null())
+                .unwrap();
+            let micros = start.elapsed().as_micros();
+            ok((device_api.poll)(&mut record));
+            println!("D3D9 combinations present_us={micros} {record:?}");
+            assert_eq!(
+                (record.frames, record.accepted_draws, record.native_frames),
+                (1, 64, 0)
+            );
+        } else if matches!(
             scene,
             Scene::Lights
                 | Scene::Stencil
@@ -427,15 +457,15 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 common::effects::Effect::new(&d, profile).draw(&d, true);
                 match profile {
                     0 => ("pixel2", 12, 9),
-                    1 => ("pair1", 4, 9),
+                    1 => ("pair1", 5, 9),
                     14 => ("pixel14", 11, 9),
-                    2 => ("pair2", 5, 9),
-                    33 => ("branches", 4, 9),
-                    34 => ("repeats", 3, 9),
+                    2 => ("pair2", 6, 9),
+                    33 => ("branches", 5, 9),
+                    34 => ("repeats", 4, 9),
                     101 => ("vertex1", 4, 9),
                     102 => ("vertex2", 4, 9),
                     103 => ("vertex2_generated_uv", 5, 9),
-                    _ => ("pair3", 5, 9),
+                    _ => ("pair3", 6, 9),
                 }
             } else if matches!(scene, Scene::Palette) {
                 common::palette::draw(&d, true, false);
@@ -446,7 +476,7 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                     windows::Win32::Graphics::Direct3D9::D3DMULTISAMPLE_NONE,
                     true,
                 );
-                ("shader_depth", 5, 4)
+                ("shader_depth", 6, 4)
             } else if let Scene::Lines { msaa } = scene {
                 common::lines::draw(&d, true);
                 (if msaa { "lines_msaa4" } else { "lines" }, 4, 4)
@@ -625,11 +655,27 @@ fn main() -> std::io::Result<()> {
         args.next()
             .ok_or_else(|| std::io::Error::other("pass an ASI file to load"))?,
     )?;
-    let flags = if args.next().is_some_and(|s| s == "--hardware") {
-        0
-    } else {
-        SOFTWARE
-    };
+    let mut flags = SOFTWARE;
+    let mut startup = false;
+    let mut stages = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--hardware") => flags = 0,
+            Some("--warp") => flags = SOFTWARE,
+            Some("--startup") => startup = true,
+            Some("--stages") => stages = true,
+            _ => {
+                return Err(std::io::Error::other(
+                    "expected --hardware, --warp, --startup or --stages",
+                ));
+            }
+        }
+    }
+    if stages && (startup || flags != 0) {
+        return Err(std::io::Error::other(
+            "use --hardware --stages for the material test",
+        ));
+    }
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: use only a trusted build. The named export is resolved on this
     // exact module. Stop all renderer threads before dropping the DLL reference.
@@ -647,22 +693,27 @@ fn main() -> std::io::Result<()> {
         let entry: Entry = std::mem::transmute(address);
         let api = &*entry();
         assert_eq!(api.bytes as usize, size_of::<Api>());
-        for _ in 0..2 {
-            exercise(api, flags);
+        if !stages {
+            for _ in 0..2 {
+                exercise(api, flags);
+            }
         }
-        if flags == 0 {
+        if flags == 0 && !startup {
             let raw =
                 GetProcAddress(dll, c"SampD3D9ExV1".as_ptr().cast()).expect("missing 9Ex export");
             let entry: OutputEntry = std::mem::transmute(raw);
             let output = &*entry();
             assert_eq!(output.bytes as usize, size_of::<Output9>());
-            exercise_output(api, output);
+            if !stages {
+                exercise_output(api, output);
+            }
             let raw =
                 GetProcAddress(dll, c"SampD3D9V1".as_ptr().cast()).expect("missing D3D9 export");
             let entry: DeviceEntry = std::mem::transmute(raw);
             let device_api = &*entry();
             assert_eq!(device_api.bytes as usize, size_of::<DeviceApi>());
             for scene in [
+                Scene::Stages,
                 Scene::Gradient,
                 Scene::Reset,
                 Scene::Tiles,
@@ -703,7 +754,9 @@ fn main() -> std::io::Result<()> {
                 Scene::Effect(102),
                 Scene::Effect(103),
             ] {
-                exercise_device(api, device_api, scene);
+                if !stages || matches!(scene, Scene::Stages) {
+                    exercise_device(api, device_api, scene);
+                }
             }
         }
         if FreeLibrary(dll) == 0 {

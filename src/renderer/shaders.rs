@@ -4,24 +4,51 @@
 mod tests;
 mod tokens;
 use super::{
-    Assets, invalid, output,
-    pipeline::{bytes, compile},
+    Assets,
+    compiler::{bytes, compile},
+    invalid, output,
 };
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11PixelShader, ID3D11VertexShader};
-use windows::core::{BOOL, Interface, Result, s};
+use windows::core::{BOOL, Interface, Result};
 
-pub(super) struct Pair {
-    pub device: ID3D11Device,
-    pub vertex: Option<ID3D11VertexShader>,
-    pub pixel: Option<ID3D11PixelShader>,
+pub(super) struct Pair<'a> {
+    pub vertex: Option<&'a ID3D11VertexShader>,
+    pub pixel: Option<&'a ID3D11PixelShader>,
 }
+
+type Shader<T> = Arc<OnceLock<Result<(ID3D11Device, T)>>>;
+
 pub(super) struct Program {
     vertex: Option<tokens::Stage>,
     pixel: Option<tokens::Stage>,
-    gpu: OnceLock<Result<Pair>>,
+    vs: Shader<ID3D11VertexShader>,
+    ps: Shader<ID3D11PixelShader>,
+}
+
+enum Output<'a> {
+    Vertex(&'a Shader<ID3D11VertexShader>),
+    Pixel(&'a Shader<ID3D11PixelShader>),
+}
+
+pub(super) struct Job<'a> {
+    stage: &'a tokens::Stage,
+    programmable_partner: bool,
+    output: Output<'a>,
+}
+
+fn compiled<T>(slot: &Shader<T>) -> Result<&T> {
+    slot.get()
+        .ok_or_else(|| invalid("missing shader compilation"))?
+        .as_ref()
+        .map(|(_, shader)| shader)
+        .map_err(Clone::clone)
+}
+
+fn ready_on<T>(slot: &Shader<T>, device: &ID3D11Device) -> bool {
+    matches!(slot.get(), Some(Ok((owner,_))) if owner.as_raw()==device.as_raw())
 }
 
 #[derive(Clone)]
@@ -50,7 +77,8 @@ impl Program {
         Some(Self {
             vertex,
             pixel,
-            gpu: OnceLock::new(),
+            vs: Default::default(),
+            ps: Default::default(),
         })
     }
     pub fn custom_vertex(&self) -> bool {
@@ -81,25 +109,77 @@ impl Program {
     }
 
     pub fn pending(&self) -> bool {
-        self.gpu.get().is_none()
+        (self.custom_vertex() && self.vs.get().is_none())
+            || (self.custom_pixel() && self.ps.get().is_none())
     }
-    // Both handles are clones of the same interface. Avoid a COM identity
-    // query or creating thread-local error objects during parallel checks.
+    // Program pairs share immutable stages only within one device's cache.
     pub fn ready_on(&self, assets: &Assets) -> bool {
-        matches!(self.gpu.get(), Some(Ok(pair)) if pair.device.as_raw() == assets.device.as_raw())
+        (!self.custom_vertex() || ready_on(&self.vs, &assets.device))
+            && (!self.custom_pixel() || ready_on(&self.ps, &assets.device))
     }
-    pub fn ready(&self) -> Result<&Pair> {
-        self.gpu
-            .get()
-            .ok_or_else(|| invalid("missing shader compilation"))?
-            .as_ref()
-            .map_err(Clone::clone)
+    pub fn ready(&self) -> Result<Pair<'_>> {
+        Ok(Pair {
+            vertex: self
+                .vertex
+                .as_ref()
+                .map(|_| compiled(&self.vs))
+                .transpose()?,
+            pixel: self
+                .pixel
+                .as_ref()
+                .map(|_| compiled(&self.ps))
+                .transpose()?,
+        })
     }
+    pub fn jobs(&self) -> [Option<Job<'_>>; 2] {
+        [
+            self.vertex
+                .as_ref()
+                .filter(|_| self.vs.get().is_none())
+                .map(|stage| Job {
+                    stage,
+                    programmable_partner: self.custom_pixel(),
+                    output: Output::Vertex(&self.vs),
+                }),
+            self.pixel
+                .as_ref()
+                .filter(|_| self.ps.get().is_none())
+                .map(|stage| Job {
+                    stage,
+                    programmable_partner: self.custom_vertex(),
+                    output: Output::Pixel(&self.ps),
+                }),
+        ]
+    }
+}
+
+impl Job<'_> {
+    pub fn id(&self) -> usize {
+        match self.output {
+            Output::Vertex(slot) => Arc::as_ptr(slot).addr(),
+            Output::Pixel(slot) => Arc::as_ptr(slot).addr(),
+        }
+    }
+
+    pub fn ready(&self) -> Result<()> {
+        match self.output {
+            Output::Vertex(slot) => compiled(slot).map(|_| ()),
+            Output::Pixel(slot) => compiled(slot).map(|_| ()),
+        }
+    }
+
     pub fn prepare(&self, assets: &Assets) {
-        self.gpu.get_or_init(|| self.build(assets));
+        match self.output {
+            Output::Vertex(slot) => {
+                slot.get_or_init(|| Ok((assets.device.clone(), self.vertex(assets)?)));
+            }
+            Output::Pixel(slot) => {
+                slot.get_or_init(|| Ok((assets.device.clone(), self.pixel(assets)?)));
+            }
+        }
     }
-    fn build(&self, assets: &Assets) -> Result<Pair> {
-        let device = &assets.device;
+
+    fn header(assets: &Assets) -> (String, String) {
         let mut source = String::from("#define TWO_STAGES 1\n");
         if assets.description().is_ok_and(|d| d.VendorId == 0x10de) {
             source.push_str("#define NVIDIA_UNORM 1\n");
@@ -123,46 +203,50 @@ struct Varying {
         for n in 0..32 {
             let _ = writeln!(locals, "float4 r{n}=0;");
         }
-        let vertex = if let Some(v) = &self.vertex {
-            if v.relative {
-                source.push_str(
-                    "
+        (source, locals)
+    }
+
+    fn vertex(&self, assets: &Assets) -> Result<ID3D11VertexShader> {
+        let v = self.stage;
+        let (mut source, locals) = Self::header(assets);
+        if v.relative {
+            source.push_str(
+                "
 float4 read9(uint base,int index) {
     uint row=(uint)index;
     return row<256u ? parameters[base+min(row,255u)] : 0.0;
 }
 ",
-                );
-            }
-            source.push_str(
-                "Varying transform9(Input v) {\nVarying result=(Varying)0;\nint4 addr9=0;\n",
             );
-            source.push_str(&locals);
-            for (slot, &n) in v.constants.iter().enumerate() {
-                let i = if v.relative { n as usize } else { slot };
-                let _ = writeln!(source, "float4 vc{n}=parameters[v.material.x+{i}u];");
-            }
-            let _ = writeln!(source, "const uint boolOffset={}u;", v.float_rows());
-            let _ = writeln!(
-                source,
-                "const uint intOffset={}u;",
-                v.float_rows() + v.booleans.len()
-            );
-            source.push_str(&v.body);
-            source.push_str(
-                "
+        }
+        source
+            .push_str("Varying transform9(Input v) {\nVarying result=(Varying)0;\nint4 addr9=0;\n");
+        source.push_str(&locals);
+        for (slot, &n) in v.constants.iter().enumerate() {
+            let i = if v.relative { n as usize } else { slot };
+            let _ = writeln!(source, "float4 vc{n}=parameters[v.material.x+{i}u];");
+        }
+        let _ = writeln!(source, "const uint boolOffset={}u;", v.float_rows());
+        let _ = writeln!(
+            source,
+            "const uint intOffset={}u;",
+            v.float_rows() + v.booleans.len()
+        );
+        source.push_str(&v.body);
+        source.push_str(
+            "
     result.position.xy+=v.origin.xy*result.position.w;
     result.threshold=v.threshold;
     result.stage=v.material.yz;
     return result;
 }
 ",
-            );
-            let entry = if self.custom_pixel() {
-                s!("transform9")
-            } else {
-                source.push_str(
-                    "
+        );
+        let entry = if self.programmable_partner {
+            c"transform9"
+        } else {
+            source.push_str(
+                "
 Pixel fixedSurfaceInput(Input v) {
     Varying o=transform9(v);
     Pixel p=(Pixel)0;
@@ -176,23 +260,28 @@ Pixel fixedSurfaceInput(Input v) {
     return p;
 }
 ",
-                );
-                s!("fixedSurfaceInput")
-            };
-            let code = compile(&source, entry, s!("vs_5_0"))?;
-            // SAFETY: the compiler produced native bytecode for this device.
-            Some(unsafe { output(|out| device.CreateVertexShader(bytes(&code), None, Some(out)))? })
+            );
+            c"fixedSurfaceInput"
+        };
+        let code = compile(&source, entry, c"vs_5_0")?;
+        // SAFETY: the compiler produced native bytecode for this device.
+        unsafe {
+            output(|out| {
+                assets
+                    .device
+                    .CreateVertexShader(bytes(&code), None, Some(out))
+            })
+        }
+    }
+
+    fn pixel(&self, assets: &Assets) -> Result<ID3D11PixelShader> {
+        let pixel = self.stage;
+        let (mut source, locals) = Self::header(assets);
+        let input = if self.programmable_partner {
+            "Varying"
         } else {
-            None
+            "Pixel"
         };
-        let Some(pixel) = &self.pixel else {
-            return Ok(Pair {
-                device: device.clone(),
-                vertex,
-                pixel: None,
-            });
-        };
-        let input = if vertex.is_some() { "Varying" } else { "Pixel" };
         let depth = if pixel.writes_depth {
             ",out float depth9:SV_Depth"
         } else {
@@ -211,14 +300,15 @@ Pixel fixedSurfaceInput(Input v) {
         );
         source.push_str(&pixel.body);
         source.push_str("testAlpha(p.threshold,saturate(result));\nreturn result;\n}\n");
-        let code = compile(&source, s!("shade9"), s!("ps_5_0"))?;
-        let pixel =
-            unsafe { output(|out| device.CreatePixelShader(bytes(&code), None, Some(out)))? };
-        Ok(Pair {
-            device: device.clone(),
-            vertex,
-            pixel: Some(pixel),
-        })
+        let code = compile(&source, c"shade9", c"ps_5_0")?;
+        // SAFETY: the compiled pixel program and its device outlive this call.
+        unsafe {
+            output(|out| {
+                assets
+                    .device
+                    .CreatePixelShader(bytes(&code), None, Some(out))
+            })
+        }
     }
 }
 
@@ -256,8 +346,8 @@ fn words(mut read: impl FnMut(*mut std::ffi::c_void, &mut u32) -> Result<()>) ->
 }
 
 impl Cache {
-    // Reset invalidates native state. The D3D11 renderer and immutable
-    // programs survive. Reuse requires equality of both bytecode streams.
+    // Reset invalidates native state. The D3D11 renderer and its immutable
+    // programs survive, including both stages of every resident pair.
     pub fn reset(&mut self) {
         self.handles.clear();
     }
@@ -280,9 +370,29 @@ impl Cache {
             self.programs.push_back(hit);
             return Ok(Some(shader));
         }
-        let Some(decoded) = Program::decode(vertex.as_deref(), pixel.as_deref()) else {
+        let Some(mut decoded) = Program::decode(vertex.as_deref(), pixel.as_deref()) else {
             return Ok(None);
         };
+        // Validate the entire pair first. Its shared varying layout depends on
+        // whether its neighbour is programmable, not on the neighbour's code.
+        if vertex.is_some()
+            && let Some(previous) = self
+                .programs
+                .iter()
+                .rev()
+                .find(|p| p.vertex == vertex && p.pixel.is_some() == pixel.is_some())
+        {
+            decoded.vs = previous.program.vs.clone();
+        }
+        if pixel.is_some()
+            && let Some(previous) = self
+                .programs
+                .iter()
+                .rev()
+                .find(|p| p.pixel == pixel && p.vertex.is_some() == vertex.is_some())
+        {
+            decoded.ps = previous.program.ps.clone();
+        }
         if self.programs.len() >= MAX_PROGRAMS {
             self.handles.clear();
             // Pinned entries can become available on the next frame. Do not

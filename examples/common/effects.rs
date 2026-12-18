@@ -520,3 +520,70 @@ impl Effect {
         }
     }
 }
+
+/// Eight independently compiled vertex colours crossed with eight pixel
+/// colours. No material is repeated and all draws use the same positions.
+pub fn combinations(device: &IDirect3DDevice9, reverse: bool) {
+    use windows::Win32::Foundation::RECT;
+    let mut vertex = Vec::new();
+    let mut pixel = Vec::new();
+    for index in 0..8 {
+        let v = (index * 4 + 1) as f32 / 32.;
+        let vs = compile(
+            &format!(
+                "void main(float4 p:POSITION, out float4 clip:POSITION, out float4 red:COLOR0) {{
+                clip=p; red=float4({v},0,0,1);
+            }}"
+            ),
+            s!("vs_2_0"),
+        );
+        let ps = compile(
+            &format!(
+                "float4 main(float4 red:COLOR0):COLOR0 {{ return float4(red.x,{v},0.25,1); }}"
+            ),
+            s!("ps_2_0"),
+        );
+        // SAFETY: the compiler returned complete D3D9 programs.
+        unsafe {
+            vertex.push(device.CreateVertexShader(vs.as_ptr()).unwrap());
+            pixel.push(device.CreatePixelShader(ps.as_ptr()).unwrap());
+        }
+    }
+    let corners = [[-1f32, 1f32], [1., 1.], [1., -1.], [-1., -1.]]
+        .map(|[x, y]| [x.to_bits(), y.to_bits(), 0.5f32.to_bits(), u32::MAX, 0, 0]);
+    begin_native(device);
+    // SAFETY: the packed FVF contains three floats, a colour and two floats.
+    unsafe {
+        device
+            .SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+            .unwrap();
+        device.SetRenderState(D3DRS_SCISSORTESTENABLE, 1).unwrap();
+        for row in 0..8 {
+            device
+                .SetVertexShader(&vertex[if reverse { 7 - row } else { row }])
+                .unwrap();
+            for col in 0..8 {
+                device
+                    .SetPixelShader(&pixel[if reverse { 7 - col } else { col }])
+                    .unwrap();
+                let left = col as i32 * 16;
+                let top = row as i32 * 8;
+                device
+                    .SetScissorRect(&RECT {
+                        left,
+                        top,
+                        right: left + 16,
+                        bottom: top + 8,
+                    })
+                    .unwrap();
+                device
+                    .DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, corners.as_ptr().cast(), 24)
+                    .unwrap();
+            }
+        }
+        device.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
+        device.SetVertexShader(None).unwrap();
+        device.SetPixelShader(None).unwrap();
+        device.EndScene().unwrap();
+    }
+}
