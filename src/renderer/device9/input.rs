@@ -454,7 +454,8 @@ impl RawDraw {
         };
         // The first pose in a run captures a complete replay state. The
         // following poses already store every matrix used by their vertices.
-        let state = if pose_only && previous.is_some_and(|p| material.same_pose_state(&p.material))
+        let state = if batch.offscreen.is_some()
+            || pose_only && previous.is_some_and(|p| material.same_pose_state(&p.material))
         {
             None
         } else {
@@ -650,6 +651,11 @@ impl Packet {
                 let Some(texture) = image.map(Arc::as_ref) else {
                     continue;
                 };
+                // Render targets were drawn natively at capture time. The
+                // state block restores that exact slot. All writes are barriers.
+                if texture.target.is_some() {
+                    continue;
+                }
                 use std::collections::hash_map::Entry;
                 let image = match images.entry(texture) {
                     Entry::Occupied(entry) => entry.into_mut(),

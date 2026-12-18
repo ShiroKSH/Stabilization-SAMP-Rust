@@ -1,5 +1,5 @@
-//! Observe writes to local, lockable 2D textures through our own D3D9
-//! interface. Native resources keep the full byte comparison path.
+//! Track local 2D textures, identify render targets and observe writes to
+//! lockable levels. External lockable resources keep the byte comparison path.
 #![allow(non_snake_case)]
 use super::super::Device;
 use super::Level;
@@ -15,7 +15,7 @@ use windows_core::{GUID, Interface, Result, implement};
 pub struct Registry(RefCell<HashMap<usize, windows_core::Weak<IDirect3DTexture9>>>);
 
 impl Registry {
-    pub(super) fn find(&self, key: usize) -> Option<IDirect3DTexture9> {
+    pub(in super::super) fn find(&self, key: usize) -> Option<IDirect3DTexture9> {
         self.0.try_borrow().ok()?.get(&key)?.upgrade()
     }
 

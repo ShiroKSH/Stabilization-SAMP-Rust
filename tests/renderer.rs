@@ -166,6 +166,8 @@ mod common;
 mod output_tests;
 #[path = "renderer/sprites.rs"]
 mod sprite_tests;
+#[path = "renderer/targets.rs"]
+mod target_tests;
 #[path = "renderer/textures.rs"]
 mod texture_tests;
 use common::{

@@ -15,6 +15,8 @@ pub struct Progress {
     /// Completed render passes, counting a joint camera and motion refresh once.
     pub passes: u64,
     pub frame_limit: u32,
+    pub texture_passes: u64,
+    pub texture_draws: u64,
     pub preparation: WorkTotals,
     pub hierarchical_frames: u64,
     pub depth_candidates: u64,
@@ -29,8 +31,28 @@ pub struct Progress {
     pub completed: u64,
     pub latest: Option<Result<FrameStats>>,
 }
+pub(super) struct TexturePass {
+    pub target: super::Target,
+    pub frame: Frame,
+}
+
+impl TexturePass {
+    fn render(mut self, renderer: &mut Renderer, pool: &Executor) -> Result<FrameStats> {
+        // A single immediate context owns these attachments. An old pending
+        // scene can be replaced without ever executing its dependent passes.
+        std::mem::swap(&mut self.target, &mut renderer.target);
+        let previous = std::mem::take(&mut renderer.occlusion);
+        renderer.occlusion.mode = super::Occlusion::Off;
+        let result = renderer.draw(&self.frame, pool);
+        renderer.occlusion = previous;
+        std::mem::swap(&mut self.target, &mut renderer.target);
+        result
+    }
+}
+
 #[derive(Default)]
 struct View {
+    textures: Vec<TexturePass>,
     projection: Option<Matrix>,
     sample: Option<super::camera::Sample>,
     motion: Option<super::motion::Motion>,
@@ -289,6 +311,17 @@ impl RenderWorker {
                 };
                 let start = Instant::now();
                 let id = snapshot.id;
+                let mut texture_draws = 0;
+                let texture_passes = snapshot.view.textures.len();
+                let mut prep = crate::executor::Report::default();
+                // Refreshes use the completed textures. Sample the camera
+                // only after the dependent work, immediately before the scene.
+                let ready = snapshot.view.textures.drain(..).try_for_each(|pass| {
+                    let stats = pass.render(&mut renderer, &pool)?;
+                    prep.merge(stats.preparation);
+                    texture_draws += stats.draws;
+                    Ok::<_, windows::core::Error>(())
+                });
                 let view = &snapshot.view;
                 let step = view.motion.as_ref().and_then(|m| m.step(start));
                 let interpolating = step.is_some();
@@ -321,14 +354,16 @@ impl RenderWorker {
                 }
                 snapshot.correction = correction;
                 let mut busy = false;
-                let result = renderer
-                    .draw_corrected(
-                        &snapshot.frame,
-                        &pool,
-                        view.projection.as_ref(),
-                        correction.as_ref(),
-                        step,
-                    )
+                let result = ready
+                    .and_then(|()| {
+                        renderer.draw_corrected(
+                            &snapshot.frame,
+                            &pool,
+                            view.projection.as_ref(),
+                            correction.as_ref(),
+                            step,
+                        )
+                    })
                     .and_then(|stats| {
                         if renderer.display.is_some() {
                             renderer.present()?;
@@ -343,6 +378,9 @@ impl RenderWorker {
                 queue.progress.depth_error = renderer.occlusion_error().map(|e| e.code().0);
                 queue.progress.output_busy += u64::from(busy);
                 if let Ok(stats) = &result {
+                    queue.progress.texture_passes += texture_passes as u64;
+                    queue.progress.texture_draws += texture_draws as u64;
+                    queue.progress.preparation.add(prep);
                     queue.earliest = queue.period.map(|period| start + period);
                     queue.progress.passes += 1;
                     queue.progress.rendered += u64::from(!redraw);
@@ -472,7 +510,7 @@ impl RenderWorker {
         projection: Option<Matrix>,
         sample: Option<super::camera::Sample>,
     ) -> Result<u64> {
-        self.submit_scene(frame, projection, sample, None)
+        self.submit_scene(frame, projection, sample, None, Vec::new())
     }
 
     pub(super) fn submit_scene(
@@ -481,6 +519,7 @@ impl RenderWorker {
         projection: Option<Matrix>,
         sample: Option<super::camera::Sample>,
         motion: Option<super::motion::Motion>,
+        textures: Vec<TexturePass>,
     ) -> Result<u64> {
         if self.is_finished() {
             return Err(invalid("render worker exited"));
@@ -491,6 +530,7 @@ impl RenderWorker {
                 projection,
                 sample,
                 motion,
+                textures,
                 ..Default::default()
             },
         )
@@ -669,4 +709,62 @@ fn frame_limit_is_interruptible_and_presents_the_last_colour() {
     let (mut gpu, p) = worker.join().unwrap();
     assert_eq!((p.passes, p.rendered, p.replaced), (8, 8, 1));
     assert!(gpu.pixels().unwrap().iter().all(|p| *p == [0, 255, 0, 255]));
+}
+
+#[test]
+fn sampled_target_restores_main_attachments_even_on_failure() {
+    use super::{Blend, Draw, Driver, Occlusion, Target, Vertex};
+    let mut gpu = Renderer::with_samples(Driver::Warp, 16, 8, 2).unwrap();
+    gpu.set_occlusion(Occlusion::On);
+    let pool = Executor::new(0).unwrap();
+    let assets = gpu.assets();
+    let verts = [
+        [-1., 1., 0.4],
+        [1., 1., 0.4],
+        [1., -1., 0.4],
+        [-1., -1., 0.4],
+    ]
+    .map(|position| Vertex {
+        position,
+        ..Default::default()
+    });
+    let mesh = assets.mesh(&verts, &[0, 1, 2, 0, 2, 3]).unwrap();
+    for opaque in [false, true] {
+        let target = Target::sampled(&assets.device, [4, 4], opaque).unwrap();
+        let texture = assets.sampled_target(&target).unwrap();
+        let mut pass = TexturePass {
+            target: target.clone(),
+            frame: Frame::default(),
+        };
+        pass.frame.clear[0] = f32::NAN;
+        assert!(pass.render(&mut gpu, &pool).is_err());
+        assert_eq!(
+            (gpu.size(), gpu.samples(), gpu.occlusion.mode),
+            ([16, 8], 2, Occlusion::On)
+        );
+        let pass = TexturePass {
+            target,
+            frame: Frame {
+                clear: [0., 1., 0., 0.25],
+                ..Default::default()
+            },
+        };
+        pass.render(&mut gpu, &pool).unwrap();
+        let mut draw = Draw::new(mesh.clone());
+        draw.texture = Some(texture);
+        draw.blend = Blend::Copy;
+        let main = Frame {
+            draws: vec![draw],
+            ..Default::default()
+        };
+        gpu.draw(&main, &pool).unwrap();
+        let pixels = gpu.pixels().unwrap();
+        let expected = [0, 255, 0, if opaque { 255 } else { 64 }];
+        assert_eq!(pixels.len(), 128);
+        assert!(
+            pixels.iter().all(|p| *p == expected),
+            "{:?} {expected:?}",
+            pixels[66]
+        );
+    }
 }

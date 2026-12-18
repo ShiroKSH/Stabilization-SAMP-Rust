@@ -675,6 +675,25 @@ fn hardware_owner_thread_transfer() {
         show();
         assert!(status().contains("last_native=GetRenderTarget"));
         assert!(status().contains("translated_total=6 native_total=123 "));
+        fixture::targets::draw(&d);
+        show();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !bridge::session_status().contains("texture_passes_total=2 texture_draws_total=2") {
+            assert!(
+                Instant::now() < deadline,
+                "{} {}",
+                status(),
+                bridge::session_status()
+            );
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(status().contains("translated_total=7 native_total=123 "));
+        assert!(status().contains(" quads_total=640 "));
+        println!("automatic targets {}", bridge::session_status());
         drop(metrics);
         drop(d);
         assert!(info.upgrade().is_none());

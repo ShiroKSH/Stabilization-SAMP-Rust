@@ -9,6 +9,7 @@ pub mod palette;
 pub mod shader_depth;
 pub mod sprites;
 pub mod stencil;
+pub mod targets;
 pub mod viewports;
 
 pub struct Window(pub HWND);

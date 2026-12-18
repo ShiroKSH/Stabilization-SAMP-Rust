@@ -48,10 +48,17 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     left
 }
 
+pub(super) enum Access {
+    Read,
+    Depth,
+    Write,
+    Native,
+}
+
 macro_rules! device_table {
     (
         plain {$( $plain:ident ($($a:ident:$t:ty),*) -> $value:ty; )*}
-        barrier {$( $barrier:ident ($($b:ident:$u:ty),*) -> HRESULT; )*}
+        barrier {$( $access:ident $barrier:ident ($($b:ident:$u:ty),*) -> HRESULT; )*}
         special {$( $special:ident; )*}
     )=>{
         pub(super) static METHODS: IDirect3DDevice9_Vtbl=IDirect3DDevice9_Vtbl{
@@ -76,7 +83,7 @@ macro_rules! device_table {
                 // must first see every deferred draw in the original order.
                 unsafe{
                     let proxy=&*this.cast::<Device>();
-                    if let Err(e)=proxy.fallback(stringify!($barrier)){return e.code();}
+                    if let Err(e)=proxy.fallback(stringify!($barrier),Access::$access){return e.code();}
                     let inner=&proxy.native;
                     (inner.vtable().$barrier)(inner.as_raw(),$($b),*)
                 }
@@ -166,25 +173,25 @@ plain {
     DeletePatch(a: u32) -> HRESULT;
 }
 barrier {
-    CreateAdditionalSwapChain(a: *mut D3DPRESENT_PARAMETERS, b: *mut *mut c_void) -> HRESULT;
-    GetSwapChain(a: u32, b: *mut *mut c_void) -> HRESULT;
-    GetBackBuffer(a: u32, b: u32, c: D3DBACKBUFFER_TYPE, d: *mut *mut c_void) -> HRESULT;
-    UpdateSurface(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const POINT) -> HRESULT;
-    GetRenderTargetData(a: *mut c_void, b: *mut c_void) -> HRESULT;
-    GetFrontBufferData(a: u32, b: *mut c_void) -> HRESULT;
-    StretchRect(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const RECT, e: D3DTEXTUREFILTERTYPE) -> HRESULT;
-    ColorFill(a: *mut c_void, b: *const RECT, c: u32) -> HRESULT;
-    SetRenderTarget(a: u32, b: *mut c_void) -> HRESULT;
-    GetRenderTarget(a: u32, b: *mut *mut c_void) -> HRESULT;
-    SetDepthStencilSurface(a: *mut c_void) -> HRESULT;
-    GetDepthStencilSurface(a: *mut *mut c_void) -> HRESULT;
-    BeginStateBlock() -> HRESULT;
-    SetSoftwareVertexProcessing(a: BOOL) -> HRESULT;
-    DrawRectPatch(a: u32, b: *const f32, c: *const D3DRECTPATCH_INFO) -> HRESULT;
-    DrawTriPatch(a: u32, b: *const f32, c: *const D3DTRIPATCH_INFO) -> HRESULT;
-    CreateQuery(a: D3DQUERYTYPE, b: *mut *mut c_void) -> HRESULT;
+    Native CreateAdditionalSwapChain(a: *mut D3DPRESENT_PARAMETERS, b: *mut *mut c_void) -> HRESULT;
+    Native GetSwapChain(a: u32, b: *mut *mut c_void) -> HRESULT;
+    Read GetBackBuffer(a: u32, b: u32, c: D3DBACKBUFFER_TYPE, d: *mut *mut c_void) -> HRESULT;
+    Write UpdateSurface(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const POINT) -> HRESULT;
+    Read GetRenderTargetData(a: *mut c_void, b: *mut c_void) -> HRESULT;
+    Native GetFrontBufferData(a: u32, b: *mut c_void) -> HRESULT;
+    Write StretchRect(a: *mut c_void, b: *const RECT, c: *mut c_void, d: *const RECT, e: D3DTEXTUREFILTERTYPE) -> HRESULT;
+    Write ColorFill(a: *mut c_void, b: *const RECT, c: u32) -> HRESULT;
+    Read GetRenderTarget(a: u32, b: *mut *mut c_void) -> HRESULT;
+    Depth SetDepthStencilSurface(a: *mut c_void) -> HRESULT;
+    Read GetDepthStencilSurface(a: *mut *mut c_void) -> HRESULT;
+    Native BeginStateBlock() -> HRESULT;
+    Native SetSoftwareVertexProcessing(a: BOOL) -> HRESULT;
+    Native DrawRectPatch(a: u32, b: *const f32, c: *const D3DRECTPATCH_INFO) -> HRESULT;
+    Native DrawTriPatch(a: u32, b: *const f32, c: *const D3DTRIPATCH_INFO) -> HRESULT;
+    Native CreateQuery(a: D3DQUERYTYPE, b: *mut *mut c_void) -> HRESULT;
 }
 special {
+    SetRenderTarget;
     CreateTexture;
     GetTexture;
     SetTexture;
@@ -230,7 +237,14 @@ unsafe extern "system" fn CreateTexture(
             (d.vtable().CreateTexture)(d.as_raw(), w, h, levels, usage, fmt, pool, out, shared);
         let dynamic = pool == D3DPOOL_DEFAULT && usage == D3DUSAGE_DYNAMIC as u32;
         if hr.is_ok()
-            && (dynamic || (usage == 0 && pool == D3DPOOL_MANAGED))
+            && (dynamic
+                || (usage == 0 && pool == D3DPOOL_MANAGED)
+                || (pool == D3DPOOL_DEFAULT
+                    && usage == D3DUSAGE_RENDERTARGET as u32
+                    && levels == 1
+                    && matches!(fmt, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8)
+                    && w <= 2048
+                    && h <= 2048))
             && shared.is_null()
             && w <= 4096
             && h <= 4096
@@ -239,6 +253,50 @@ unsafe extern "system" fn CreateTexture(
         }
         hr
     }
+}
+
+unsafe extern "system" fn SetRenderTarget(
+    this: *mut c_void,
+    index: u32,
+    surface: *mut c_void,
+) -> HRESULT {
+    let proxy = unsafe { &*this.cast::<Device>() };
+    let mut state = match proxy.borrow() {
+        Ok(s) => s,
+        Err(e) => return e.code(),
+    };
+    proxy.replay_changed.store(true, Relaxed);
+    let native = &proxy.native;
+    let recorded = if index == 0 && state.batch.as_ref().is_some_and(|b| b.offscreen.is_some()) {
+        state.batch.take()
+    } else {
+        if state.batch.is_some() {
+            state.native_reason = Some("SetRenderTarget");
+        }
+        if let Err(e) = state.flush(native) {
+            return e.code();
+        }
+        None
+    };
+    // SAFETY: the owner supplies the same native reference (or null for
+    // secondary outputs). Only publish a pass after a successful switch.
+    let hr = unsafe { (native.vtable().SetRenderTarget)(native.as_raw(), index, surface) };
+    if hr.is_ok() && (1..4).contains(&index) {
+        if surface.is_null() {
+            state.extra_outputs &= !(1 << index);
+        } else {
+            state.extra_outputs |= 1 << index;
+        }
+    }
+    if hr.is_ok()
+        && index == 0
+        && let Some(next) = unsafe { IDirect3DSurface9::from_raw_borrowed(&surface) }
+    {
+        state.targets.switched(recorded, next);
+    } else {
+        state.targets.forget();
+    }
+    hr
 }
 
 unsafe extern "system" fn GetTexture(
@@ -281,7 +339,7 @@ unsafe extern "system" fn UpdateTexture(
         // A dynamic destination is never a render target. Earlier draws keep
         // immutable texture versions, so a system-memory upload can run now.
         let (dest, dynamic) = textures::native(dest, true);
-        if !dynamic && let Err(e) = device.fallback("UpdateTexture") {
+        if !dynamic && let Err(e) = device.fallback("UpdateTexture", Access::Write) {
             return e.code();
         }
         let d = &device.native;
@@ -431,7 +489,9 @@ unsafe extern "system" fn DrawPrimitiveUP(
         Ok(true) => S_OK,
         Ok(false) => {
             let native = &device.native;
-            unsafe { (native.vtable().DrawPrimitiveUP)(native.as_raw(), kind, n, vertices, stride) }
+            device.native_draw(unsafe {
+                (native.vtable().DrawPrimitiveUP)(native.as_raw(), kind, n, vertices, stride)
+            })
         }
     }
 }
@@ -459,7 +519,7 @@ unsafe extern "system" fn DrawIndexedPrimitiveUP(
         Ok(true) => S_OK,
         Ok(false) => {
             let native = &device.native;
-            unsafe {
+            device.native_draw(unsafe {
                 (native.vtable().DrawIndexedPrimitiveUP)(
                     native.as_raw(),
                     kind,
@@ -471,7 +531,7 @@ unsafe extern "system" fn DrawIndexedPrimitiveUP(
                     vertices,
                     stride,
                 )
-            }
+            })
         }
     }
 }
@@ -572,7 +632,7 @@ unsafe extern "system" fn ProcessVertices(
     // old staging bytes must no longer be used to prepare a future frame.
     unsafe {
         let device = &*this.cast::<Device>();
-        if let Err(e) = device.fallback("ProcessVertices") {
+        if let Err(e) = device.fallback("ProcessVertices", Access::Native) {
             return e.code();
         }
         let d = &device.native;
@@ -601,7 +661,9 @@ unsafe extern "system" fn DrawPrimitive(
         Ok(true) => S_OK,
         Ok(false) => {
             let native = &device.native;
-            unsafe { (native.vtable().DrawPrimitive)(native.as_raw(), kind, start, n) }
+            device.native_draw(unsafe {
+                (native.vtable().DrawPrimitive)(native.as_raw(), kind, start, n)
+            })
         }
     }
 }
@@ -626,7 +688,7 @@ unsafe extern "system" fn DrawIndexedPrimitive(
         Ok(true) => S_OK,
         Ok(false) => {
             let native = &device.native;
-            unsafe {
+            device.native_draw(unsafe {
                 (native.vtable().DrawIndexedPrimitive)(
                     native.as_raw(),
                     kind,
@@ -636,7 +698,7 @@ unsafe extern "system" fn DrawIndexedPrimitive(
                     start,
                     n,
                 )
-            }
+            })
         }
     }
 }

@@ -190,6 +190,8 @@ enum Scene {
     Reset,
     Tiles,
     Sprites,
+    Targets,
+    TargetChain,
     Skin,
     Dynamic,
     Lights,
@@ -240,6 +242,16 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         common::device9(host.0).unwrap()
     };
     let expected = match scene {
+        Scene::Targets => {
+            common::targets::draw(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
+        Scene::TargetChain => {
+            let textures = common::targets::Images::new(&native);
+            textures.chain(&native, 65);
+            textures.finish_chain(&native);
+            common::read_back_buffer(&native).unwrap()
+        }
         Scene::Sprites => {
             common::sprites::draw(&native);
             common::read_back_buffer(&native).unwrap()
@@ -396,6 +408,8 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 | Scene::CompactMasks
                 | Scene::Viewports
                 | Scene::Sprites
+                | Scene::Targets
+                | Scene::TargetChain
         ) {
             let (name, uploads, draws) = if let Scene::Effect(profile) = scene {
                 common::effects::Effect::new(&d, profile).draw(&d, true);
@@ -458,6 +472,14 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
             } else if matches!(scene, Scene::Sprites) {
                 common::sprites::draw(&d);
                 ("sprites", 3, 131)
+            } else if matches!(scene, Scene::Targets) {
+                common::targets::draw(&d);
+                ("targets", 6, 2)
+            } else if matches!(scene, Scene::TargetChain) {
+                let textures = common::targets::Images::new(&d);
+                textures.chain(&d, 65);
+                textures.finish_chain(&d);
+                ("target_chain", 8, 1)
             } else if matches!(scene, Scene::Viewports) {
                 common::viewports::draw(
                     &d,
@@ -627,6 +649,8 @@ fn main() -> std::io::Result<()> {
                 Scene::Reset,
                 Scene::Tiles,
                 Scene::Sprites,
+                Scene::Targets,
+                Scene::TargetChain,
                 Scene::Skin,
                 Scene::Dynamic,
                 Scene::Lights,

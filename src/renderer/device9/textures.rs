@@ -1,5 +1,5 @@
 use super::super::{Assets, MipFilter, Texture, invalid};
-use super::{Batch, CAPTURE_BYTES};
+use super::Batch;
 use std::hash::{Hash, Hasher};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -25,12 +25,24 @@ impl Hash for Level {
 
 #[derive(Hash, PartialEq, Eq)]
 pub(super) struct Surface {
+    pub target: Option<usize>,
     size: [u32; 2],
     format: u32,
     levels: Vec<Arc<Level>>,
 }
 
 impl Surface {
+    // The marker is resolved to the D3D11 view of this particular frame.
+    // Workers never receive a pointer to a Direct3D 9 COM object.
+    pub fn rendered(key: usize, size: [u32; 2], format: D3DFORMAT) -> Arc<Self> {
+        Arc::new(Self {
+            target: Some(key),
+            size,
+            format: format.0,
+            levels: Vec::new(),
+        })
+    }
+
     pub fn upload(&self, assets: &Assets, pool: &crate::executor::Executor) -> Result<Texture> {
         let levels: Vec<_> = self
             .levels
@@ -154,6 +166,19 @@ pub(super) fn capture(
             source.GetLevelCount()
         }
     };
+    let key = source.as_raw().addr();
+    if desc.Pool == D3DPOOL_DEFAULT && desc.Usage == D3DUSAGE_RENDERTARGET as u32 && count == 1 {
+        return batch
+            .textures
+            .get(&key)
+            .filter(|s| {
+                s.target == Some(key)
+                    && s.size == [desc.Width, desc.Height]
+                    && s.format == desc.Format.0
+            })
+            .cloned()
+            .ok_or_else(|| invalid("missing render texture pass"));
+    }
     let dynamic = desc.Pool == D3DPOOL_DEFAULT && desc.Usage == D3DUSAGE_DYNAMIC as u32;
     if (desc.Pool != D3DPOOL_MANAGED && !dynamic)
         || !(1..=4096).contains(&desc.Width)
@@ -163,7 +188,6 @@ pub(super) fn capture(
     {
         return Err(invalid("unsupported texture storage or size"));
     }
-    let key = source.as_raw().addr();
     let size = [desc.Width, desc.Height];
     let format = desc.Format.0;
     // Addresses are hints. Only our live owner can confirm that a particular
@@ -188,7 +212,7 @@ pub(super) fn capture(
     let previous = current
         .or(hint.as_ref())
         .filter(|s| s.size == size && s.format == format);
-    let mut remaining = CAPTURE_BYTES - batch.bytes;
+    let mut remaining = batch.byte_limit - batch.bytes;
     let mut levels = Vec::with_capacity(count as usize);
     for i in 0..count {
         let old = previous.and_then(|s| s.levels.get(i as usize));
@@ -236,12 +260,13 @@ pub(super) fn capture(
         old.clone()
     } else {
         Arc::new(Surface {
+            target: None,
             size,
             format,
             levels,
         })
     };
-    batch.bytes = CAPTURE_BYTES - remaining;
+    batch.bytes = batch.byte_limit - remaining;
     batch.textures.insert(key, image.clone());
     Ok(image)
 }

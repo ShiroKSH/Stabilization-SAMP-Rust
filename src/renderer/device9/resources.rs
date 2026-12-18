@@ -169,6 +169,7 @@ impl Cache {
         extent: [u32; 2],
         pool: &Executor,
         totals: &mut Totals,
+        rendered: &HashMap<usize, Texture>,
     ) -> Result<Frame> {
         // Adjacent instances share a single immutable geometry snapshot.
         // Keep all material changes and transforms in submission order.
@@ -220,6 +221,7 @@ impl Cache {
             previous_textures: batch
                 .textures
                 .iter()
+                .filter(|(_, data)| data.target.is_none())
                 .map(|(&key, data)| (key, Arc::downgrade(data)))
                 .collect(),
             ..Default::default()
@@ -239,6 +241,16 @@ impl Cache {
                 }
             }
             for texture in group.iter().flat_map(|p| p.material.textures()).flatten() {
+                if let Some(key) = texture.target {
+                    // A reused D3D9 address never identifies last frame's GPU contents.
+                    let image = rendered
+                        .get(&key)
+                        .ok_or_else(|| invalid("missing texture attachment"))?;
+                    next.textures
+                        .entry(texture.clone())
+                        .or_insert_with(|| Slot::from(Ok(image.clone())));
+                    continue;
+                }
                 next.textures
                     .entry(texture.clone())
                     .or_insert_with(|| self.textures.remove(texture).unwrap_or_default());

@@ -53,6 +53,7 @@ use resource_methods;
 mod resources;
 mod stage;
 mod state;
+mod targets;
 mod textures;
 use super::merger::{self, Clear};
 use super::{Anisotropy, Assets, Driver, Frame, Progress, RenderWorker, Renderer, invalid};
@@ -111,6 +112,9 @@ pub(crate) struct FrameWork {
 }
 
 struct Batch {
+    offscreen: Option<targets::Attachment>,
+    byte_limit: usize,
+    packet_limit: usize,
     target: IDirect3DSurface9,
     pool: Arc<Executor>,
     texture_work: Report,
@@ -138,6 +142,8 @@ struct State {
     #[cfg(target_arch = "x86")]
     game: Option<Arc<crate::game_device::Metrics>>,
     cache: resources::Cache,
+    targets: targets::Targets,
+    extra_outputs: u32,
     layout: declaration::Cache,
     programs: super::shaders::Cache,
     outputs: super::merger::Cache,
@@ -300,6 +306,8 @@ impl Adapter {
             #[cfg(target_arch = "x86")]
             game: None,
             cache: Default::default(),
+            targets: Default::default(),
+            extra_outputs: targets::extra_outputs(native),
             layout: Default::default(),
             programs: Default::default(),
             outputs: Default::default(),
@@ -448,7 +456,7 @@ impl Adapter {
     }
 
     pub fn close(&self) -> Result<()> {
-        self.inner().fallback("close")?;
+        self.inner().fallback("close", interface::Access::Native)?;
         self.inner().borrow()?.stop();
         Ok(())
     }
@@ -472,6 +480,7 @@ impl Adapter {
 
 impl State {
     fn report_frame(&mut self, translated: bool) {
+        self.targets.forget();
         #[cfg(target_arch = "x86")]
         if let Some(game) = &self.game {
             use crate::game_device::Output;
@@ -499,11 +508,13 @@ impl State {
                 self.retry_at = Some(Instant::now() + Duration::from_secs(2));
                 self.cache = Default::default();
                 self.layout = Default::default();
+                self.targets = Default::default();
             }
         }
         self.native_reason = None;
     }
     fn stop(&mut self) {
+        self.targets = Default::default();
         self.outputs = Default::default();
         self.programs = Default::default();
         self.mouse = None;
@@ -548,7 +559,7 @@ impl State {
         let Some(batch) = self.batch.take() else {
             return Ok(());
         };
-        if batch.packets.is_empty() {
+        if batch.packets.is_empty() || batch.offscreen.is_some() {
             return Ok(());
         }
         // An unsupported draw or target dependency must observe the old
@@ -617,9 +628,18 @@ impl State {
             .batch
             .as_ref()
             .ok_or_else(|| invalid("no complete scene"))?;
-        let frame =
-            self.cache
-                .prepare(batch, &self.assets, self.size, &self.pool, &mut self.totals)?;
+        let prior = self
+            .targets
+            .prepare(batch, &self.assets, &mut self.totals)?;
+        let frame = self.cache.prepare(
+            batch,
+            &self.assets,
+            self.size,
+            &self.pool,
+            &mut self.totals,
+            &prior.images,
+        )?;
+        self.cache.work.include(prior.work);
         let camera = batch
             .mouse
             .as_ref()
@@ -644,7 +664,13 @@ impl State {
                 });
             self.history.capture(now, interval, poses)
         });
-        worker.submit_scene(frame, projection, camera.and(batch.mouse.clone()), motion)?;
+        worker.submit_scene(
+            frame,
+            projection,
+            camera.and(batch.mouse.clone()),
+            motion,
+            prior.passes,
+        )?;
         Ok(())
     }
 }
@@ -684,12 +710,22 @@ impl Device {
         clear: impl FnOnce() -> windows::core::HRESULT,
     ) -> Option<windows::core::HRESULT> {
         let mut state = self.borrow().ok()?;
-        let count = state.batch.as_ref()?.packets.len();
-        if count == 0 || self.full_clear(&state, area).is_none() {
+        let batch = state.batch.as_ref()?;
+        let count = batch.packets.len();
+        if count == 0 {
             return None;
         }
+        let (size, samples) = if let Some(output) = &batch.offscreen {
+            if !output.covers(self, area, &batch.target) {
+                return None;
+            }
+            (output.size, 1)
+        } else {
+            self.full_clear(&state, area)?;
+            (state.size, state.samples)
+        };
         let has_stencil = flags & D3DCLEAR_STENCIL as u32 != 0;
-        if !merger::matching_depth(&self.native, state.size, state.samples, has_stencil) {
+        if !merger::matching_depth(&self.native, size, samples, has_stencil) {
             return None;
         }
         let batch = state.batch.as_mut()?;
@@ -731,6 +767,7 @@ impl Device {
     ) {
         let Ok(mut state) = self.borrow() else { return };
         if state.phase != Phase::Ready
+            || state.extra_outputs != 0
             || state
                 .retry_at
                 .is_some_and(|deadline| Instant::now() < deadline)
@@ -738,9 +775,18 @@ impl Device {
         {
             return;
         }
-        let Some(target) = self.full_clear(&state, area) else {
-            return;
+        let (target, offscreen) = match self.full_clear(&state, area) {
+            Some(surface) => (surface, None),
+            None => {
+                let Some((surface, attachment)) = targets::Attachment::detect(self, area) else {
+                    return;
+                };
+                (surface, Some(attachment))
+            }
         };
+        let (extent, samples) = offscreen
+            .as_ref()
+            .map_or((state.size, state.samples), |a| (a.size, 1));
         let [b, g, r, a] = color.to_le_bytes();
         // Only a valid clear can start a retry. Repeated Present calls
         // without geometry must not push the deadline into the future.
@@ -755,6 +801,14 @@ impl Device {
             state.filter = Some((Instant::now(), state.assets.recommended_anisotropy()));
         }
         let mut batch = previous.unwrap_or_else(|| Batch {
+            byte_limit: CAPTURE_BYTES - state.targets.bytes(),
+            packet_limit: MAX_PACKETS - state.targets.packets(),
+            previous_textures: if offscreen.is_some() {
+                HashMap::new()
+            } else {
+                std::mem::take(&mut state.cache.previous_textures)
+            },
+            offscreen,
             target,
             pool: state.pool.clone(),
             texture_work: Default::default(),
@@ -767,15 +821,12 @@ impl Device {
             packets: Vec::new(),
             state_blocks: 0,
             textures: HashMap::new(),
-            previous_textures: std::mem::take(&mut state.cache.previous_textures),
             bytes: 0,
         });
         // A depth-only clear cannot start an independent colour frame. Merge
         // full clears only until the first draw or a native target barrier.
         if flags & D3DCLEAR_ZBUFFER as u32 != 0 {
-            if depth != 1.
-                && !merger::matching_depth(&self.native, state.size, state.samples, false)
-            {
+            if depth != 1. && !merger::matching_depth(&self.native, extent, samples, false) {
                 return;
             }
             batch.depth = Some(Clear {
@@ -784,16 +835,19 @@ impl Device {
             });
         }
         if flags & D3DCLEAR_STENCIL as u32 != 0 {
-            batch.stencil = merger::matching_depth(&self.native, state.size, state.samples, true)
-                .then_some(Clear {
+            batch.stencil =
+                merger::matching_depth(&self.native, extent, samples, true).then_some(Clear {
                     after: 0,
                     value: stencil as u8,
                 });
         }
         if flags & D3DCLEAR_TARGET as u32 != 0 {
             batch.clear = Some([r, g, b, a].map(|x| f32::from(x) / 255.));
-            batch.mouse = state.mouse.as_ref().and_then(super::camera::Mouse::sample);
-            batch.filtering = state.filter.map_or(Anisotropy::Off, |(_, a)| a);
+            state.targets.expose(&mut batch);
+            if batch.offscreen.is_none() {
+                batch.mouse = state.mouse.as_ref().and_then(super::camera::Mouse::sample);
+                batch.filtering = state.filter.map_or(Anisotropy::Off, |(_, a)| a);
+            }
         }
         state.batch = Some(batch);
     }
@@ -818,6 +872,7 @@ impl Device {
         state.history = Default::default();
         state.layout = Default::default();
         state.cache = Default::default();
+        state.targets = Default::default();
         state.lights = Default::default();
         self.replay_changed.store(true, Relaxed);
         if let Some(mouse) = &state.mouse {
@@ -867,16 +922,44 @@ impl Device {
             Err(TryRecvError::Disconnected) => Err(Error::from_hresult(E_FAIL)),
         })?;
         state.lights = lights::Slots::initial(&self.native);
+        state.extra_outputs = targets::extra_outputs(&self.native);
         state.size = size;
         state.samples = samples;
         Ok(())
     }
-    fn fallback(&self, reason: &'static str) -> Result<()> {
+    fn fallback(&self, reason: &'static str, access: interface::Access) -> Result<()> {
+        use interface::Access;
         let mut state = self.borrow()?;
+        if let Some(batch) = &mut state.batch
+            && batch.offscreen.is_some()
+        {
+            match access {
+                Access::Read => return Ok(()),
+                Access::Depth => {
+                    // Recorded draws own their clear stamps. Future draws
+                    // need a new clear before relying on a replaced surface.
+                    batch.depth = None;
+                    batch.stencil = None;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if matches!(access, Access::Write) {
+            state.targets.forget();
+        }
         if state.batch.is_some() {
             state.native_reason = Some(reason);
         }
         state.flush(&self.native)
+    }
+    fn native_draw(&self, result: windows::core::HRESULT) -> windows::core::HRESULT {
+        if result.is_err()
+            && let Ok(mut state) = self.borrow()
+        {
+            state.batch = None;
+        }
+        result
     }
     unsafe fn record(&self, raw: RawDraw) -> Result<bool> {
         let mut state = self.borrow()?;
@@ -884,7 +967,7 @@ impl Device {
         let Some(batch) = &mut state.batch else {
             return Ok(false);
         };
-        if batch.clear.is_none() || !state.scene || batch.packets.len() >= MAX_PACKETS {
+        if batch.clear.is_none() || !state.scene || batch.packets.len() >= batch.packet_limit {
             state.native_reason = Some(if batch.clear.is_none() {
                 "missing_colour"
             } else if !state.scene {
@@ -896,6 +979,10 @@ impl Device {
             return Ok(false);
         }
         let immediate = raw.immediate();
+        let (extent, samples) = batch
+            .offscreen
+            .as_ref()
+            .map_or((state.size, state.samples), |a| (a.size, 1));
         let mut stage = "declaration";
         let result = state
             .layout
@@ -904,15 +991,8 @@ impl Device {
                 stage = "shader";
                 let program = state.programs.capture(&self.native, input.fvf)?;
                 stage = "material";
-                let mut material = Material::read(
-                    self,
-                    input,
-                    state.size,
-                    state.samples,
-                    batch,
-                    &state.lights,
-                    program,
-                )?;
+                let mut material =
+                    Material::read(self, input, extent, samples, batch, &state.lights, program)?;
                 stage = "output";
                 material.output = state.outputs.capture(
                     &self.native,
@@ -928,14 +1008,14 @@ impl Device {
                 raw.capture(
                     self,
                     material,
-                    state.samples,
+                    samples,
                     batch,
                     !self.replay_changed.swap(false, Relaxed),
                 )
             })
             .and_then(|packet| {
                 let bytes = packet.captured_bytes(batch.packets.last());
-                if bytes > CAPTURE_BYTES - batch.bytes
+                if bytes > batch.byte_limit - batch.bytes
                     || (packet.has_state() && batch.state_blocks >= MAX_STATE_BLOCKS)
                 {
                     stage = "budget";
@@ -956,7 +1036,9 @@ impl Device {
         };
         // Both UP variants clear stream zero. Indexed UP also clears the current
         // index buffer. Preserve those observable side effects on the native device.
-        if let Some(indexed) = immediate {
+        if batch.offscreen.is_none()
+            && let Some(indexed) = immediate
+        {
             unsafe {
                 self.native.SetStreamSource(0, None, 0, 0)?;
                 if indexed {
@@ -967,6 +1049,11 @@ impl Device {
         batch.bytes += bytes;
         batch.state_blocks += usize::from(packet.has_state());
         batch.packets.push(packet);
+        if batch.offscreen.is_some() {
+            // The application's native texture remains the authoritative
+            // image for any later access outside the translated main scene.
+            return Ok(false);
+        }
         state.totals.accepted_draws += 1;
         Ok(true)
     }
@@ -974,7 +1061,10 @@ impl Device {
         let mut state = self.borrow()?;
         if full
             && !state.scene
-            && state.batch.as_ref().is_some_and(|b| !b.packets.is_empty())
+            && state
+                .batch
+                .as_ref()
+                .is_some_and(|b| b.offscreen.is_none() && !b.packets.is_empty())
             && unsafe { self.native.TestCooperativeLevel().is_ok() }
         {
             match state.send() {

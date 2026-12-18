@@ -175,7 +175,7 @@ pub(super) fn samples(mode: D3DMULTISAMPLE_TYPE, quality: u32) -> Result<u32> {
         _ => Err(invalid("unsupported D3D9 multisample pattern")),
     }
 }
-fn viewport(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<Option<D3D11_VIEWPORT>> {
+pub(super) fn viewport(d: &IDirect3DDevice9, extent: [u32; 2]) -> Result<Option<D3D11_VIEWPORT>> {
     let mut view = D3DVIEWPORT9::default();
     // SAFETY: the owner thread reads the current viewport, including state block changes.
     unsafe { d.GetViewport(&mut view)? };
@@ -633,7 +633,7 @@ impl Material {
             }
             Ok(value)
         };
-        // A batch retains its verified back buffer until Present or a barrier.
+        // A batch retains its verified colour attachment until a switch or Present.
         // Check for a target switch every draw without querying the swap chain again.
         let current = unsafe { d.GetRenderTarget(0)? };
         let viewport = viewport(d, extent)?;

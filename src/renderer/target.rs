@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Result;
 
+#[derive(Clone)]
 pub(super) struct Target {
     pub width: u32,
     pub height: u32,
@@ -43,6 +44,21 @@ impl Target {
         samples: u32,
         stencil: bool,
     ) -> Result<Self> {
+        Self::create(device, width, height, samples, stencil, false)
+    }
+
+    pub fn sampled(device: &ID3D11Device, [width, height]: [u32; 2], opaque: bool) -> Result<Self> {
+        Self::create(device, width, height, 1, true, opaque)
+    }
+
+    fn create(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        samples: u32,
+        stencil: bool,
+        opaque: bool,
+    ) -> Result<Self> {
         if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
             return Err(invalid("invalid render target size"));
         }
@@ -52,6 +68,8 @@ impl Target {
         let rgba = D3D11_TEXTURE2D_DESC {
             Format: if samples > 1 {
                 DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            } else if opaque {
+                DXGI_FORMAT_B8G8R8X8_UNORM
             } else {
                 DXGI_FORMAT_B8G8R8A8_UNORM
             },

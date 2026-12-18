@@ -149,6 +149,21 @@ impl Assets {
             && texture.is_none_or(|t| Arc::ptr_eq(&self.owner, &t.0.owner))
     }
 
+    pub(super) fn sampled_target(&self, target: &super::Target) -> Result<Texture> {
+        // SAFETY: this single-sample color attachment was created on our
+        // device with both render-target and shader-resource bind flags.
+        let view = unsafe {
+            output(|out| {
+                self.device
+                    .CreateShaderResourceView(&target.color, None, Some(out))
+            })?
+        };
+        Ok(Texture(Arc::new(Image {
+            view,
+            owner: self.owner.clone(),
+        })))
+    }
+
     fn upload<T>(&self, data: &[T], bind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer> {
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: u32::try_from(size_of_val(data)).map_err(|_| invalid("oversized buffer"))?,
