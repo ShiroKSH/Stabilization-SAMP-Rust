@@ -113,6 +113,57 @@ fn write_line(log: &Path, message: std::fmt::Arguments<'_>) {
     let _ = writeln!(file, "{now} {message}");
 }
 
+fn intervals(mode: Result<&Engine, &'static str>) -> impl FnMut() -> String {
+    let mut clock = crate::counters::ProcessMeter::start();
+    let mut threads = crate::counters::threads::Meter::start();
+    let mut details = mode.map(|r| (r, r.pool.worker_ids(), r.pool.activity()));
+    move || {
+        let distribution = threads.read();
+        let cores = clock
+            .read()
+            .map_or_else(|| "unavailable".into(), |n| format!("{n:.2}"));
+        let affinity = hardware::masks()
+            .map_or_else(|_| "unavailable".into(), |(mask, _)| format!("{mask:08X}"));
+        match &mut details {
+            Ok((runtime, worker_ids, activity)) => {
+                let (s, callers) = runtime.stats.sample_by_caller();
+                let next = runtime.pool.activity();
+                let lanes = crate::counters::WorkerDelta::new(activity, &next);
+                let attribution = distribution.attribution(&callers, worker_ids);
+                let render = crate::renderer::bridge::session_status();
+                let device = crate::game_device::status();
+                let row = format!(
+                    "{s} process_cores={cores} {distribution} {attribution} {lanes} {render} {device} affinity={affinity}"
+                );
+                *activity = next;
+                row
+            }
+            Err(reason) => format!(
+                "status=monitor reason={reason} process_cores={cores} {distribution} affinity={affinity}"
+            ),
+        }
+    }
+}
+
+fn monitor(log: &Path, seconds: u32, mode: Result<&Engine, &'static str>) -> bool {
+    if let Err(reason) = mode {
+        let mask = hardware::masks().map_or(0, |(mask, _)| mask);
+        write_line(
+            log,
+            format_args!("status=skipped reason={reason} affinity={mask:08X}"),
+        );
+    }
+    if seconds == 0 {
+        return true;
+    }
+    let period = Duration::from_secs(u64::from(seconds));
+    let mut read = intervals(mode);
+    loop {
+        std::thread::sleep(period);
+        write_line(log, format_args!("{}", read()));
+    }
+}
+
 fn connect(settings: Settings, log: &Path) -> bool {
     let Some(table) = lookup() else { return false };
     std::thread::sleep(Duration::from_millis(100));
@@ -128,30 +179,17 @@ fn connect(settings: Settings, log: &Path) -> bool {
             .iter()
             .all(|&p| page_contains(p, 1, &[PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE]))
     {
-        write_line(
-            log,
-            format_args!("status=skipped reason=nonstandard_callbacks"),
-        );
-        return true;
+        return monitor(log, settings.log_seconds, Err("nonstandard_callbacks"));
     }
     let before = hardware::masks().map_or(0, |m| m.0);
     let Ok(topology) = Layout::discover(settings.expand, settings.threads) else {
-        write_line(log, format_args!("status=skipped reason=processor_query"));
-        return true;
+        return monitor(log, settings.log_seconds, Err("processor_query"));
     };
     if topology.helpers() == 0 {
-        write_line(
-            log,
-            format_args!(
-                "status=skipped reason=single_cpu affinity={:08X}",
-                topology.mask
-            ),
-        );
-        return true;
+        return monitor(log, settings.log_seconds, Err("single_cpu"));
     }
     let Ok(pool) = Executor::new(topology.helpers()) else {
-        write_line(log, format_args!("status=skipped reason=thread_pool"));
-        return true;
+        return monitor(log, settings.log_seconds, Err("thread_pool"));
     };
     // SAFETY: both entries matched the stock RenderWare callbacks in this edition.
     let fallback = DEFAULTS.map(|p| unsafe { std::mem::transmute::<usize, Native>(p) });
@@ -176,8 +214,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
     // SAFETY: recheck the allocation and live engine after creating the worker pool.
     let slots = unsafe { [12, 20].map(|i| AtomicUsize::from_ptr((table + i) as *mut usize)) };
     if LIVE.set(stage).is_err() || !install(slots, fallback) {
-        write_line(log, format_args!("status=skipped reason=callback_changed"));
-        return true;
+        return monitor(log, settings.log_seconds, Err("callback_changed"));
     }
     if settings.windowed_d3d9 {
         crate::game_device::arm(
@@ -202,44 +239,11 @@ fn connect(settings: Settings, log: &Path) -> bool {
             settings.batch
         ),
     );
-    if settings.log_seconds > 0
-        && let Some(runtime) = LIVE.get()
-    {
-        let period = Duration::from_secs(u64::from(settings.log_seconds));
-        let mut clock = crate::counters::ProcessMeter::start();
-        let mut threads = crate::counters::threads::Meter::start();
-        let worker_ids = runtime.pool.worker_ids();
-        let mut activity = runtime.pool.activity();
-        loop {
-            std::thread::sleep(period);
-            let (s, callers) = runtime.stats.sample_by_caller();
-            let next = runtime.pool.activity();
-            let lanes = crate::counters::WorkerDelta::new(&activity, &next);
-            let distribution = threads.read();
-            let attribution = distribution.attribution(&callers, &worker_ids);
-            let graphics = format!(
-                "{} {}",
-                crate::renderer::bridge::session_status(),
-                crate::game_device::status()
-            );
-            match clock.read() {
-                Some(cores) => write_line(
-                    log,
-                    format_args!(
-                        "{s} process_cores={cores:.2} {distribution} {attribution} {lanes} {graphics}"
-                    ),
-                ),
-                None => write_line(
-                    log,
-                    format_args!(
-                        "{s} process_cores=unavailable {distribution} {attribution} {lanes} {graphics}"
-                    ),
-                ),
-            }
-            activity = next;
-        }
-    }
-    true
+    monitor(
+        log,
+        settings.log_seconds,
+        LIVE.get().ok_or("callback_changed"),
+    )
 }
 
 fn start(module: HMODULE) {
@@ -303,4 +307,64 @@ unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut c_void) 
         }
     }
     1
+}
+
+#[test]
+fn process_only_samples_never_report_work_by_absent_helpers() {
+    let before = hardware::masks().unwrap().0;
+    let mut read = intervals(Err("nonstandard_callbacks"));
+    std::thread::sleep(Duration::from_millis(20));
+    for _ in 0..2 {
+        let line = read();
+        println!("{line}");
+        assert!(line.starts_with("status=monitor reason=nonstandard_callbacks process_cores="));
+        assert!(line.contains(" top3_ms=") && line.contains(" top3_pct="));
+        assert!(line.ends_with(&format!(" affinity={before:08X}")));
+        for field in [
+            "observed_cpus=",
+            "helper_elements=",
+            "peak_tasks=",
+            "worker_ms=",
+            "renderer=",
+        ] {
+            assert!(!line.contains(field));
+        }
+    }
+    assert_eq!(hardware::masks().unwrap().0, before);
+}
+
+#[test]
+fn active_samples_keep_separate_process_and_helper_counters() {
+    use crate::geometry::Triple;
+    unsafe extern "C" fn unused(
+        dst: *mut Triple,
+        _: *const Triple,
+        _: i32,
+        _: *const f32,
+    ) -> *mut Triple {
+        dst
+    }
+    let engine = Engine {
+        pool: Executor::new(1).unwrap().into(),
+        cutoff: 65536,
+        burst: 0,
+        fallback: [unused; 2],
+        stats: Default::default(),
+    };
+    let mut read = intervals(Ok(&engine));
+    engine.stats.call(3, true);
+    engine.stats.local(3);
+    let first = read();
+    assert!(first.starts_with("points=1 directions=0 max_batch=3 local_elements=3"));
+    for field in [
+        "process_cores=",
+        "top3_ms=",
+        "worker_ms=",
+        "renderer=",
+        "d3d9=",
+        "affinity=",
+    ] {
+        assert!(first.contains(field), "{first}");
+    }
+    assert!(read().starts_with("points=0 directions=0 max_batch=0 local_elements=0"));
 }
