@@ -18,7 +18,7 @@ pub(super) fn spec(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -117,6 +117,9 @@ impl Target {
                 );
             }
             ctx.Unmap(staging, 0);
+        }
+        for pixel in &mut pixels {
+            pixel.swap(0, 2);
         }
         Ok(pixels)
     }

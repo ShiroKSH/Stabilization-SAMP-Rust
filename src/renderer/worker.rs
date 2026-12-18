@@ -10,6 +10,7 @@ pub struct Progress {
     pub submitted: u64,
     pub replaced: u64,
     pub rendered: u64,
+    pub output_busy: u64,
     pub completed: u64,
     pub latest: Option<Result<FrameStats>>,
 }
@@ -67,14 +68,18 @@ impl RenderWorker {
         let assets = renderer.assets();
         let thread = Builder::new().name("samp-render".into()).spawn(move || {
             while let Some((id, frame)) = receiver.receive() {
+                let mut busy = false;
                 let result = renderer.draw(&frame, &pool).and_then(|stats| {
                     if renderer.display.is_some() {
                         renderer.present()?;
+                    } else if renderer.publisher.is_some() {
+                        busy = renderer.publish()?.is_none();
                     }
                     Ok(stats)
                 });
                 let mut queue = receiver.queue.lock().unwrap();
                 queue.progress.completed = id;
+                queue.progress.output_busy += u64::from(busy);
                 queue.progress.rendered += u64::from(result.is_ok());
                 if result.is_err() {
                     queue.stop = true;

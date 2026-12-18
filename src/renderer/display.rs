@@ -30,7 +30,7 @@ impl Renderer {
     /// The window must not have another swap chain. Continue pumping its messages
     /// while a render worker presents or shuts down.
     pub fn attach_window(&mut self, window: HWND, vsync: bool) -> Result<()> {
-        if self.display.is_some() || window.is_invalid() {
+        if self.display.is_some() || self.publisher.is_some() || window.is_invalid() {
             return Err(invalid("invalid window or already attached"));
         }
         let mut owner = 0;

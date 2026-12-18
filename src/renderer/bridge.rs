@@ -6,14 +6,20 @@
 //! at a time. Pump window messages between stop and finish. Only unload after a
 //! successful finish or a terminal failure that closed the session.
 use super::d3d9::{Indices, Stream};
-use super::{Blend, Draw, Driver, Frame, Matrix, Mesh, RenderWorker, Renderer, Texture, invalid};
+use super::{
+    Blend, Draw, Driver, Frame, Matrix, Mesh, RenderWorker, Renderer, SharedFrames, Texture,
+    invalid,
+};
 use crate::{executor::Executor, hardware::Layout};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{E_FAIL, E_POINTER, HWND};
-use windows::Win32::Graphics::Direct3D9::{D3DFORMAT, D3DPRIMITIVETYPE};
-use windows::core::{Error, Result};
+use windows::Win32::Graphics::Direct3D9::{
+    D3DFORMAT, D3DPRIMITIVETYPE, IDirect3DDevice9Ex, IDirect3DSurface9,
+};
+use windows::core::{Error, IUnknown, Interface, Result};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 pub const SOFTWARE: u32 = 1;
@@ -132,6 +138,16 @@ pub struct Api {
 }
 pub type Entry = extern "C" fn() -> *const Api;
 
+/// Optional shared output on the producer thread. Pass a borrowed COM interface
+/// to open and copy. The host still submits frames and stops through Api.
+#[repr(C)]
+pub struct Output9 {
+    pub bytes: u32,
+    pub open: unsafe extern "C" fn(*const Options, *mut c_void) -> i32,
+    pub copy: unsafe extern "C" fn(*mut c_void, *mut u64) -> i32,
+}
+pub type OutputEntry = extern "C" fn() -> *const Output9;
+
 struct Active {
     owner: u32,
     size: [u32; 2],
@@ -141,6 +157,10 @@ struct Active {
     images: HashMap<u32, Texture>,
 }
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+thread_local! {
+    // The device is single-threaded. Only the producer retains the 9Ex reader.
+    static READER:RefCell<Option<SharedFrames>>=const{RefCell::new(None)};
+}
 
 fn caller() -> u32 {
     // SAFETY: this API has no preconditions.
@@ -170,6 +190,9 @@ unsafe fn read<'a, T>(record: *const T) -> Result<&'a T> {
 }
 
 unsafe extern "C" fn open(input: *const Options) -> i32 {
+    unsafe { start(input, None) }
+}
+unsafe fn start(input: *const Options, legacy: Option<&IDirect3DDevice9Ex>) -> i32 {
     enter(|slot| {
         let cfg = unsafe { read(input)? };
         if slot.is_some() || cfg.threads > 32 || cfg.flags & !(SOFTWARE | VSYNC) != 0 {
@@ -182,15 +205,26 @@ unsafe extern "C" fn open(input: *const Options) -> i32 {
         };
         let [w, h] = cfg.size;
         let mut renderer = Renderer::new(driver, w, h)?;
-        if !cfg.window.is_null() {
+        let reader = if let Some(device) = legacy {
+            if !cfg.window.is_null() || cfg.flags != 0 {
+                return Err(invalid("shared output requires hardware and no window"));
+            }
+            Some(renderer.share_with(device)?)
+        } else if !cfg.window.is_null() {
             renderer.attach_window(HWND(cfg.window), cfg.flags & VSYNC != 0)?;
-        }
+            None
+        } else {
+            None
+        };
         let layout =
             Layout::discover(false, cfg.threads).map_err(|_| Error::from_hresult(E_FAIL))?;
         let pool =
             Arc::new(Executor::new(layout.helpers()).map_err(|_| Error::from_hresult(E_FAIL))?);
         let worker =
             RenderWorker::spawn(renderer, pool.clone()).map_err(|_| Error::from_hresult(E_FAIL))?;
+        if reader.is_some() {
+            READER.replace(reader);
+        }
         *slot = Some(Active {
             owner: caller(),
             size: cfg.size,
@@ -200,6 +234,38 @@ unsafe extern "C" fn open(input: *const Options) -> i32 {
             images: HashMap::new(),
         });
         Ok(0)
+    })
+}
+
+unsafe extern "C" fn open9(input: *const Options, raw: *mut c_void) -> i32 {
+    // SAFETY: the host supplies a borrowed COM interface on its device thread.
+    let Some(unknown) = (unsafe { IUnknown::from_raw_borrowed(&raw) }) else {
+        return E_POINTER.0;
+    };
+    match unknown.cast::<IDirect3DDevice9Ex>() {
+        Ok(device) => unsafe { start(input, Some(&device)) },
+        Err(e) => e.code().0,
+    }
+}
+unsafe extern "C" fn copy9(raw: *mut c_void, serial: *mut u64) -> i32 {
+    enter(|slot| {
+        if slot.is_none() || serial.is_null() || !serial.is_aligned() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        // SAFETY: QueryInterface obtains a temporary reference only for this copy.
+        let host = unsafe { IUnknown::from_raw_borrowed(&raw) }
+            .ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        let surface = host.cast::<IDirect3DSurface9>()?;
+        let id = READER.with_borrow_mut(|current| {
+            current
+                .as_mut()
+                .ok_or_else(|| invalid("no shared output"))?
+                .copy_latest(&surface)
+        })?;
+        unsafe {
+            serial.write(id.unwrap_or(0));
+        }
+        Ok(if id.is_some() { 0 } else { PENDING })
     })
 }
 
@@ -368,6 +434,7 @@ unsafe extern "C" fn finish(pixels: *mut [u8; 4], count: u32) -> i32 {
             return Err(invalid("invalid pixel buffer length"));
         }
         let s = slot.take().ok_or_else(|| invalid("closed renderer"))?;
+        drop(READER.take());
         let (mut renderer, progress) = s.worker.join().map_err(|_| Error::from_hresult(E_FAIL))?;
         if let Some(result) = progress.latest {
             result?;
@@ -400,4 +467,15 @@ static API: Api = Api {
 #[unsafe(no_mangle)]
 pub extern "C" fn SampRendererV1() -> *const Api {
     &API
+}
+
+static OUTPUT: Output9 = Output9 {
+    bytes: size_of::<Output9>() as u32,
+    open: open9,
+    copy: copy9,
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn SampD3D9ExV1() -> *const Output9 {
+    &OUTPUT
 }

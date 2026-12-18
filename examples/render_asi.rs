@@ -1,4 +1,5 @@
 //! Load an x86 build and exercise the exported renderer without starting a game.
+mod common;
 use samp_stabilizer::renderer::{IDENTITY, bridge::*};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
@@ -121,6 +122,65 @@ fn exercise(api: &Api, flags: u32) {
     assert_eq!(mismatches, 0);
 }
 
+fn exercise_output(api: &Api, output: &Output9) {
+    use windows::core::Interface;
+    let window = common::hidden_window();
+    let device = common::device9ex(window.0);
+    let options = Options {
+        size: [128, 64],
+        ..Default::default()
+    };
+    // SAFETY: this test owns both COM references and runs entirely on their
+    // creation thread. Stop the worker and release the reader before reset.
+    unsafe {
+        let surface = device.GetRenderTarget(0).unwrap();
+        assert!((output.open)(&options, surface.as_raw()) < 0);
+        ok((output.open)(&options, device.as_raw()));
+        let mut serial = 0;
+        assert_eq!((output.copy)(surface.as_raw(), &mut serial), PENDING);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        for expected in 1..=12 {
+            let color = [expected as u8, 97, 223, 255];
+            let scene = Snapshot {
+                clear: color.map(|c| f32::from(c) / 255.),
+                view_projection: IDENTITY,
+                objects: Array::from_slice(&[]),
+            };
+            ok((api.submit)(&scene));
+            loop {
+                let hr = (output.copy)(surface.as_raw(), &mut serial);
+                if hr != PENDING {
+                    ok(hr);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "shared frame timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(serial, expected);
+            assert!(
+                common::read_back_buffer(&device)
+                    .unwrap()
+                    .iter()
+                    .all(|&p| p == color)
+            );
+        }
+        ok((api.stop)());
+        loop {
+            let hr = (api.finish)(null_mut(), 0);
+            if hr != PENDING {
+                ok(hr);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!(
+            "D3D9Ex frames={serial} compared={} differences=0",
+            serial * 128 * 64
+        );
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = std::fs::canonicalize(
@@ -151,6 +211,14 @@ fn main() -> std::io::Result<()> {
         assert_eq!(api.bytes as usize, size_of::<Api>());
         for _ in 0..2 {
             exercise(api, flags);
+        }
+        if flags == 0 {
+            let raw =
+                GetProcAddress(dll, c"SampD3D9ExV1".as_ptr().cast()).expect("missing 9Ex export");
+            let entry: OutputEntry = std::mem::transmute(raw);
+            let output = &*entry();
+            assert_eq!(output.bytes as usize, size_of::<Output9>());
+            exercise_output(api, output);
         }
         if FreeLibrary(dll) == 0 {
             return Err(std::io::Error::last_os_error());

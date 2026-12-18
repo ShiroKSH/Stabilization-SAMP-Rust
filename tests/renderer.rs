@@ -158,38 +158,9 @@ fn worker_owns_the_newest_frame() {
 
 use windows::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-struct Window(HWND);
-impl Drop for Window {
-    fn drop(&mut self) {
-        unsafe {
-            DestroyWindow(self.0.0);
-        }
-    }
-}
-fn hidden_window() -> Window {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    // SAFETY: this test owns a hidden static window and dispatches its messages
-    // on this thread until after DXGI releases the swap chain.
-    let window = unsafe {
-        CreateWindowExW(
-            0,
-            windows_sys::w!("STATIC"),
-            windows_sys::w!("Renderer test"),
-            WS_POPUP,
-            0,
-            0,
-            128,
-            64,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(std::ptr::null()),
-            std::ptr::null(),
-        )
-    };
-    assert!(!window.is_null());
-    Window(HWND(window))
-}
+#[path = "../examples/common/mod.rs"]
+mod common;
+use common::{device9ex, hidden_window, read_back_buffer};
 
 #[test]
 #[ignore = "requires a desktop session and physical D3D11 hardware"]
@@ -275,7 +246,7 @@ fn screen_vertices() -> Vec<u8> {
 }
 
 fn reference_image(window: HWND, vertices: &[u8]) -> windows::core::Result<Vec<[u8; 4]>> {
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
     assert_eq!(vertices.len(), 4 * 28);
     // SAFETY: the hardware test owns the hidden window, device and complete FVF
     // records. All D3D9 operations run on the window thread.
@@ -314,31 +285,7 @@ fn reference_image(window: HWND, vertices: &[u8]) -> windows::core::Result<Vec<[
         device.BeginScene()?;
         device.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices.as_ptr().cast(), 28)?;
         device.EndScene()?;
-        let source = device.GetRenderTarget(0)?;
-        let mut copy = None;
-        device.CreateOffscreenPlainSurface(
-            128,
-            64,
-            D3DFMT_A8R8G8B8,
-            D3DPOOL_SYSTEMMEM,
-            &mut copy,
-            null_mut(),
-        )?;
-        let copy = copy.unwrap();
-        device.GetRenderTargetData(&source, &copy)?;
-        let mut pixels = vec![[0u8; 4]; 128 * 64];
-        let mut map = D3DLOCKED_RECT::default();
-        copy.LockRect(&mut map, null(), D3DLOCK_READONLY as u32)?;
-        assert!(map.Pitch >= 512 && !map.pBits.is_null());
-        for (y, row) in pixels.chunks_exact_mut(128).enumerate() {
-            let line = map.pBits.cast::<u8>().add(y * map.Pitch as usize);
-            for (x, dest) in row.iter_mut().enumerate() {
-                let [b, g, r, a] = line.cast::<[u8; 4]>().add(x).read_unaligned();
-                *dest = [r, g, b, a];
-            }
-        }
-        copy.UnlockRect()?;
-        Ok(pixels)
+        read_back_buffer(&device)
     }
 }
 
@@ -532,4 +479,62 @@ fn legacy_rasters_check_stride_and_decode_colors() {
         renderer.draw(&frame, &pool).unwrap();
         assert_eq!(renderer.pixels().unwrap()[0], expected);
     }
+}
+
+#[test]
+#[ignore = "requires a desktop and shared D3D9Ex / D3D11 textures"]
+fn hardware_shared_output() {
+    use std::time::{Duration, Instant};
+    let host = hidden_window();
+    let device = device9ex(host.0);
+    let dst = unsafe { device.GetRenderTarget(0) }.unwrap();
+    let mut renderer = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let pool = std::sync::Arc::new(Executor::new(7).unwrap());
+    let mut reader = renderer.share_with(&device).unwrap();
+    assert!(renderer.attach_window(host.0, false).is_err());
+    assert!(renderer.resize(64, 32).is_err());
+    assert!(renderer.share_with(&device).is_err());
+    assert_eq!(reader.copy_latest(&dst).unwrap(), None);
+    let mesh = quad(&renderer.assets());
+    let frame = |r| Frame {
+        draws: vec![sample(&mesh, 0.5, [r, 46, 99, 255], Blend::Opaque)],
+        ..Default::default()
+    };
+    for serial in 1..=4 {
+        renderer.draw(&frame(serial as u8), &pool).unwrap();
+        assert_eq!(renderer.publish().unwrap(), (serial < 4).then_some(serial));
+    }
+    let start = Instant::now();
+    let mut received = 0;
+    let mut until = |id| {
+        while received < id {
+            if let Some(serial) = reader.copy_latest(&dst).unwrap() {
+                assert!(serial > received && serial <= id);
+                received = serial;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pixels = read_back_buffer(&device).unwrap();
+        assert!(
+            pixels.iter().all(|p| *p == [id as u8, 46, 99, 255]),
+            "frame {id}, first pixel {:?}",
+            pixels[0]
+        );
+    };
+    until(3);
+    let worker = RenderWorker::spawn(renderer, pool).unwrap();
+    for serial in 4..=18 {
+        worker.submit(frame(serial)).unwrap();
+        until(serial as u64);
+    }
+    let (mut renderer, stats) = worker.join().unwrap();
+    assert_eq!((stats.rendered, stats.output_busy), (15, 0));
+    println!(
+        "shared_frames=18 pixels_checked={} full_ring=1",
+        16 * 128 * 64
+    );
+    renderer.detach_shared();
+    drop(reader);
+    renderer.resize(64, 32).unwrap();
 }

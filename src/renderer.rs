@@ -5,6 +5,8 @@ pub mod d3d9;
 mod display;
 mod pipeline;
 mod scene;
+mod sharing;
+pub use sharing::SharedFrames;
 mod target;
 mod worker;
 use crate::executor::{Executor, Report};
@@ -51,6 +53,7 @@ pub struct Renderer {
     commands: Commands,
     stream: Stream,
     display: Option<display::Display>,
+    publisher: Option<sharing::Publisher>,
 }
 impl Renderer {
     pub fn new(driver: Driver, width: u32, height: u32) -> Result<Self> {
@@ -67,6 +70,7 @@ impl Renderer {
             commands: Commands::default(),
             stream: Stream::default(),
             display: None,
+            publisher: None,
         })
     }
     pub fn assets(&self) -> Assets {
@@ -77,6 +81,9 @@ impl Renderer {
     }
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if self.size() != [width, height] {
+            if self.publisher.is_some() {
+                return Err(invalid("detach shared output before resizing"));
+            }
             let next = Target::new(&self.assets.device, width, height)?;
             if let Some(display) = &self.display {
                 display.resize(width, height)?;
