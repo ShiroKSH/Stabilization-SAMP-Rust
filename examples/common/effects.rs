@@ -139,6 +139,7 @@ pub struct Effect {
     matrix: bool,
     conditional: bool,
     generated_uv: bool,
+    pub max_repeats: Option<u8>,
     pixel: Option<IDirect3DPixelShader9>,
     images: [IDirect3DTexture9; 2],
 }
@@ -148,6 +149,9 @@ impl Effect {
     /// 101 and 102 leave texture operations on the fixed pixel path.
     /// 103 also computes TEXCOORD1 from the only UV pair in the mesh.
     pub fn new(device: &IDirect3DDevice9, version: u32) -> Self {
+        if version == 34 {
+            return Self::repeating(device);
+        }
         if version == 103 {
             let words = compile(TWO_COORDINATES, s!("vs_2_0"));
             return Self {
@@ -155,6 +159,7 @@ impl Effect {
                 matrix: false,
                 conditional: false,
                 generated_uv: true,
+                max_repeats: None,
                 pixel: None,
                 images: [texture(device, 16), texture(device, 8)],
             };
@@ -216,6 +221,7 @@ impl Effect {
                 matrix: false,
                 conditional: false,
                 generated_uv: false,
+                max_repeats: None,
                 pixel: Some(unsafe { device.CreatePixelShader(words.as_ptr()).unwrap() }),
                 images: [texture(device, 16), texture(device, 8)],
             };
@@ -254,6 +260,7 @@ impl Effect {
                 matrix: false,
                 conditional,
                 generated_uv: false,
+                max_repeats: None,
                 pixel: Some(device.CreatePixelShader(p.as_ptr()).unwrap()),
                 images: [texture(device, 16), texture(device, 8)],
             }
@@ -303,6 +310,20 @@ impl Effect {
             d.SetFVF(pos | D3DFVF_DIFFUSE | D3DFVF_TEX1).unwrap();
             for tile in 0..8 {
                 let x = tile as f32;
+                if let Some(max) = self.max_repeats {
+                    let green = if reverse { 7 - tile } else { tile };
+                    let blue = if green == 0 {
+                        i32::from(max)
+                    } else {
+                        7 - green
+                    };
+                    d.SetVertexShaderConstantI(3, [green, 0, 1, 0].as_ptr(), 1)
+                        .unwrap();
+                    d.SetPixelShaderConstantI(3, [blue, 0, 1, 0].as_ptr(), 1)
+                        .unwrap();
+                    d.SetPixelShaderConstantI(2, [1, 0, 1, 0].as_ptr(), 1)
+                        .unwrap();
+                }
                 if self.conditional {
                     let flip = windows::core::BOOL::from((tile & 2 != 0) ^ reverse);
                     let recolor = windows::core::BOOL::from((tile & 1 != 0) ^ reverse);
@@ -349,7 +370,12 @@ impl Effect {
                             1f32.to_bits(),
                         ]);
                     }
-                    data.extend([0xffffa542, u.to_bits(), v.to_bits()]);
+                    let color = if self.max_repeats.is_some() {
+                        0xffffa500u32
+                    } else {
+                        0xffffa542
+                    };
+                    data.extend([color, u.to_bits(), v.to_bits()]);
                 }
                 d.DrawPrimitiveUP(
                     D3DPT_TRIANGLEFAN,
@@ -386,6 +412,111 @@ impl Effect {
             d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, marker.as_ptr().cast(), 20)
                 .unwrap();
             d.EndScene().unwrap();
+        }
+    }
+}
+
+impl Effect {
+    fn repeating(d: &IDirect3DDevice9) -> Self {
+        // VS 3.0 adjusts green by i3.x steps and shifts each tile by c4.
+        let vs = [
+            0xfffe0300,
+            0x0200001f,
+            0x80000000,
+            0x900f0000,
+            0x0200001f,
+            0x8000000a,
+            0x900f0001,
+            0x0200001f,
+            0x80000000,
+            0xe00f0000,
+            0x0200001f,
+            0x8000000a,
+            0xe00f0001,
+            0x05000051,
+            0xa00f0001,
+            0,
+            (-0.0625f32).to_bits(),
+            0,
+            0,
+            0x02000001,
+            0x800f0000,
+            0x90e40001,
+            0x01000026,
+            0xf0e40003,
+            0x03000002,
+            0x800f0000,
+            0x80e40000,
+            0xa0e40001,
+            39,
+            0x02000001,
+            0xe00f0001,
+            0x80e40000,
+            0x03000002,
+            0xe00f0000,
+            0x90e40000,
+            0xa0e40004,
+            0xffff,
+        ];
+        // PS 3.0 gives i3 its own value. Break at blue >= 0.5. Local
+        // DEFI i2 sets four additions per step, overriding the API value.
+        let ps = [
+            0xffff0300,
+            0x0200001f,
+            0x8000000a,
+            0x900f0000,
+            0x05000051,
+            0xa00f0000,
+            0,
+            0,
+            0.03125f32.to_bits(),
+            0,
+            0x05000051,
+            0xa00f0001,
+            0.5f32.to_bits(),
+            0,
+            0,
+            0,
+            0x05000030,
+            0xf00f0002,
+            4,
+            0,
+            1,
+            0,
+            0x02000001,
+            0x800f0000,
+            0x90e40000,
+            0x0200001b,
+            0xf0e40800,
+            0xf0e40003,
+            0x0203002d,
+            0x80aa0000,
+            0xa0000001,
+            0x01000026,
+            0xf0e40002,
+            0x03000002,
+            0x800f0000,
+            0x80e40000,
+            0xa0e40000,
+            39,
+            29,
+            0x03000005,
+            0x800f0800,
+            0x80e40000,
+            0xa0e40003,
+            0xffff,
+        ];
+        // SAFETY: complete END-terminated programs using the same mesh declaration.
+        unsafe {
+            Self {
+                vertex: Some(d.CreateVertexShader(vs.as_ptr()).unwrap()),
+                matrix: false,
+                conditional: false,
+                generated_uv: false,
+                max_repeats: Some(7),
+                pixel: Some(d.CreatePixelShader(ps.as_ptr()).unwrap()),
+                images: [texture(d, 16), texture(d, 8)],
+            }
         }
     }
 }

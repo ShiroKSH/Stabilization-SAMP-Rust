@@ -444,3 +444,48 @@ fn hardware_ordinary_shader_depth() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_shader_loops_restore_previous_draws() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut scene = common::effects::Effect::new(&native, 34);
+    scene.max_repeats = Some(255);
+    scene.draw(&native, true);
+    let expected = read_back_buffer(&native).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    scene.draw(api.device(), true);
+    let t = api.totals();
+    println!("repeat fallback {t:?} {:?}", api.last_error());
+    assert_eq!(
+        (t.accepted_draws, t.replayed_draws, t.rejected_draws),
+        (7, 7, 1)
+    );
+    assert!(
+        api.last_error()
+            .unwrap()
+            .message()
+            .contains("shader loop budget")
+    );
+    let actual = read_back_buffer(api.device()).unwrap();
+    assert!(actual == expected);
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    scene.max_repeats = Some(7);
+    scene.draw(api.device(), true);
+    unsafe {
+        api.device()
+            .Present(null(), null(), HWND::default(), null())
+            .unwrap();
+    }
+    let t = api.totals();
+    assert_eq!((t.native_frames, t.frames, t.rejected_draws), (1, 1, 1));
+    // Both counts reach the same early break at 0.5.
+    let actual = finish_offscreen(&api).pixels().unwrap();
+    assert!(actual == expected);
+}

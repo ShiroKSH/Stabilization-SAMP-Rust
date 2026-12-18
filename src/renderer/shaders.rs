@@ -122,6 +122,11 @@ struct Varying {
             source.push_str("Varying transform9(Input v) {\nVarying result=(Varying)0;\n");
             source.push_str(&locals);
             let _ = writeln!(source, "const uint boolOffset={}u;", v.constants.len());
+            let _ = writeln!(
+                source,
+                "const uint intOffset={}u;",
+                v.constants.len() + v.booleans.len()
+            );
             source.push_str(&v.body);
             source.push_str(
                 "
@@ -178,6 +183,11 @@ Pixel fixedSurfaceInput(Input v) {
         );
         source.push_str(&locals);
         let _ = writeln!(source, "const uint boolOffset={}u;", pixel.constants.len());
+        let _ = writeln!(
+            source,
+            "const uint intOffset={}u;",
+            pixel.constants.len() + pixel.booleans.len()
+        );
         source.push_str(&pixel.body);
         source.push_str("testAlpha(p.threshold,saturate(result));\nreturn result;\n}\n");
         let code = compile(&source, s!("shade9"), s!("ps_5_0"))?;
@@ -341,7 +351,9 @@ impl Cache {
                 return Err(invalid("missing programmable vertex input"));
             }
         }
-        let rows = |stage: &tokens::Stage| stage.constants.len() + stage.booleans.len();
+        let rows = |stage: &tokens::Stage| {
+            stage.constants.len() + stage.booleans.len() + stage.integers.len()
+        };
         let split = program.vertex.as_ref().map_or(0, rows);
         let mut values = vec![[0f32; 4]; split + program.pixel.as_ref().map_or(0, rows)];
         // SAFETY: read only referenced float4 registers from this device.
@@ -375,6 +387,26 @@ impl Cache {
                 }
                 values[start][0] = f32::from(flag.as_bool());
                 start += 1;
+            }
+            if !stage.integers.is_empty() {
+                let mut counts = [0u8; 16];
+                for (i, &n) in stage.integers.iter().enumerate() {
+                    let mut row = [0i32; 4];
+                    // SAFETY: exactly one int4 register, in a writable four-word array.
+                    unsafe {
+                        if is_vertex {
+                            device.GetVertexShaderConstantI(n, row.as_mut_ptr(), 1)?;
+                        } else {
+                            device.GetPixelShaderConstantI(n, row.as_mut_ptr(), 1)?;
+                        }
+                    }
+                    counts[i] =
+                        u8::try_from(row[0]).map_err(|_| invalid("invalid shader loop count"))?;
+                    values[start + i][0] = f32::from(counts[i]);
+                }
+                if !stage.within_budget(&counts) {
+                    return Err(invalid("shader loop budget"));
+                }
             }
         }
         if !values.iter().flatten().all(|v| v.is_finite()) {

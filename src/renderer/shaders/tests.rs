@@ -209,3 +209,62 @@ fn depth_register_requires_a_scalar_and_a_write_on_each_path() {
         assert!(depth(false, &[&invalid]).is_none());
     }
 }
+
+fn repeat_stage(parts: &[&[u32]]) -> Option<tokens::Stage> {
+    let mut code = vec![MOV[0]];
+    for part in parts {
+        code.extend_from_slice(part);
+    }
+    code.push(0xffff);
+    Program::decode(None, Some(&code))?.pixel
+}
+
+#[test]
+fn nested_repeat_budget_counts_both_runtime_and_literal_iterations() {
+    let write = &MOV[1..4];
+    let begin = [0x01000026, 0xf0e40003];
+    let local = |n| [0x05000030, 0xf00f0003, n, 0, 1, 0];
+    let nested = begin.repeat(4);
+    let code = repeat_stage(&[write, &nested, &[0, 39, 39, 39, 39]]).unwrap();
+    assert_eq!(code.integers, [3]);
+    assert!(code.within_budget(&[4; 16]));
+    assert!(!code.within_budget(&[8; 16]));
+    assert!(!code.within_budget(&[255; 16]));
+    assert!(repeat_stage(&[&local(8), write, &nested, &[0, 39, 39, 39, 39]]).is_none());
+    assert!(
+        repeat_stage(&[&local(4), write, &nested, &[0, 39, 39, 39, 39]])
+            .unwrap()
+            .integers
+            .is_empty()
+    );
+    assert!(repeat_stage(&[write, &begin.repeat(5), &[0, 39, 39, 39, 39, 39]]).is_none());
+    let siblings = repeat_stage(&[write, &begin, &[0, 39], &begin, &[0, 39]]).unwrap();
+    assert!(siblings.within_budget(&[255; 16]));
+    for count in [256, u32::MAX] {
+        assert!(repeat_stage(&[&local(count), write, &begin, &[0, 39]]).is_none());
+    }
+}
+
+#[test]
+fn loops_must_close_at_the_same_branch_depth_and_preserve_required_outputs() {
+    let write = &MOV[1..4];
+    let begin = [0x01000026, 0xf0e40003];
+    let branch = [0x01000028, 0xe0e40801];
+    let no = [0x05000030, 0xf00f0003, 0, 0, 1, 0];
+    let yes = [0x05000030, 0xf00f0003, 1, 0, 1, 0];
+    assert!(repeat_stage(&[write, &begin, &branch, &[44, 43, 39]]).is_some());
+    assert!(repeat_stage(&[&yes, &begin, write, &[39]]).is_some());
+    assert!(repeat_stage(&[&no, &begin, write, &[39]]).is_none());
+    assert!(repeat_stage(&[&begin, write, &[39]]).is_none());
+    assert!(repeat_stage(&[&yes, &begin, &[44], write, &[39]]).is_none());
+    assert!(repeat_stage(&[write, &begin, &branch, &[39, 43]]).is_none());
+    assert!(repeat_stage(&[write, &branch, &begin, &[43, 39]]).is_none());
+    assert!(repeat_stage(&[write, &branch, &begin, &[42, 39, 43]]).is_none());
+    assert!(repeat_stage(&[write, &begin, &[29]]).is_none());
+    assert!(repeat_stage(&[write, &[44]]).is_none());
+    assert!(repeat_stage(&[write, &[39]]).is_none());
+    assert!(repeat_stage(&[write, &begin]).is_none());
+    assert!(repeat_stage(&[write, &[0x01000026, 0xf0e40010, 39]]).is_none());
+    assert!(repeat_stage(&[&yes, &yes, write]).is_none());
+    assert!(repeat_stage(&[write, &yes]).is_none());
+}

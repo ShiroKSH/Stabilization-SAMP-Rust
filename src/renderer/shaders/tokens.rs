@@ -1,6 +1,7 @@
 //! Decode immutable D3D9 token streams. Only fixed templates, register indices
 //! and numeric literals reach HLSL. Comment payloads never enter the source.
 mod flow;
+mod loops;
 use std::fmt::Write;
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::Win32::Graphics::Direct3D9::{
@@ -22,6 +23,9 @@ pub(super) struct Stage {
     pub body: String,
     pub constants: Vec<u32>,
     pub booleans: Vec<u32>,
+    pub integers: Vec<u32>,
+    repeats: Vec<loops::Span>,
+    instructions: usize,
     pub inputs: [u8; 6],
     pub outputs: [u8; 6],
     pub samplers: u8,
@@ -43,6 +47,8 @@ struct Writer {
     targets: [Option<usize>; 12],
     defined: [bool; 256],
     literals: [Option<bool>; 16],
+    counts: [Option<u8>; 16],
+    loops: Vec<loops::Block>,
     branches: Vec<flow::Branch>,
     declared_samplers: u8,
     written: u8,
@@ -477,10 +483,15 @@ impl Writer {
         }
         let op = D3DSHADER_INSTRUCTION_OPCODE_TYPE((token & D3DSI_OPCODE_MASK) as i32);
         let control = (token >> 16) & 255;
-        if control != 0 && !matches!(op, D3DSIO_TEX | D3DSIO_IFC) {
+        if control != 0 && !matches!(op, D3DSIO_TEX | D3DSIO_IFC | D3DSIO_BREAKC) {
             return None;
         }
         match (op, params) {
+            (
+                D3DSIO_DEFI | D3DSIO_REP | D3DSIO_ENDREP | D3DSIO_LOOP | D3DSIO_ENDLOOP
+                | D3DSIO_BREAK | D3DSIO_BREAKC,
+                _,
+            ) => return self.repeat(op, control, params),
             (D3DSIO_DEFB | D3DSIO_IF | D3DSIO_IFC | D3DSIO_ELSE | D3DSIO_ENDIF, _) => {
                 return self.flow(op, control, params);
             }
@@ -509,6 +520,7 @@ impl Writer {
             if self.stage.version == 2
                 && (self.stage.writes_depth
                     || !self.branches.is_empty()
+                    || !self.loops.is_empty()
                     || value & D3DSP_SRCMOD_MASK != 0)
             {
                 return None;
@@ -566,12 +578,13 @@ fn parse(words: &[u32], kind: Kind) -> Option<Stage> {
         targets: [None; 12],
         defined: [false; 256],
         literals: [None; 16],
+        counts: [None; 16],
+        loops: Vec::new(),
         branches: Vec::new(),
         declared_samplers: 0,
         written: 0,
         started: false,
     };
-    let mut budget = MAX_INSTRUCTIONS;
     while let Some((&word, tail)) = stream.split_first() {
         if word == D3DSIO_END.0 as u32 {
             if version == 1 && kind != Kind::Vertex {
@@ -582,14 +595,21 @@ fn parse(words: &[u32], kind: Kind) -> Option<Stage> {
             } else {
                 15
             };
-            return (tail.is_empty() && writer.written == required && writer.branches.is_empty())
-                .then_some(writer.stage);
+            return (tail.is_empty()
+                && writer.written == required
+                && writer.branches.is_empty()
+                && writer.loops.is_empty()
+                && writer.stage.within_budget(&[0; 16]))
+            .then_some(writer.stage);
         }
         if word & 0x8000_ffff == D3DSIO_COMMENT.0 as u32 {
             stream = tail.get((word >> 16) as usize..)?;
             continue;
         }
-        budget = budget.checked_sub(1)?;
+        writer.stage.instructions += 1;
+        if writer.stage.instructions > MAX_INSTRUCTIONS {
+            return None;
+        }
         if version == 1 {
             if word & !D3DSI_OPCODE_MASK != 0 {
                 return None;

@@ -1,4 +1,4 @@
-//! Only structured, loop-free branches. Keep track of which output
+//! Structured branches. Keep track of which output
 //! components are definitely assigned after either side of a condition.
 use super::*;
 
@@ -48,13 +48,36 @@ impl Writer {
         Some(format!("({}).x", self.source(word)?))
     }
 
+    pub(super) fn compare(&mut self, control: u32, left: u32, right: u32) -> Option<String> {
+        let op = match D3DSHADER_COMPARISON(control as i32) {
+            D3DSPC_GT => ">",
+            D3DSPC_GE => ">=",
+            D3DSPC_EQ => "==",
+            D3DSPC_NE => "!=",
+            D3DSPC_LT => "<",
+            D3DSPC_LE => "<=",
+            _ => return None,
+        };
+        Some(format!(
+            "{} {op} {}",
+            self.scalar(left)?,
+            self.scalar(right)?
+        ))
+    }
+
     pub(super) fn flow(
         &mut self,
         op: D3DSHADER_INSTRUCTION_OPCODE_TYPE,
         control: u32,
         params: &[u32],
     ) -> Option<()> {
-        if self.stage.version < 2 {
+        if self.stage.version < 2
+            || (matches!(op, D3DSIO_ELSE | D3DSIO_ENDIF)
+                && self
+                    .loops
+                    .last()
+                    .is_some_and(|block| block.branches == self.branches.len()))
+        {
             return None;
         }
         let before = (self.written, self.stage.outputs);
@@ -73,18 +96,7 @@ impl Writer {
                 return Some(());
             }
             (D3DSIO_IF, &[flag]) => self.boolean(flag)?,
-            (D3DSIO_IFC, &[left, right]) => {
-                let op = match D3DSHADER_COMPARISON(control as i32) {
-                    D3DSPC_GT => ">",
-                    D3DSPC_GE => ">=",
-                    D3DSPC_EQ => "==",
-                    D3DSPC_NE => "!=",
-                    D3DSPC_LT => "<",
-                    D3DSPC_LE => "<=",
-                    _ => return None,
-                };
-                format!("{} {op} {}", self.scalar(left)?, self.scalar(right)?)
-            }
+            (D3DSIO_IFC, &[left, right]) => self.compare(control, left, right)?,
             (D3DSIO_ELSE, []) => {
                 let branch = self.branches.last_mut()?;
                 if branch.then.replace(before).is_some() {

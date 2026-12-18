@@ -1002,7 +1002,7 @@ fn hardware_ordinary_programs_recreated_after_reset() {
 #[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_programs() {
     use std::ptr::null;
-    for version in [103, 33, 101, 102, 1, 11, 12, 13, 14, 0, 2, 3] {
+    for version in [34, 103, 33, 101, 102, 1, 11, 12, 13, 14, 0, 2, 3] {
         let host = hidden_window();
         let d = common::device9(host.0).unwrap();
         let effect = common::effects::Effect::new(&d, version);
@@ -1011,6 +1011,13 @@ fn hardware_ordinary_programs() {
         effect.draw(&d, true);
         let reversed = read_back_buffer(&d).unwrap();
         assert_ne!(reference[34 * 128 + 7], reversed[34 * 128 + 7]);
+        if version == 34 {
+            for tile in 0usize..8 {
+                let [_, g, b, _] = reversed[8 + tile * 16];
+                assert!(g.abs_diff((165. - (7 - tile) as f32 * 255. / 16.).round() as u8) <= 1);
+                assert!(b.abs_diff((tile.min(4) as f32 * 255. / 8.).round() as u8) <= 1);
+            }
+        }
         if version == 103 {
             // Swapping the UV axes makes the second texture's row change
             // four times as fast across a tile as its column does vertically.
