@@ -208,6 +208,7 @@ fn blending(
 pub(super) struct Pipeline {
     layout: ID3D11InputLayout,
     vs: ID3D11VertexShader,
+    animated: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     layered: ID3D11PixelShader,
     raster: [ID3D11RasterizerState; 3],
@@ -224,6 +225,7 @@ impl Pipeline {
         let device = &assets.device;
         let source = include_str!("mesh.hlsl");
         let v = compile(source, s!("project"), s!("vs_5_0"))?;
+        let animated = compile(source, s!("animate"), s!("vs_5_0"))?;
         let source = if assets.description().is_ok_and(|d| d.VendorId == 0x10de) {
             std::borrow::Cow::Owned(format!("#define NVIDIA_UNORM 1\n{source}"))
         } else {
@@ -308,6 +310,9 @@ impl Pipeline {
             Ok(Self {
                 layout: output(|out| device.CreateInputLayout(&layout(), bytes(&v), Some(out)))?,
                 vs: output(|out| device.CreateVertexShader(bytes(&v), None, Some(out)))?,
+                animated: output(|out| {
+                    device.CreateVertexShader(bytes(&animated), None, Some(out))
+                })?,
                 ps: output(|out| device.CreatePixelShader(bytes(&p), None, Some(out)))?,
                 layered: output(|out| device.CreatePixelShader(bytes(&layered), None, Some(out)))?,
                 raster: [
@@ -382,12 +387,15 @@ impl Pipeline {
         ctx: &ID3D11DeviceContext,
         sample: Option<Sampling>,
         program: Option<&super::shaders::Pair>,
+        animated: bool,
     ) {
         // SAFETY: programmable pairs have compatible signatures. All vertex
         // paths use the same decoded mesh and per-instance layout.
         unsafe {
             ctx.VSSetShader(
-                program.and_then(|p| p.vertex.as_ref()).unwrap_or(&self.vs),
+                program
+                    .and_then(|p| p.vertex.as_ref())
+                    .unwrap_or(if animated { &self.animated } else { &self.vs }),
                 None,
             );
             ctx.PSSetShader(

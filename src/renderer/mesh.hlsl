@@ -168,6 +168,19 @@ Pixel project(Input v) {
     return p;
 }
 
+// The unlit path can use the lighting offset for its own matrix table.
+// The decoder clears the unused lanes and captures each referenced joint.
+Pixel animate(Input v) {
+    float3 position = 0;
+    [unroll]
+    for (uint lane = 0; lane < 4; ++lane) {
+        uint at = v.material.x + 3 * v.joints[lane];
+        position += v.weights[lane] * applyRows(at, float4(v.position, 1));
+    }
+    v.position = position;
+    return project(v);
+}
+
 Texture2D<float4> diffuse : register(t0);
 SamplerState linearWrap : register(s0);
 #ifdef TWO_STAGES

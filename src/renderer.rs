@@ -233,6 +233,8 @@ impl Renderer {
                 .all(|v| v.is_finite())
             || frame.draws.iter().any(|d| {
                 !self.assets.owns(&d.mesh, d.texture.as_ref())
+                    || (d.pose.is_some() && (d.mesh.0.blend_vertices.is_none() ||
+                        d.lighting.is_some() || d.custom_vertex()))
                     || d.program.as_ref().is_some_and(|p| {
                         !p.program
                             .ready()
@@ -321,6 +323,7 @@ impl Renderer {
             let mut last_clear = None;
             let mut last_detail = None;
             let mut last_program = None;
+            let mut last_animated = false;
             let horizon =
                 self.ambient
                     .as_ref()
@@ -342,13 +345,15 @@ impl Renderer {
                     .program
                     .as_ref()
                     .map(|b| std::sync::Arc::as_ptr(&b.program));
-                if last_detail != sampling || last_program != program {
+                let animated = item.pose.is_some();
+                if last_detail != sampling || last_program != program || last_animated != animated {
                     let pair = item
                         .program
                         .as_ref()
                         .map(|b| b.program.ready())
                         .transpose()?;
-                    self.pipeline.detail(ctx, sampling, pair);
+                    self.pipeline.detail(ctx, sampling, pair, animated);
+                    last_animated = animated;
                     last_detail = sampling;
                     last_program = program;
                 }

@@ -112,6 +112,7 @@ impl Plan {
             // depth can also make a hidden primitive pass that test.
             if item.output.is_some()
                 || item.custom_vertex()
+                || item.pose.is_some()
                 || item
                     .program
                     .as_ref()

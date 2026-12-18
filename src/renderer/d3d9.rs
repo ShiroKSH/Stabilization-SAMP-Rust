@@ -83,11 +83,25 @@ pub(super) fn blend_slots(pos: u32) -> Option<u32> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum Skinning {
+    Cpu,
+    FixedGpu,
+    Program,
+}
+
+#[derive(Clone, Copy)]
 enum Position {
     Object,
     Screen([f32; 2]),
-    Skin { weights: usize, indexed: bool },
-    Program { weights: usize, indexed: bool },
+    Skin {
+        weights: usize,
+        indexed: bool,
+    },
+    Shader {
+        weights: usize,
+        indexed: bool,
+        implicit: bool,
+    },
 }
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 pub(super) struct Channels {
@@ -103,7 +117,7 @@ struct Layout {
     fields: Channels,
 }
 impl Layout {
-    fn parse(source: &Stream<'_>, programmable: bool) -> Result<Self> {
+    fn parse(source: &Stream<'_>, skinning: Skinning) -> Result<Self> {
         let flags = source.fvf;
         let pos = flags & D3DFVF_POSITION_MASK;
         let indexed = flags & D3DFVF_LASTBETA_UBYTE4 != 0;
@@ -138,8 +152,18 @@ impl Layout {
                     .ok_or_else(|| invalid("unsupported vertex position"))?
                     as usize;
                 let weights = slots - usize::from(indexed);
-                let layout = if programmable && weights <= 4 {
-                    Position::Program { weights, indexed }
+                let layout = if matches!(skinning, Skinning::Program) && weights <= 4 {
+                    Position::Shader {
+                        weights,
+                        indexed,
+                        implicit: false,
+                    }
+                } else if matches!(skinning, Skinning::FixedGpu) && weights <= 3 {
+                    Position::Shader {
+                        weights,
+                        indexed,
+                        implicit: true,
+                    }
                 } else if weights > 3
                     || source.palette.is_empty()
                     || source.palette.len() > 256
@@ -222,7 +246,11 @@ impl Layout {
                 v.position = [(p[0] + 0.5) * x - 1., (p[1] + 0.5) * y + 1., p[2]];
                 v.rhw = scalar(at + 12);
             }
-            Position::Program { weights, indexed } => {
+            Position::Shader {
+                weights,
+                indexed,
+                implicit,
+            } => {
                 // D3DDECLTYPE_FLOAT1..3 extend to float4 with zeroes and w=1.
                 blend.weights[3] = 1.;
                 for (lane, weight) in blend.weights[..weights].iter_mut().enumerate() {
@@ -230,6 +258,22 @@ impl Layout {
                 }
                 if indexed {
                     blend.joints = word(12 + 4 * weights);
+                }
+                if implicit {
+                    // Fixed-function blending supplies the last weight. Clear
+                    // unused indices before the GPU reads all four components.
+                    blend.weights[weights] = 1. - blend.weights[..weights].iter().sum::<f32>();
+                    if !blend.weights[..=weights]
+                        .iter()
+                        .all(|w| (-1e-5..=1.00001).contains(w))
+                    {
+                        return None;
+                    }
+                    if !indexed {
+                        blend.joints = [0, 1, 2, 3];
+                    }
+                    blend.weights[weights + 1..].fill(0.);
+                    blend.joints[weights + 1..].fill(0);
                 }
             }
             Position::Skin { weights, indexed } => {
@@ -338,7 +382,7 @@ unsafe fn decode(context: *const c_void, range: Range<usize>) {
 
 impl Stream<'_> {
     pub fn upload(&self, assets: &Assets, pool: &Executor) -> Result<(Mesh, Report)> {
-        self.upload_fields(assets, pool, None)
+        self.upload_fields(assets, pool, None, Skinning::Cpu)
     }
 
     pub(super) fn upload_fields(
@@ -346,11 +390,12 @@ impl Stream<'_> {
         assets: &Assets,
         pool: &Executor,
         channels: Option<Channels>,
+        skinning: Skinning,
     ) -> Result<(Mesh, Report)> {
-        let mut layout = Layout::parse(self, channels.is_some() && self.palette.is_empty())?;
+        let mut layout = Layout::parse(self, skinning)?;
         let weighted = matches!(
             layout.position,
-            Position::Skin { .. } | Position::Program { .. }
+            Position::Skin { .. } | Position::Shader { .. }
         );
         if let Some(fields) = channels {
             let size = if matches!(layout.position, Position::Screen(_)) {
@@ -376,7 +421,7 @@ impl Stream<'_> {
         }
         let (indices, topology) = self.indices.expand(n, self.primitive)?;
         let mut vertices = vec![Vertex::default(); n];
-        let mut blends = matches!(layout.position, Position::Program { .. })
+        let mut blends = matches!(layout.position, Position::Shader { .. })
             .then(|| vec![BlendVertex::default(); n]);
         let mut lights = layout
             .fields
@@ -456,4 +501,47 @@ impl Assets {
         };
         self.texture_data(extent[0], extent[1], target, levels)
     }
+}
+
+#[test]
+fn gpu_blend_checks_implicit_weights_and_closes_unused_lanes() {
+    let decode = |explicit: &[f32], skinning| {
+        let mut bytes = vec![0u8; 12];
+        for &value in explicit {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[4, 3, 254, 255]);
+        let stream = Stream {
+            fvf: (D3DFVF_XYZB1 + 2 * explicit.len() as u32) | D3DFVF_LASTBETA_UBYTE4,
+            stride: bytes.len(),
+            vertices: &bytes,
+            indices: Indices::Sequential,
+            primitive: D3DPT_TRIANGLELIST,
+            extent: [128, 64],
+            palette: &[],
+        };
+        let layout = Layout::parse(&stream, skinning).ok()?;
+        let (_, _, fields) = layout.unpack(&bytes, &[], &[])?;
+        Some((fields.weights, fields.joints))
+    };
+    assert_eq!(
+        decode(&[], Skinning::FixedGpu),
+        Some(([1., 0., 0., 0.], [4, 0, 0, 0]))
+    );
+    assert_eq!(
+        decode(&[0.25], Skinning::FixedGpu),
+        Some(([0.25, 0.75, 0., 0.], [4, 3, 0, 0]))
+    );
+    assert_eq!(
+        decode(&[0.25], Skinning::Program),
+        Some(([0.25, 0., 0., 1.], [4, 3, 254, 255]))
+    );
+    assert_eq!(
+        decode(&[0.25; 4], Skinning::Program),
+        Some(([0.25; 4], [4, 3, 254, 255]))
+    );
+    assert!(decode(&[0.25; 4], Skinning::FixedGpu).is_none());
+    assert!(decode(&[0.5, 0.75], Skinning::FixedGpu).is_none());
+    assert!(decode(&[f32::NAN], Skinning::FixedGpu).is_none());
+    assert!(decode(&[0.25], Skinning::Cpu).is_none());
 }

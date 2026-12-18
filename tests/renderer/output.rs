@@ -564,3 +564,108 @@ fn hardware_ordinary_shader_palette_alternates_fixed_and_programmable_skin() {
     let actual = finish_offscreen(&api).pixels().unwrap();
     assert!(actual == expected);
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_ordinary_pose_four_bones_reuses_mesh_outside_original_bounds() {
+    for indexed in [false, true] {
+        let host = hidden_window();
+        let native = common::device9_processing(
+            host.0,
+            [128, 64],
+            D3DMULTISAMPLE_NONE,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING as u32,
+        )
+        .unwrap();
+        let ids = if indexed {
+            [3u8, 0, 6, 9]
+        } else {
+            [0, 1, 2, 3]
+        };
+        let mut data = Vec::new();
+        for row in 0..32 {
+            for [dx, dy] in [[0, 0], [1, 0], [0, 1], [0, 1], [1, 0], [1, 1]] {
+                let x = 3. + dx as f32 * 0.25;
+                let y = 1. - (row + dy) as f32 / 16.;
+                data.extend([x, y, 0.5, 0.125, 0.25, 0.5].map(f32::to_bits));
+                if indexed {
+                    data.push(u32::from_le_bytes(ids));
+                }
+                data.push(0xff459ac3);
+            }
+        }
+        let paint = |d: &IDirect3DDevice9, second: bool| {
+            common::begin_native(d);
+            let fvf = if indexed {
+                D3DFVF_XYZB4 | D3DFVF_LASTBETA_UBYTE4
+            } else {
+                D3DFVF_XYZB3
+            };
+            // SAFETY: 64 triangles of packed XYZ, three weights, optional
+            // packed indices and one color. Both constant sets cover all bones.
+            unsafe {
+                d.SetFVF(fvf | D3DFVF_DIFFUSE).unwrap();
+                d.SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_3WEIGHTS.0 as u32)
+                    .unwrap();
+                d.SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, u32::from(indexed))
+                    .unwrap();
+                let x = if second { -3. } else { -4. };
+                for (id, shift) in ids.into_iter().zip([0.25, 0.25, -0.25, 0.25]) {
+                    let bone = windows_numerics::Matrix4x4 {
+                        M11: 1.,
+                        M22: 1.,
+                        M33: 1.,
+                        M44: 1.,
+                        M41: x + shift,
+                        ..Default::default()
+                    };
+                    d.SetTransform(D3DTRANSFORMSTATETYPE(256 + i32::from(id)), &bone)
+                        .unwrap();
+                }
+                d.DrawPrimitiveUP(
+                    D3DPT_TRIANGLELIST,
+                    64,
+                    data.as_ptr().cast(),
+                    if indexed { 32 } else { 28 },
+                )
+                .unwrap();
+                d.SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, 0).unwrap();
+                d.SetRenderState(D3DRS_VERTEXBLEND, 0).unwrap();
+                d.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE).unwrap();
+                rect(d, 32, 48, 0.5, 0xff782134, false);
+                d.EndScene().unwrap();
+            }
+        };
+        paint(&native, true);
+        let expected = read_back_buffer(&native).unwrap();
+        assert_eq!(expected[32 * 128 + 72], [0x45, 0x9a, 0xc3, 255]);
+        assert_eq!(expected[32 * 128 + 40], [0x78, 0x21, 0x34, 255]);
+        assert_eq!(expected[32 * 128 + 8], [0, 0, 0, 255]);
+        let mut gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        gpu.set_occlusion(Occlusion::On);
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        for pose in [false, true] {
+            paint(api.device(), pose);
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap();
+            }
+        }
+        let t = api.totals();
+        assert_eq!(
+            (t.frames, t.accepted_draws, t.uploads),
+            (2, 4, 2),
+            "{:?}",
+            api.last_error()
+        );
+        let actual = finish_offscreen(&api).pixels().unwrap();
+        let diff = actual.iter().zip(&expected).filter(|(p, q)| p != q).count();
+        println!(
+            "four bones indexed={indexed} uploaded={} compared={} differences={diff}",
+            t.uploads,
+            actual.len()
+        );
+        assert_eq!(diff, 0);
+    }
+}

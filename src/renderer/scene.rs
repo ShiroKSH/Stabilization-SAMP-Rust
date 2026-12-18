@@ -245,6 +245,7 @@ impl AlphaComparison {
 pub struct Draw {
     pub(super) output: Option<super::merger::Binding>,
     pub(super) program: Option<super::shaders::Binding>,
+    pub(super) pose: Option<std::sync::Arc<[[f32; 4]]>>,
     pub mesh: Mesh,
     pub texture: Option<Texture>,
     pub stage: TextureStage,
@@ -267,6 +268,7 @@ impl Draw {
         Self {
             output: None,
             program: None,
+            pose: None,
             mesh,
             texture: None,
             stage: TextureStage::default(),
@@ -288,12 +290,14 @@ impl Draw {
     }
     pub(super) fn parameter_rows(&self) -> usize {
         self.lighting.as_ref().map_or(0, |light| light.rows.len())
+            + self.pose.as_ref().map_or(0, |rows| rows.len())
             + self.program.as_ref().map_or(0, |b| b.values.len())
             + 3 * (usize::from(self.uv_transform.is_some())
                 + usize::from(self.detail_transform().is_some()))
     }
     pub(super) fn same_state(&self, next: &Self) -> bool {
         self.mesh.matches(&next.mesh)
+            && self.pose.is_some() == next.pose.is_some()
             && self.output == next.output
             && match (&self.program, &next.program) {
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.program, &b.program),
@@ -445,7 +449,7 @@ unsafe fn project(arg: *const c_void, range: Range<usize>) {
             compose(&world, &job.frame.view_projection)
         };
         let keep = clip.iter().flatten().all(|v| v.is_finite())
-            && (draw.custom_vertex() || draw.mesh.0.bounds.visible(&clip));
+            && (draw.custom_vertex() || draw.pose.is_some() || draw.mesh.0.bounds.visible(&clip));
         let value = keep.then_some(Instance {
             clip,
             tint: draw.tint,
@@ -518,7 +522,10 @@ impl Commands {
                     item.stage = offsets;
                 }
             }
-            if let Some(light) = &draw.lighting {
+            if let Some(rows) = &draw.pose {
+                item.light_base = self.parameters.len() as u32;
+                self.parameters.extend_from_slice(rows);
+            } else if let Some(light) = &draw.lighting {
                 // Row count is capped at 2^22. Reserve the high bits for
                 // calculated lighting and unlit vertex highlights.
                 item.light_base = self.parameters.len() as u32

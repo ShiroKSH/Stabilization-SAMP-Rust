@@ -74,6 +74,7 @@ fn ready<'a, K: Hash + Eq, V>(map: &'a Resources<K, V>, key: &K) -> Result<&'a V
 
 struct Resolved<'a> {
     material: &'a Material,
+    pose: &'a [super::state::Bone],
     mesh: &'a Mesh,
     base: Option<&'a Texture>,
     detail: Option<&'a Texture>,
@@ -81,12 +82,22 @@ struct Resolved<'a> {
 
 impl Resolved<'_> {
     fn draw(&self, extent: [u32; 2]) -> Draw {
-        self.material.draw(
+        let mut draw = self.material.draw(
             extent,
             self.mesh.clone(),
             self.base.cloned(),
             self.detail.cloned(),
-        )
+        );
+        if !self.pose.is_empty() {
+            let mut rows = Vec::with_capacity(self.pose.len() * 3);
+            for bone in self.pose {
+                for axis in 0..3 {
+                    rows.push(bone.map(|row| f32::from_bits(row[axis])));
+                }
+            }
+            draw.pose = Some(rows.into());
+        }
+        draw
     }
 }
 
@@ -150,9 +161,13 @@ impl Cache {
         let groups = || batch.packets.chunk_by(super::Packet::same_geometry);
         let mut entries = Vec::new();
         let mut bytes = 0;
+        let mut poses = 0;
         for group in groups() {
             let packet = &group[0];
             bytes += packet.geometry_bytes();
+            if !packet.pose.is_empty() {
+                poses += group.len();
+            }
             entries.push(Candidate {
                 key: MeshKey {
                     digest: 0,
@@ -254,7 +269,8 @@ impl Cache {
             draws: Vec::with_capacity(batch.packets.len()),
             ..Default::default()
         };
-        let parallel = batch.packets.len() >= 1024 && pool.lanes() > 1;
+        let (threshold, grain) = if poses >= 32 { (32, 4) } else { (1024, 128) };
+        let parallel = batch.packets.len() >= threshold && pool.lanes() > 1;
         let mut input = Vec::with_capacity(if parallel { batch.packets.len() } else { 0 });
         for (group, entry) in groups().zip(&entries) {
             let mesh = ready(&next.meshes, &entry.key)?;
@@ -265,6 +281,7 @@ impl Cache {
                     .map(|image| image.map(|t| ready(&next.textures, t)).transpose());
                 let resolved = Resolved {
                     material: &packet.material,
+                    pose: &packet.pose,
                     mesh,
                     base: base?,
                     detail: detail?,
@@ -288,9 +305,10 @@ impl Cache {
             // SAFETY: all resources have been resolved. Dispatch joins after
             // initializing each destination exactly once, including local fallback.
             unsafe {
-                next.assembly = pool.dispatch(
+                next.assembly = pool.dispatch_tiled(
                     input.len(),
-                    1024,
+                    threshold,
+                    grain,
                     assemble,
                     std::ptr::from_ref(&task).cast(),
                 );

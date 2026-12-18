@@ -3464,9 +3464,10 @@ fn hardware_ordinary_pose_cache() {
         before = pool.activity();
         let stats = a.totals();
         assert_eq!(stats.frames, frame + 1, "{:?}", a.last_error());
-        assert_eq!(stats.uploads, (frame / 2 + 1) * 192);
+        assert_eq!(stats.uploads, 1);
         assert_eq!(stats.replayed_draws, 0);
-        let report = a.last_lookup();
+        assert_eq!(a.last_lookup().items, 1);
+        let report = a.last_assembly();
         assert_eq!(report.items, 192);
         assert!(report.scheduled);
         if frame >= 4 && frame % 2 == 1 {
@@ -4311,7 +4312,10 @@ fn hardware_ordinary_parallel_skin_groups() {
     }
     let t = adapter.totals();
     println!("skin_groups vertices=294912 {t:?}");
-    assert_eq!((t.frames, t.accepted_draws, t.uploads), (1, 192, 192));
+    assert_eq!((t.frames, t.accepted_draws, t.uploads), (1, 192, 1));
+    assert_eq!(adapter.last_lookup().items, 1);
+    assert_eq!(adapter.last_assembly().items, 192);
+    assert!(adapter.last_assembly().scheduled);
     let actual = finish_offscreen(&adapter).pixels().unwrap();
     let diff = actual
         .iter()

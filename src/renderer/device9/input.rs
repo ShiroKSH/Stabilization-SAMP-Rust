@@ -1,4 +1,4 @@
-use super::super::d3d9::{Channels, Indices, Stream};
+use super::super::d3d9::{Channels, Indices, Skinning, Stream};
 use super::super::{Assets, Draw, Mesh, Texture};
 use super::state::{Bone, Material, palette};
 use super::textures::Surface;
@@ -30,6 +30,7 @@ pub(super) enum RawDraw {
 
 pub(super) struct Packet {
     pub geometry: Arc<Geometry>,
+    pub pose: Vec<Bone>,
     pub material: Material,
     state: Option<IDirect3DStateBlock9>,
 }
@@ -43,7 +44,7 @@ struct Vertices {
 impl Hash for Vertices {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // The first worker to encounter a shared stream scans its bytes.
-        // Other poses still hash their own bone matrices and index lists.
+        // CPU-baked poses still hash their own bone matrices and index lists.
         self.digest
             .get_or_init(|| {
                 let mut hasher = DefaultHasher::new();
@@ -362,9 +363,21 @@ impl RawDraw {
         } else {
             Some(unsafe { device.native.CreateStateBlock(D3DSBT_ALL)? })
         };
+        let mut matrices = palette(&device.native, &source.joints)?;
+        // Large unlit meshes can share one immutable vertex stream across
+        // poses. Keep small meshes and inverse-transpose normals on the CPU.
+        let pose = if !matrices.is_empty()
+            && material.lighting.is_none()
+            && material.channels.normal.is_none()
+            && source.data.len() >= 4096.max(size_of_val(matrices.as_slice()))
+        {
+            std::mem::take(&mut matrices)
+        } else {
+            Vec::new()
+        };
         let geometry = Geometry {
             channels: material.channels,
-            palette: palette(&device.native, &source.joints)?,
+            palette: matrices,
             kind: kind.0,
             fvf: material.fvf,
             n,
@@ -378,6 +391,7 @@ impl RawDraw {
         };
         Ok(Packet {
             geometry,
+            pose,
             material,
             state,
         })
@@ -399,8 +413,15 @@ impl Geometry {
             palette: &palette,
             indices: self.indices.view(),
         };
+        let skinning = if !palette.is_empty() {
+            Skinning::Cpu
+        } else if !self.source.joints.is_empty() {
+            Skinning::FixedGpu
+        } else {
+            Skinning::Program
+        };
         stream
-            .upload_fields(assets, pool, Some(self.channels))
+            .upload_fields(assets, pool, Some(self.channels), skinning)
             .map(|(mesh, _)| mesh)
     }
 }
@@ -420,6 +441,7 @@ impl Packet {
             self.geometry_bytes()
         };
         bytes
+            + size_of_val(self.pose.as_slice())
             + self
                 .material
                 .program
@@ -489,10 +511,13 @@ impl Packet {
                     std::mem::transmute::<super::super::Matrix, windows_numerics::Matrix4x4>(world);
                 device.SetTransform(D3DTRANSFORMSTATETYPE(256), &m)?;
             } else {
+                let bones = if self.pose.is_empty() {
+                    &self.geometry.palette
+                } else {
+                    &self.pose
+                };
                 for &joint in &self.geometry.source.joints {
-                    let rows = *self
-                        .geometry
-                        .palette
+                    let rows = *bones
                         .get(usize::from(joint))
                         .ok_or_else(|| invalid("missing replay joint"))?;
                     // Matrix4x4 is a repr(C) sequence of sixteen row-major floats.
