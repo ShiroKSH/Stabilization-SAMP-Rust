@@ -16,7 +16,7 @@ pub(super) struct Material {
     skin: Option<Skin>,
     pub fvf: u32,
     pub stride: u32,
-    pub world: Matrix,
+    eye: Option<Matrix>,
     pub model: Option<Matrix>,
     camera: [Matrix; 2],
     pub blend: Blend,
@@ -437,6 +437,21 @@ fn fog(
 }
 
 impl Material {
+    pub(super) fn clip_matrix(&self, extent: [u32; 2]) -> Matrix {
+        let [view, projection] = &self.camera;
+        let eye = match (&self.eye, &self.model) {
+            (Some(eye), _) => *eye,
+            (_, Some(local)) => compose(local, view),
+            _ => return IDENTITY,
+        };
+        let mut matrix = compose(&eye, projection);
+        for row in &mut matrix {
+            row[0] += row[3] / extent[0] as f32;
+            row[1] -= row[3] / extent[1] as f32;
+        }
+        matrix
+    }
+
     // A native state block can be applied without calling any device setter.
     // Check the state actually read for this draw before sharing a snapshot.
     pub fn same_pose_state(&self, previous: &Self) -> bool {
@@ -587,47 +602,46 @@ impl Material {
         let mut lighting = None;
         let mut model = None;
         let mut camera = [IDENTITY; 2];
-        let (world, fog) = if screen {
-            let mist = if fogged {
+        let mut eye = None;
+        let fog = if screen {
+            if fogged {
                 fog(d, get, transform(d, D3DTS_PROJECTION)?, None, secondary)?
             } else {
                 Fog::default()
-            };
-            (IDENTITY, mist)
+            }
         } else {
             let view = transform(d, D3DTS_VIEW)?;
             let projection = transform(d, D3DTS_PROJECTION)?;
             camera = [view, projection];
-            // Bone transforms already map positions into world space.
-            let eye = if skin.is_some() {
-                view
-            } else {
-                let local = transform(d, D3DTRANSFORMSTATETYPE(256))?;
-                model = Some(local);
-                compose(&local, &view)
-            };
-            let mut matrix = compose(&eye, &projection);
-            if get(D3DRS_LIGHTING)? != 0 {
-                lighting = Some(lights.capture(d, &view, &eye, input.channels, get)?);
+            let lit = get(D3DRS_LIGHTING)? != 0;
+            if skin.is_none() {
+                model = Some(transform(d, D3DTRANSFORMSTATETYPE(256))?);
             }
-            let mist = if fogged {
-                fog(d, get, projection, Some(eye), secondary)?
+            // Validate lighting and fog while native fallback is still possible.
+            // Other rigid models only need their local matrix at capture time.
+            if lit || fogged || skin.is_some() {
+                let position = model.as_ref().map_or(view, |local| compose(local, &view));
+                eye = Some(position);
+                if lit {
+                    lighting = Some(lights.capture(d, &view, &position, input.channels, get)?);
+                }
+            }
+            if fogged {
+                fog(d, get, projection, eye, secondary)?
             } else {
                 Fog::default()
-            };
-            if lighting.is_none() && mist.needs_eye_position() {
-                lighting = Some(super::super::Lighting {
-                    rows: Arc::from([0, 1, 2].map(|c| eye.map(|row| row[c]))),
-                    shaded: false,
-                    vertex_specular,
-                });
             }
-            for row in &mut matrix {
-                row[0] += row[3] / extent[0] as f32;
-                row[1] -= row[3] / extent[1] as f32;
-            }
-            (matrix, mist)
         };
+        if lighting.is_none()
+            && fog.needs_eye_position()
+            && let Some(position) = eye
+        {
+            lighting = Some(super::super::Lighting {
+                rows: Arc::from([0, 1, 2].map(|c| position.map(|row| row[c]))),
+                shaded: false,
+                vertex_specular,
+            });
+        }
         if lighting.is_none() && vertex_specular {
             lighting = Some(super::super::Lighting {
                 rows: Arc::from([]),
@@ -652,7 +666,7 @@ impl Material {
             channels: input.channels,
             fvf,
             stride: input.stride,
-            world,
+            eye,
             model,
             camera,
             blend,

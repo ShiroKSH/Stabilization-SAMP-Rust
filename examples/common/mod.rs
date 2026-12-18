@@ -518,6 +518,10 @@ pub fn dynamic_geometry(device: &IDirect3DDevice9) {
 }
 
 pub fn lights(d: &IDirect3DDevice9, brightness: f32) {
+    light_groups(d, brightness, 1)
+}
+
+pub fn light_groups(d: &IDirect3DDevice9, brightness: f32, repeats: u32) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D::D3DVECTOR;
     let color = |r, g, b, a| D3DCOLORVALUE { r, g, b, a };
@@ -631,8 +635,10 @@ pub fn lights(d: &IDirect3DDevice9, brightness: f32) {
                 bottom: 64,
             })
             .unwrap();
-            d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, data.as_ptr().cast(), 32)
-                .unwrap();
+            for _ in 0..repeats {
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, data.as_ptr().cast(), 32)
+                    .unwrap();
+            }
         }
         d.SetRenderState(D3DRS_SCISSORTESTENABLE, 0).unwrap();
         d.EndScene().unwrap();

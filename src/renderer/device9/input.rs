@@ -431,21 +431,28 @@ impl Packet {
             + self.geometry.palette.len() * size_of::<Bone>()
             + self.geometry.indices.bytes().len()
     }
-    pub fn draw(&self, mesh: Mesh, texture: Option<Texture>, detail: Option<Texture>) -> Draw {
+}
+impl Material {
+    pub fn draw(
+        &self,
+        extent: [u32; 2],
+        mesh: Mesh,
+        texture: Option<Texture>,
+        detail: Option<Texture>,
+    ) -> Draw {
         let mut draw = Draw::new(mesh);
-        draw.world = self.material.world;
-        draw.blend = self.material.blend;
-        draw.raster = self.material.raster;
-        draw.fog = self.material.fog;
-        draw.lighting = self.material.lighting.clone();
-        draw.alpha_test = self.material.cutoff;
-        draw.alpha_comparison = Some(self.material.alpha_comparison);
+        draw.world = self.clip_matrix(extent);
+        draw.blend = self.blend;
+        draw.raster = self.raster;
+        draw.fog = self.fog;
+        draw.lighting = self.lighting.clone();
+        draw.alpha_test = self.cutoff;
+        draw.alpha_comparison = Some(self.alpha_comparison);
         draw.texture = texture;
-        draw.stage = self.material.base.stage;
-        draw.uv1 = self.material.base.uv1;
-        draw.uv_transform = self.material.base.uv_transform;
+        draw.stage = self.base.stage;
+        draw.uv1 = self.base.uv1;
+        draw.uv_transform = self.base.uv_transform;
         draw.detail = self
-            .material
             .detail
             .as_ref()
             .map(|layer| super::super::TextureLayer {
@@ -457,6 +464,8 @@ impl Packet {
             });
         draw
     }
+}
+impl Packet {
     pub fn replay<'a>(
         &'a self,
         device: &IDirect3DDevice9,

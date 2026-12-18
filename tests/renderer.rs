@@ -2483,16 +2483,17 @@ fn hardware_ordinary_lighting() {
     let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
     let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
     let d = api.device();
-    for brightness in [0.18, 0.63] {
-        common::lights(d, brightness);
+    for (brightness, repeats) in [(0.18, 1), (0.63, 64)] {
+        common::light_groups(d, brightness, repeats);
         unsafe {
             d.Present(null(), null(), HWND::default(), null()).unwrap();
         }
+        assert_eq!(api.last_assembly().scheduled, repeats == 64);
     }
     let totals = api.totals();
     assert_eq!(
         (totals.frames, totals.accepted_draws, totals.uploads),
-        (2, 32, 1),
+        (2, 1040, 1),
         "{:?}",
         api.last_error()
     );
@@ -4089,7 +4090,10 @@ fn hardware_ordinary_dense_instances() {
     let expected = read_back_buffer(&native).unwrap();
     let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
     let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
-    for frame in 1..=2 {
+    let mut capture_us = Vec::new();
+    let mut submit_us = Vec::new();
+    let mut owner_us = Vec::new();
+    for frame in 1..=24 {
         let start = Instant::now();
         common::instanced_scene(api.device(), 5303);
         let captured = start.elapsed();
@@ -4102,10 +4106,11 @@ fn hardware_ordinary_dense_instances() {
         }
         let present = start.elapsed();
         let t = api.totals();
-        println!(
-            "dense {t:?} blocks={pending} capture={captured:?} present={present:?} lookup={:?}",
-            api.last_lookup()
-        );
+        if frame > 3 {
+            capture_us.push(captured.as_micros());
+            submit_us.push(present.as_micros());
+            owner_us.push((captured + present).as_micros());
+        }
         assert_eq!(
             (t.frames, t.native_frames, t.accepted_draws, t.uploads),
             (frame, 0, 5304 * frame, 2),
@@ -4114,6 +4119,8 @@ fn hardware_ordinary_dense_instances() {
         );
         assert!(pending <= 2);
         assert_eq!(api.last_lookup().items, 2);
+        assert_eq!(api.last_assembly().items, 5304);
+        assert!(api.last_assembly().scheduled);
         let deadline = Instant::now() + std::time::Duration::from_secs(8);
         while api.progress().unwrap().completed != frame {
             assert!(Instant::now() < deadline);
@@ -4125,11 +4132,21 @@ fn hardware_ordinary_dense_instances() {
         assert_eq!(stats.preparation.items, 5304);
         assert!(stats.preparation.scheduled);
         assert_eq!(progress.preparation.items, frame * 5304);
-        println!(
-            "dense work {:?} draws={}",
-            progress.preparation, stats.draws
-        );
+        if frame == 24 {
+            println!("dense assembly {:?}", api.last_assembly());
+            println!(
+                "dense work {:?} draws={}",
+                progress.preparation, stats.draws
+            );
+        }
     }
+    capture_us.sort_unstable();
+    submit_us.sort_unstable();
+    owner_us.sort_unstable();
+    println!(
+        "dense capture_us={} submit_us={} owner_us={} p95_us={}",
+        capture_us[10], submit_us[10], owner_us[10], owner_us[19]
+    );
     let mut gpu = finish_offscreen(&api);
     let actual = gpu.pixels().unwrap();
     assert_eq!(actual.len(), expected.len());

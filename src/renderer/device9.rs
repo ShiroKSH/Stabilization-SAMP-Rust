@@ -294,6 +294,10 @@ impl Adapter {
     pub fn last_lookup(&self) -> crate::executor::Report {
         self.inner().state.borrow().cache.lookup
     }
+    /// Parallel assembly of draw commands in the last submitted D3D9 frame.
+    pub fn last_assembly(&self) -> crate::executor::Report {
+        self.inner().state.borrow().cache.assembly
+    }
     /// Blocks compared or copied for large texture levels in the last submitted frame.
     pub fn last_texture_work(&self) -> crate::executor::Report {
         self.inner().state.borrow().cache.texture_work
@@ -351,6 +355,7 @@ impl State {
                 self.phase == Phase::Closed,
                 self.cache.lookup,
                 self.cache.texture_work,
+                self.cache.assembly,
             );
             if stop && self.worker.is_some() {
                 self.stop();

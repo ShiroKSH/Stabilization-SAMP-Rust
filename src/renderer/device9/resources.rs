@@ -1,7 +1,9 @@
 //! Keep only the previous submitted frame. Keys include the captured contents,
 //! so reusing a dynamic buffer or changing a texture never returns stale data.
-use super::super::{Assets, Mesh, Texture};
-use super::{Batch, Executor, Frame, Totals, input::Geometry, invalid, textures::Surface};
+use super::super::{Assets, Draw, Mesh, Texture};
+use super::{
+    Batch, Executor, Frame, Material, Totals, input::Geometry, invalid, textures::Surface,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -17,6 +19,7 @@ pub(super) struct Cache {
     textures: Resources<Arc<Surface>, Texture>,
     pub previous_textures: HashMap<usize, std::sync::Weak<Surface>>,
     pub lookup: crate::executor::Report,
+    pub assembly: crate::executor::Report,
     pub texture_work: crate::executor::Report,
 }
 
@@ -61,11 +64,46 @@ unsafe fn lookup(ptr: *const c_void, range: Range<usize>) {
     }
 }
 
-fn ready<K: Hash + Eq, V: Clone>(map: &Resources<K, V>, key: &K) -> Result<V> {
+fn ready<'a, K: Hash + Eq, V>(map: &'a Resources<K, V>, key: &K) -> Result<&'a V> {
     map.get(key)
         .and_then(OnceLock::get)
         .ok_or_else(|| invalid("missing device resource"))?
-        .clone()
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+struct Resolved<'a> {
+    material: &'a Material,
+    mesh: &'a Mesh,
+    base: Option<&'a Texture>,
+    detail: Option<&'a Texture>,
+}
+
+impl Resolved<'_> {
+    fn draw(&self, extent: [u32; 2]) -> Draw {
+        self.material.draw(
+            extent,
+            self.mesh.clone(),
+            self.base.cloned(),
+            self.detail.cloned(),
+        )
+    }
+}
+
+struct Assembly<'a> {
+    extent: [u32; 2],
+    input: &'a [Resolved<'a>],
+    output: *mut Draw,
+}
+
+unsafe fn assemble(raw: *const c_void, range: Range<usize>) {
+    // SAFETY: every tile writes its exact interval in a preallocated vector.
+    // No IDirect3DDevice9, state block or borrowed application buffer is shared.
+    let task = unsafe { &*raw.cast::<Assembly<'_>>() };
+    for index in range {
+        let draw = task.input[index].draw(task.extent);
+        unsafe { task.output.add(index).write(draw) };
+    }
 }
 
 enum Task<'a> {
@@ -199,6 +237,8 @@ impl Cache {
             draws: Vec::with_capacity(batch.packets.len()),
             ..Default::default()
         };
+        let parallel = batch.packets.len() >= 1024 && pool.lanes() > 1;
+        let mut input = Vec::with_capacity(if parallel { batch.packets.len() } else { 0 });
         for (group, entry) in groups().zip(&entries) {
             let mesh = ready(&next.meshes, &entry.key)?;
             for packet in group {
@@ -206,7 +246,38 @@ impl Cache {
                     .material
                     .textures()
                     .map(|image| image.map(|t| ready(&next.textures, t)).transpose());
-                frame.draws.push(packet.draw(mesh.clone(), base?, detail?));
+                let resolved = Resolved {
+                    material: &packet.material,
+                    mesh,
+                    base: base?,
+                    detail: detail?,
+                };
+                if parallel {
+                    input.push(resolved);
+                } else {
+                    frame.draws.push(resolved.draw(extent));
+                }
+            }
+        }
+        if parallel {
+            debug_assert_eq!(input.len(), batch.packets.len());
+            assert_sync(&input);
+            assert_send::<Draw>();
+            let task = Assembly {
+                extent,
+                input: &input,
+                output: frame.draws.as_mut_ptr(),
+            };
+            // SAFETY: all resources have been resolved. Dispatch joins after
+            // initializing each destination exactly once, including local fallback.
+            unsafe {
+                next.assembly = pool.dispatch(
+                    input.len(),
+                    1024,
+                    assemble,
+                    std::ptr::from_ref(&task).cast(),
+                );
+                frame.draws.set_len(input.len());
             }
         }
         *self = next;

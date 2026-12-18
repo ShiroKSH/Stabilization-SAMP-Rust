@@ -50,6 +50,7 @@ struct Sample {
     totals: Totals,
     lookups: WorkTotals,
     textures: WorkTotals,
+    assembly: WorkTotals,
     consecutive_native: u32,
     resets: u64,
     reset_errors: u64,
@@ -69,7 +70,14 @@ impl Metrics {
         }
     }
 
-    pub fn record(&self, totals: Totals, closing: bool, lookup: Report, texture: Report) -> bool {
+    pub fn record(
+        &self,
+        totals: Totals,
+        closing: bool,
+        lookup: Report,
+        texture: Report,
+        assembly: Report,
+    ) -> bool {
         let Ok(mut snapshot) = self.0.lock() else {
             return true;
         };
@@ -78,6 +86,7 @@ impl Metrics {
         } else {
             snapshot.lookups.add(lookup);
             snapshot.textures.add(texture);
+            snapshot.assembly.add(assembly);
             0
         };
         snapshot.totals = totals;
@@ -120,7 +129,7 @@ pub(crate) fn status() -> String {
             };
             let t = s.totals;
             format!(
-                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} late_mouse={mouse}",
+                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse}",
                 s.resets,
                 s.reset_errors,
                 t.frames,
@@ -138,7 +147,11 @@ pub(crate) fn status() -> String {
                 s.textures.items,
                 s.textures.helpers,
                 s.textures.mask,
-                s.textures.peak
+                s.textures.peak,
+                s.assembly.items,
+                s.assembly.helpers,
+                s.assembly.mask,
+                s.assembly.peak
             )
         }
     }
@@ -397,17 +410,18 @@ fn stops_paying_for_unsupported_scenes() {
     };
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(t, false, lookup, texture));
+        assert!(!metrics.record(t, false, lookup, texture, Report::default()));
     }
     t.frames += 1;
-    assert!(!metrics.record(t, false, lookup, texture));
+    assert!(!metrics.record(t, false, lookup, texture, lookup));
     for _ in 0..119 {
         t.native_frames += 1;
-        assert!(!metrics.record(t, false, lookup, texture));
+        assert!(!metrics.record(t, false, lookup, texture, Report::default()));
     }
     t.native_frames += 1;
-    assert!(metrics.record(t, false, lookup, texture));
+    assert!(metrics.record(t, false, lookup, texture, Report::default()));
     let counts = metrics.0.lock().unwrap();
+    assert_eq!((counts.assembly.items, counts.assembly.helpers), (192, 168));
     assert_eq!(
         (
             counts.lookups.items,
