@@ -94,6 +94,8 @@ const MAX_PACKETS: usize = 8192;
 const MAX_STATE_BLOCKS: usize = 4096;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowOptions {
+    /// Request a zero DXGI sync interval, including after device resets.
+    pub immediate_d3d11: bool,
     pub occlusion: super::Occlusion,
     pub ambient: u32,
     pub adaptive_filtering: bool,
@@ -142,8 +144,11 @@ enum Phase {
 }
 
 struct State {
+    immediate_d3d11: bool,
     #[cfg(target_arch = "x86")]
     game: Option<Arc<crate::game_device::Metrics>>,
+    #[cfg(target_arch = "x86")]
+    native_hud: Option<super::hud::NativeHud>,
     cache: resources::Cache,
     targets: targets::Targets,
     extra_outputs: u32,
@@ -239,11 +244,13 @@ impl Adapter {
         gpu.set_ambient_occlusion(options.ambient)?;
         gpu.attach_display(
             p.hDeviceWindow,
-            p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
+            !options.immediate_d3d11
+                && p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32,
             true,
         )?;
         configure(&mut gpu, &pool);
         let adapter = Self::wrap(native, gpu, pool, p.hDeviceWindow)?;
+        adapter.inner().borrow()?.immediate_d3d11 = options.immediate_d3d11;
         if options.adaptive_filtering {
             adapter.adaptive_filtering(true)?;
         }
@@ -316,8 +323,11 @@ impl Adapter {
         #[cfg(target_arch = "x86")]
         super::bridge::observe(&worker);
         let state = State {
+            immediate_d3d11: false,
             #[cfg(target_arch = "x86")]
             game: None,
+            #[cfg(target_arch = "x86")]
+            native_hud: None,
             cache: Default::default(),
             targets: Default::default(),
             extra_outputs: targets::extra_outputs(native),
@@ -379,8 +389,13 @@ impl Adapter {
     pub(crate) fn for_game(
         self,
         metrics: Arc<crate::game_device::Metrics>,
+        hud: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<IDirect3DDevice9> {
-        self.inner().borrow()?.game = Some(metrics);
+        let mut state = self.inner().borrow()?;
+        state.native_hud =
+            hud.map(|visible| super::hud::NativeHud::new(state.pool.telemetry(), visible.clone()));
+        state.game = Some(metrics);
+        drop(state);
         Ok(self.device)
     }
     pub fn totals(&self) -> Totals {
@@ -956,7 +971,8 @@ impl Device {
             .worker
             .as_ref()
             .ok_or_else(|| invalid("missing render worker"))?;
-        let vsync = p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32;
+        let vsync = !state.immediate_d3d11
+            && p.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE as u32;
         let reply = worker.reset_display(size, samples, vsync)?;
         State::wait_for(|| match reply.try_recv() {
             Ok(result) => result.map(|()| true),
@@ -1143,6 +1159,23 @@ impl Device {
         state.history = Default::default();
         state.totals.native_frames += 1;
         state.report_frame(false);
+        #[cfg(target_arch = "x86")]
+        {
+            let size = state.size;
+            if full
+                && !state.scene
+                && state.phase == Phase::Ready
+                && state.extra_outputs == 0
+                && state.native_hud.is_some()
+                && matches!(
+                    state::full_target(&self.native, size, state.samples),
+                    Ok(Some(_))
+                )
+                && let Some(hud) = &mut state.native_hud
+            {
+                let _ = hud.draw(&self.native, size);
+            }
+        }
         Ok(false)
     }
 }

@@ -1,5 +1,5 @@
 //! Opt-in windowed presentation for the supported 32-bit RenderWare host.
-//! The system D3D9 device is owned by the window thread. Never transfer its
+//! The system or SA-MP D3D9 device is owned by the window thread. Never transfer its
 //! interface during a vector calculation or from the bootstrap thread.
 use crate::executor::{Executor, WorkTotals};
 use crate::renderer::{
@@ -64,6 +64,7 @@ pub(crate) enum Output {
 }
 #[derive(Default)]
 struct Sample {
+    samp: bool,
     totals: Totals,
     lookups: WorkTotals,
     textures: WorkTotals,
@@ -168,8 +169,9 @@ pub(crate) fn status() -> String {
                 None => "off",
             };
             let t = s.totals;
+            let provider = if s.samp { "samp" } else { "system" };
             format!(
-                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} indices_total={} helper_indices_total={} index_mask={:08X} index_peak={} quads_total={} helper_quads_total={} quad_mask={:08X} quad_peak={} reused_quads_total={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} hud={hud} retries_total={} last_native={}",
+                "d3d9={mode} resets_total={} reset_errors_total={} translated_total={} native_total={} rejected_total={} replayed_total={} uploads_total={} helper_uploads_total={} upload_mask={:08X} upload_peak={} lookups_total={} helper_lookups_total={} lookup_mask={:08X} lookup_peak={} texture_blocks_total={} helper_texture_blocks_total={} texture_mask={:08X} texture_peak={} indices_total={} helper_indices_total={} index_mask={:08X} index_peak={} quads_total={} helper_quads_total={} quad_mask={:08X} quad_peak={} reused_quads_total={} assembly_total={} helper_assembly_total={} assembly_mask={:08X} assembly_peak={} late_mouse={mouse} hud={hud} retries_total={} last_native={} provider={provider}",
                 s.resets,
                 s.reset_errors,
                 t.frames,
@@ -375,6 +377,7 @@ impl Plan {
             .flatten();
         let hud = s.hud.then(|| Arc::new(AtomicBool::new(true)));
         let options = WindowOptions {
+            immediate_d3d11: s.immediate_d3d11,
             adaptive_filtering: s.adaptive_filtering,
             occlusion: s.occlusion,
             ambient: s.hbao,
@@ -435,43 +438,97 @@ fn system_runtime() -> Option<*mut c_void> {
         None
     }
 }
-unsafe fn native_table(raw: *mut c_void) -> bool {
-    let Some(module) = system_runtime() else {
+fn client_path(game: &str, client: &str) -> bool {
+    let Some((folder, exe)) = game.rsplit_once('\\') else {
         return false;
     };
+    let Some((parent, file)) = client.rsplit_once('\\') else {
+        return false;
+    };
+    !folder.is_empty()
+        && folder.eq_ignore_ascii_case(parent)
+        && exe.eq_ignore_ascii_case("gta_sa.exe")
+        && file.eq_ignore_ascii_case("samp.dll")
+}
+
+fn client_runtime() -> Option<*mut c_void> {
+    fn path(module: *mut c_void) -> Option<String> {
+        let mut name = [0u16; 1024];
+        let n =
+            unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+        if n == 0 || n >= name.len() {
+            return None;
+        }
+        String::from_utf16(&name[..n]).ok()
+    }
+    // Only the already loaded client next to the game can own the proxy.
+    let client = unsafe { GetModuleHandleW(windows_sys::w!("samp.dll")) };
+    if client.is_null() || !client_path(&path(null_mut())?, &path(client)?) {
+        return None;
+    }
+    Some(client)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Provider {
+    System,
+    Samp,
+}
+
+impl Provider {
+    fn method(self, module: *mut c_void, info: &MEMORY_BASIC_INFORMATION) -> bool {
+        !module.is_null()
+            && info.State == MEM_COMMIT
+            && info.Type == MEM_IMAGE
+            && info.AllocationBase == module
+            && (matches!(info.Protect, PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY)
+                || self == Self::Samp && info.Protect == PAGE_EXECUTE_READWRITE)
+    }
+}
+
+unsafe fn native_table(raw: *mut c_void) -> Option<Provider> {
+    let system = system_runtime()?;
     if raw.is_null() || !raw.cast::<usize>().is_aligned() || !page_contains(raw.addr(), 4, WRITABLE)
     {
-        return false;
+        return None;
     }
-    // SAFETY: inspect the COM identity only on the owning thread. Reject an
-    // application wrapper or a non-system implementation before calling it.
+    // SAFETY: inspect the host's public device on its owner thread. A client
+    // proxy must have an immutable table and all methods in the same image.
     unsafe {
         let table = raw.cast::<*const *const c_void>().read();
-        // D3D9 can allocate a dispatch table per device. Require each method
-        // to reside in the system runtime, regardless of the table's storage.
         let bytes = size_of::<IDirect3DDevice9_Vtbl>();
-        if !table.is_aligned()
+        if table.is_null()
+            || !table.is_aligned()
             || !page_contains(
                 table.addr(),
                 bytes,
                 &[PAGE_READONLY, PAGE_READWRITE, PAGE_EXECUTE_READ],
             )
         {
-            return false;
+            return None;
         }
         let mut info = MEMORY_BASIC_INFORMATION::default();
+        if VirtualQuery(table.cast(), &mut info, size_of_val(&info)) == 0 {
+            return None;
+        }
+        let (provider, module) = if info.Type == MEM_IMAGE
+            && info.Protect == PAGE_READONLY
+            && info.AllocationBase != system
+            && Some(info.AllocationBase) == client_runtime()
+        {
+            (Provider::Samp, info.AllocationBase)
+        } else {
+            (Provider::System, system)
+        };
         for index in 0..bytes / size_of::<*const c_void>() {
             let address = table.add(index).read();
             if VirtualQuery(address, &mut info, size_of_val(&info)) == 0
-                || info.State != MEM_COMMIT
-                || info.Type != MEM_IMAGE
-                || info.AllocationBase != module
-                || !matches!(info.Protect, PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY)
+                || !provider.method(module, &info)
             {
-                return false;
+                return None;
             }
         }
-        true
+        Some(provider)
     }
 }
 
@@ -487,9 +544,7 @@ unsafe fn connect(
     same: impl FnOnce() -> bool,
 ) -> Result<Weak<Metrics>, &'static str> {
     let raw = slot.load(Acquire);
-    if !unsafe { native_table(raw) } {
-        return Err("nonstandard_device");
-    }
+    let provider = unsafe { native_table(raw) }.ok_or("nonstandard_device")?;
     // SAFETY: borrow the host reference, then retain it across all driver calls.
     let native = unsafe { IDirect3DDevice9::from_raw_borrowed(&raw) }
         .ok_or("missing_device")?
@@ -513,7 +568,10 @@ unsafe fn connect(
     {
         return Err("unsupported_device");
     }
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(Metrics(Mutex::new(Sample {
+        samp: provider == Provider::Samp,
+        ..Default::default()
+    })));
     if !bridge::reserve_game(&metrics) {
         return Err("renderer_busy");
     }
@@ -523,13 +581,20 @@ unsafe fn connect(
             renderer.enable_hud(executor, visible);
         }
     })
-    .map_err(|_| "unsupported_display")?;
+    .map_err(|e| match e.message().as_str() {
+        "requires one D3D9 swap chain" => "multiple_chains",
+        "unsupported D3D9 presentation settings" => "presentation",
+        "unsupported D3D9 multisample pattern" => "multisample",
+        "requires a single-threaded non-pure D3D9 device" => "device_flags",
+        "unexpected initial back buffer" => "back_buffer",
+        _ => "unsupported_display",
+    })?;
     if let Some(mouse) = mouse {
         adapter
             .track_mouse(Some(mouse.clone()))
             .map_err(|_| "device_busy")?;
     }
-    let interface = adapter.for_game(metrics).map_err(|_| "device_busy")?;
+    let interface = adapter.for_game(metrics, hud).map_err(|_| "device_busy")?;
     if !same() {
         return Err("host_changed");
     }
@@ -549,6 +614,35 @@ pub(crate) mod fixture;
 
 #[cfg(test)]
 mod launch;
+
+#[test]
+fn client_proxy_must_belong_to_one_sibling_module() {
+    let exe = r"C:\Games\Arizona\gta_sa.exe";
+    assert!(client_path(exe, r"c:\games\arizona\samp.DLL"));
+    assert!(!client_path(exe, r"C:\Games\Arizona\ext\samp.dll"));
+    assert!(!client_path(exe, r"C:\Games\Arizona\other.dll"));
+    let module = std::ptr::dangling_mut::<c_void>();
+    let mut info = MEMORY_BASIC_INFORMATION {
+        AllocationBase: module,
+        State: MEM_COMMIT,
+        Type: MEM_IMAGE,
+        Protect: PAGE_EXECUTE_READWRITE,
+        ..Default::default()
+    };
+    assert!(Provider::Samp.method(module, &info));
+    assert!(!Provider::System.method(module, &info));
+    assert!(!Provider::Samp.method(null_mut(), &info));
+    info.Protect = PAGE_EXECUTE_READ;
+    assert!(Provider::Samp.method(module, &info));
+    info.Protect |= PAGE_GUARD;
+    assert!(!Provider::Samp.method(module, &info));
+    info.Protect = PAGE_EXECUTE_READWRITE;
+    info.Type = MEM_PRIVATE;
+    assert!(!Provider::Samp.method(module, &info));
+    info.Type = MEM_IMAGE;
+    info.AllocationBase = null_mut();
+    assert!(!Provider::Samp.method(module, &info));
+}
 
 #[test]
 fn stops_paying_for_unsupported_scenes() {
@@ -653,7 +747,7 @@ fn hardware_owner_thread_transfer() {
     let pool = Arc::new(Executor::new(7).unwrap());
     // SAFETY: this test owns the only device slot, window and message pump.
     unsafe {
-        assert!(native_table(ptr));
+        assert_eq!(native_table(ptr), Some(Provider::System));
         let owner = GetCurrentThreadId();
         OWNER.store(owner, Release);
         std::thread::spawn(defer_on_owner).join().unwrap();
@@ -702,6 +796,7 @@ fn hardware_owner_thread_transfer() {
         );
         assert_eq!(slot.load(Acquire), ptr);
         let options = WindowOptions {
+            immediate_d3d11: true,
             adaptive_filtering: true,
             ambient: 65,
             frame_limit: 240,

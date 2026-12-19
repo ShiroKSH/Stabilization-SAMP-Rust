@@ -190,7 +190,7 @@ fn hardware_hud_is_only_on_the_display() {
         assert!(read(true) == frame);
         let hidden = read(false);
         assert!(hidden.iter().all(|&p| p == [255, 0, 0, 255]));
-        let expected = 202 * 30 * h.div_ceil(540).pow(2);
+        let expected = super::hud::WIDTH * super::hud::HEIGHT * h.div_ceil(540).pow(2);
         let changed = frame.iter().zip(&hidden).filter(|(a, b)| a != b).count();
         assert_eq!(changed as u32, expected);
         visible.store(true, Relaxed);

@@ -18,6 +18,9 @@ const RW_READY: usize = 0xc920e8;
 const RW_GLOBALS: usize = 0xc97b24;
 const VECTOR_OFFSET: usize = 0xc97934;
 const DEFAULTS: [usize; 2] = [0x7ed670, 0x7ed7d0];
+// The optimized game table interleaves single and bulk vector functions.
+// Check the complete family, but only exchange the two bulk slots.
+const OPTIMIZED: [usize; 4] = [0x80d570, 0x80d440, 0x80d600, 0x80d4e0];
 const CONFIG: &str = "Stabilization-SAMP-Rust.ini";
 const LOG: &str = "Stabilization-SAMP-Rust.log";
 // Windows can map an untouched image header and stock code as executable
@@ -229,22 +232,33 @@ fn wait_for_window(
     next
 }
 
+fn vector_family(entries: [usize; 4]) -> Option<&'static str> {
+    if entries == OPTIMIZED {
+        Some("optimized")
+    } else if [entries[1], entries[3]] == DEFAULTS {
+        Some("standard")
+    } else {
+        None
+    }
+}
+
 fn connect(settings: Settings, log: &Path) -> bool {
     let Some(table) = lookup() else { return false };
     std::thread::sleep(Duration::from_millis(100));
     if lookup() != Some(table) {
         return false;
     }
-    // SAFETY: only the two aligned callback slots participate in this exchange.
-    // They belong to the initialized engine, never to a renderer-owned mesh.
-    let entries =
-        unsafe { [12, 20].map(|i| AtomicUsize::from_ptr((table + i) as *mut usize).load(Acquire)) };
-    if entries != DEFAULTS
-        || !DEFAULTS
-            .iter()
-            .all(|&p| page_contains(p, 1, CALLBACK_PAGES))
-    {
+    // SAFETY: lookup verified all 24 bytes of the aligned vector table.
+    let read = || unsafe {
+        [8, 12, 16, 20].map(|i| AtomicUsize::from_ptr((table + i) as *mut usize).load(Acquire))
+    };
+    let entries = read();
+    let Some(family) = vector_family(entries) else {
         return monitor(log, settings.log_seconds, Err("nonstandard_callbacks"));
+    };
+    let bulk = [entries[1], entries[3]];
+    if !bulk.iter().all(|&p| page_contains(p, 1, CALLBACK_PAGES)) {
+        return monitor(log, settings.log_seconds, Err("callback_page"));
     }
     let before = hardware::masks().map_or(0, |m| m.0);
     let Ok(topology) = Layout::discover(settings.expand, settings.threads) else {
@@ -257,7 +271,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
         return monitor(log, settings.log_seconds, Err("thread_pool"));
     };
     // SAFETY: both entries matched the stock RenderWare callbacks in this edition.
-    let fallback = DEFAULTS.map(|p| unsafe { std::mem::transmute::<usize, Native>(p) });
+    let fallback = bulk.map(|p| unsafe { std::mem::transmute::<usize, Native>(p) });
     let burst = if pool.lanes() > 1
         && settings.burst_batch < settings.batch
         && is_x86_feature_detected!("avx2")
@@ -273,7 +287,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
         fallback,
         stats: Default::default(),
     };
-    if lookup() != Some(table) {
+    if lookup() != Some(table) || read() != entries {
         return false;
     }
     // SAFETY: recheck the allocation and live engine after creating the worker pool.
@@ -285,7 +299,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
     write_line(
         log,
         format_args!(
-            "status=active physical={} threads={} initial_affinity={before:08X} affinity={:08X} min_batch={} burst_batch={burst}",
+            "status=active physical={} threads={} initial_affinity={before:08X} affinity={:08X} min_batch={} burst_batch={burst} vectors={family}",
             topology.physical(),
             topology.helpers() + 1,
             topology.mask,
@@ -362,6 +376,22 @@ unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut c_void) 
         }
     }
     1
+}
+
+#[test]
+fn match_complete_renderware_family_and_reject_mixed_slots() {
+    assert_eq!(
+        vector_family([0, DEFAULTS[0], 0, DEFAULTS[1]]),
+        Some("standard")
+    );
+    let observed = [0x80d570, 0x80d440, 0x80d600, 0x80d4e0];
+    assert_eq!(vector_family(observed), Some("optimized"));
+    for i in 0..4 {
+        let mut changed = observed;
+        changed[i] = DEFAULTS[i / 2];
+        assert_eq!(vector_family(changed), None);
+    }
+    assert_eq!(vector_family([0; 4]), None);
 }
 
 #[test]

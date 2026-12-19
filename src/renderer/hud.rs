@@ -1,5 +1,5 @@
 //! Display-only counters. The scene and its render-to-texture passes never
-//! see the overlay. Keep one small BGRA texture on the render thread.
+//! see the overlay. Only touch the final back buffer before presentation.
 use super::{output, target::spec};
 use crate::counters::{
     ProcessMeter,
@@ -12,15 +12,27 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(target_arch = "x86")]
+use windows::Win32::Graphics::Direct3D9::{D3DCLEAR_TARGET, D3DRECT, IDirect3DDevice9};
 use windows::Win32::Graphics::Direct3D11::*;
 
-const WIDTH: u32 = 202;
-const HEIGHT: u32 = 30;
+pub(super) const WIDTH: u32 = 276;
+pub(super) const HEIGHT: u32 = 30;
+const BARS: u32 = 204;
 const BACK: u32 = 0xff10191f;
 const RULE: u32 = 0xff2e414c;
 const INK: u32 = 0xfff0f5f8;
 const LABEL: u32 = 0xffa4b9c5;
 const MINT: u32 = 0xff65e3b8;
+const GOLD: u32 = 0xffffc476;
+
+fn position([w, h]: [u32; 2]) -> Option<(u32, u32, u32)> {
+    if w < WIDTH + 16 || h < HEIGHT + 16 {
+        return None;
+    }
+    let scale = h.div_ceil(540).min(4).min((w - 16) / WIDTH);
+    Some(((w - WIDTH * scale) / 2, h - (HEIGHT + 6) * scale, scale))
+}
 
 struct Reading {
     fps: u32,
@@ -86,11 +98,12 @@ impl Hud {
         dst: &ID3D11Texture2D,
         [w, h]: [u32; 2],
     ) {
-        if self.failed || !self.visible.load(Relaxed) || w < WIDTH + 16 || h < HEIGHT + 16 {
+        let Some((x, y, scale)) =
+            position([w, h]).filter(|_| !self.failed && self.visible.load(Relaxed))
+        else {
             self.since = None;
             return;
-        }
-        let scale = h.div_ceil(540).min(4).min((w - 16) / WIDTH);
+        };
         let width = scale * WIDTH;
         if self.scale != scale {
             let desc = D3D11_TEXTURE2D_DESC {
@@ -110,7 +123,7 @@ impl Hud {
         let refresh = self.sample(Instant::now());
         let Some(tile) = &self.tile else { return };
         if refresh {
-            let pixels = paint(self.reading.as_ref(), scale);
+            let pixels = paint(self.reading.as_ref(), scale, true);
             // SAFETY: tightly packed BGRA rows, copied before returning.
             unsafe {
                 ctx.UpdateSubresource(tile, 0, None, pixels.as_ptr().cast(), 4 * width, 0);
@@ -119,8 +132,81 @@ impl Hud {
         // SAFETY: placement fits the single-sample swap chain. No game buffer
         // is mapped or retained and no graphics pipeline state is changed.
         unsafe {
-            ctx.CopySubresourceRegion(dst, 0, (w - width) / 2, 6 * scale, 0, tile, 0, None);
+            ctx.CopySubresourceRegion(dst, 0, x, y, 0, tile, 0, None);
         }
+    }
+}
+
+#[cfg(target_arch = "x86")]
+pub(super) struct NativeHud {
+    monitor: Hud,
+    size: [u32; 2],
+    runs: [Vec<D3DRECT>; 6],
+}
+
+#[cfg(target_arch = "x86")]
+impl NativeHud {
+    const COLORS: [u32; 6] = [BACK, RULE, INK, LABEL, MINT, GOLD];
+
+    pub fn new(jobs: Reader, visible: Arc<AtomicBool>) -> Self {
+        Self {
+            monitor: Hud::new(jobs, visible),
+            size: [0; 2],
+            runs: Default::default(),
+        }
+    }
+
+    fn update(&mut self, x: u32, y: u32, scale: u32) {
+        let area = |left, top, right, bottom| D3DRECT {
+            x1: (x + left * scale) as i32,
+            y1: (y + top * scale) as i32,
+            x2: (x + right * scale) as i32,
+            y2: (y + bottom * scale) as i32,
+        };
+        self.runs.iter_mut().for_each(Vec::clear);
+        self.runs[0].push(area(0, 0, WIDTH, HEIGHT));
+        let pixels = paint(self.monitor.reading.as_ref(), 1, false);
+        for (row, line) in pixels.chunks_exact(WIDTH as usize).enumerate() {
+            let mut start = 0;
+            for run in line.chunk_by(|a, b| a == b) {
+                let end = start + run.len() as u32;
+                if run[0] != BACK
+                    && let Some(i) = Self::COLORS.iter().position(|&c| c == run[0])
+                {
+                    self.runs[i].push(area(start, row as u32, end, row as u32 + 1));
+                }
+                start = end;
+            }
+        }
+    }
+
+    pub fn draw(&mut self, device: &IDirect3DDevice9, size: [u32; 2]) -> windows::core::Result<()> {
+        let Some((x, y, scale)) = position(size).filter(|_| self.monitor.visible.load(Relaxed))
+        else {
+            self.monitor.since = None;
+            return Ok(());
+        };
+        if self.monitor.sample(Instant::now()) || self.size != size {
+            self.update(x, y, scale);
+            self.size = size;
+        }
+        for (rects, color) in self.runs.iter().zip(Self::COLORS) {
+            if !rects.is_empty() {
+                // SAFETY: bounded back-buffer spans. A zero count would clear
+                // the entire view. This path changes no D3D9 pipeline state.
+                unsafe {
+                    device.Clear(
+                        rects.len() as u32,
+                        rects.as_ptr(),
+                        D3DCLEAR_TARGET as u32,
+                        color,
+                        1.,
+                        0,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -136,7 +222,18 @@ fn glyph(c: u8) -> [u8; 7] {
         b'7' => [31, 1, 2, 4, 8, 8, 8],
         b'8' => [14, 17, 17, 14, 17, 17, 14],
         b'9' => [14, 17, 17, 15, 1, 2, 12],
+        b'A' => [14, 17, 17, 31, 17, 17, 17],
         b'B' => [30, 17, 17, 30, 17, 17, 30],
+        b'D' => [30, 17, 17, 17, 17, 17, 30],
+        b'H' => [17, 17, 17, 31, 17, 17, 17],
+        b'K' => [17, 18, 20, 24, 20, 18, 17],
+        b'M' => [17, 27, 21, 21, 17, 17, 17],
+        b'T' => [31, 4, 4, 4, 4, 4, 4],
+        b'X' => [17, 17, 10, 4, 10, 17, 17],
+        b'h' => [16, 16, 30, 17, 17, 17, 17],
+        b'i' => [4, 0, 12, 4, 4, 4, 14],
+        b'r' => [0, 0, 22, 25, 16, 16, 16],
+        b'o' => [0, 0, 14, 17, 17, 17, 14],
         b'C' => [14, 17, 16, 16, 16, 17, 14],
         b'E' => [31, 16, 16, 30, 16, 16, 31],
         b'F' => [31, 16, 16, 30, 16, 16, 16],
@@ -154,7 +251,7 @@ fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
-fn paint(reading: Option<&Reading>, scale: u32) -> Vec<u32> {
+fn paint(reading: Option<&Reading>, scale: u32, dx11: bool) -> Vec<u32> {
     let stride = (scale * WIDTH) as usize;
     let mut buffer = vec![BACK; stride * (scale * HEIGHT) as usize];
     let mut rect = |x: u32, y: u32, w: u32, h: u32, colour| {
@@ -164,7 +261,7 @@ fn paint(reading: Option<&Reading>, scale: u32) -> Vec<u32> {
         }
     };
     rect(0, 0, 2, HEIGHT, MINT);
-    for x in [41, 82, 123] {
+    for x in [75, 115, 156, 196] {
         rect(x, 5, 1, 20, RULE);
     }
     let mut text = |x: u32, y: u32, label: &str, colour| {
@@ -178,35 +275,42 @@ fn paint(reading: Option<&Reading>, scale: u32) -> Vec<u32> {
             }
         }
     };
-    for (x, label) in [(9, "FPS"), (49, "CPU"), (90, "CORES"), (131, "JOBS %")] {
+    text(9, 5, "SA-MP RUST", INK);
+    text(9, 18, "ShiroKSH", MINT);
+    if dx11 {
+        text(BARS, 5, "DX11", MINT);
+    } else {
+        text(BARS, 5, "DX9", GOLD);
+    }
+    for (x, label) in [(83, "FPS"), (123, "CPU"), (164, "CORES")] {
         text(x, 5, label, LABEL);
     }
     let Some(r) = reading else {
-        for x in [9, 49, 90, 131] {
+        for x in [83, 123, 164, BARS] {
             text(x, 18, "--", INK);
         }
         return buffer;
     };
-    text(9, 18, &r.fps.min(99999).to_string(), INK);
+    text(83, 18, &r.fps.min(99999).to_string(), INK);
     let load = r
         .cpu
         .filter(|v| v.is_finite())
         .map_or_else(|| "--".into(), |v| format!("{:.2}", v.clamp(0., 99.99)));
-    text(49, 18, &load, INK);
+    text(123, 18, &load, INK);
     let n = r.cores.target as u32;
     if n == 0 {
-        text(90, 18, "--", INK);
-        text(131, 18, "--", INK);
+        text(164, 18, "--", INK);
+        text(BARS, 18, "--", INK);
         return buffer;
     }
-    text(90, 18, &format!("{}/{}", r.cores.active(), n), MINT);
+    text(164, 18, &format!("{}/{}", r.cores.active(), n), MINT);
     let total = (r.cores.jobs - u64::from(r.cores.unknown)).max(1);
     for (id, &count) in r.cores.hits.iter().enumerate() {
         let x = id as u32 * 64 / n;
         let width = ((id as u32 + 1) * 64 / n - x).saturating_sub(1).max(1);
         let height = (count.min(total) * 9).div_ceil(total) as u32;
-        rect(131 + x, 16, width, 9, RULE);
-        rect(131 + x, 25 - height, width, height, MINT);
+        rect(BARS + x, 16, width, 9, RULE);
+        rect(BARS + x, 25 - height, width, height, MINT);
     }
     buffer
 }
@@ -233,14 +337,14 @@ mod tests {
                 hits: vec![0, 1, 2, 4, 5, 7, 9, 10],
             },
         };
-        let pixels = paint(Some(&sample), 1);
+        let pixels = paint(Some(&sample), 1, true);
         for (i, expected) in [0, 1, 2, 4, 5, 7, 9, 9].into_iter().enumerate() {
             let count = (16..25)
-                .filter(|y| pixels[y * WIDTH as usize + 131 + i * 8] == MINT)
+                .filter(|y| pixels[y * WIDTH as usize + BARS as usize + i * 8] == MINT)
                 .count();
             assert_eq!(count, expected);
         }
-        let scaled = paint(Some(&sample), 4);
+        let scaled = paint(Some(&sample), 4, true);
         for (index, &pixel) in scaled.iter().enumerate() {
             let stride = WIDTH as usize * 4;
             assert_eq!(
@@ -253,7 +357,10 @@ mod tests {
         for target in 0..=32 {
             sample.cores.target = target;
             sample.cores.hits.resize(target, 100);
-            assert_eq!(paint(Some(&sample), 2).len(), (4 * WIDTH * HEIGHT) as usize);
+            assert_eq!(
+                paint(Some(&sample), 2, true).len(),
+                (4 * WIDTH * HEIGHT) as usize
+            );
         }
     }
 
@@ -273,6 +380,50 @@ mod tests {
         assert_eq!(hud.reading.unwrap().fps, 1);
     }
 
+    #[cfg(target_arch = "x86")]
+    #[test]
+    #[ignore = "requires hardware D3D9"]
+    fn hardware_native_hud_only_in_bottom_region() {
+        use crate::game_device::fixture::{device9_mode, hidden_window_size, read_back_buffer};
+        use windows::Win32::Graphics::Direct3D9::{D3DMULTISAMPLE_2_SAMPLES, D3DMULTISAMPLE_NONE};
+        let pool = Executor::new(0).unwrap();
+        let visible = Arc::new(AtomicBool::new(true));
+        let [w, h] = [800, 600];
+        let host = hidden_window_size(w as i32, h as i32);
+        for mode in [D3DMULTISAMPLE_NONE, D3DMULTISAMPLE_2_SAMPLES] {
+            let d = device9_mode(host.0, [w, h], mode).unwrap();
+            let mut hud = NativeHud::new(pool.telemetry(), visible.clone());
+            for enabled in [true, false, true] {
+                visible.store(enabled, Relaxed);
+                unsafe {
+                    d.Clear(
+                        0,
+                        std::ptr::null(),
+                        D3DCLEAR_TARGET as u32,
+                        0xffff0000,
+                        1.,
+                        0,
+                    )
+                    .unwrap();
+                }
+                hud.draw(&d, [w, h]).unwrap();
+                let frame = read_back_buffer(&d).unwrap();
+                let mut expected = vec![[255, 0, 0, 255]; (w * h) as usize];
+                if enabled {
+                    let (x, y, scale) = position([w, h]).unwrap();
+                    assert_eq!((x, y, scale), (124, 528, 2));
+                    for (i, word) in paint(None, scale, false).into_iter().enumerate() {
+                        let col = x + i as u32 % (WIDTH * scale);
+                        let row = y + i as u32 / (WIDTH * scale);
+                        let [a, r, g, b] = word.to_be_bytes();
+                        expected[(row * w + col) as usize] = [r, g, b, a];
+                    }
+                }
+                assert!(frame == expected);
+            }
+        }
+    }
+
     #[test]
     fn warp_overlay_matches_the_tile_at_each_scale() {
         use crate::geometry::{Axes, Kind};
@@ -286,11 +437,11 @@ mod tests {
         let mut gpu = Renderer::new(Driver::Warp, 128, 64).unwrap();
         for [w, h, scale] in [
             [128, 64, 0],
-            [218, 46, 1],
-            [440, 600, 2],
-            [800, 1200, 3],
-            [835, 1650, 4],
-            [835, 1650, 4],
+            [292, 46, 1],
+            [600, 600, 2],
+            [850, 1200, 3],
+            [1120, 1650, 4],
+            [1120, 1650, 4],
         ] {
             gpu.resize(w, h).unwrap();
             gpu.draw(&Frame::default(), &pool).unwrap();
@@ -323,11 +474,11 @@ mod tests {
             let original = gpu.pixels().unwrap();
             let mut expected = original.clone();
             if scale != 0 {
-                let tile = paint(hud.reading.as_ref(), scale);
+                let tile = paint(hud.reading.as_ref(), scale, true);
                 let width = WIDTH * scale;
                 for (i, word) in tile.into_iter().enumerate() {
                     let x = (w - width) / 2 + i as u32 % width;
-                    let y = 6 * scale + i as u32 / width;
+                    let y = h - (HEIGHT + 6) * scale + i as u32 / width;
                     let [a, r, g, b] = word.to_be_bytes();
                     expected[(y * w + x) as usize] = [r, g, b, a];
                 }
