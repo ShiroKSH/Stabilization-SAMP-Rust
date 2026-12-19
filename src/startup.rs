@@ -20,6 +20,21 @@ const VECTOR_OFFSET: usize = 0xc97934;
 const DEFAULTS: [usize; 2] = [0x7ed670, 0x7ed7d0];
 const CONFIG: &str = "Stabilization-SAMP-Rust.ini";
 const LOG: &str = "Stabilization-SAMP-Rust.log";
+// Windows can map an untouched image header and stock code as executable
+// copy-on-write. We only read the header and call the original functions.
+const HEADER_PAGES: &[u32] = &[
+    PAGE_READONLY,
+    PAGE_READWRITE,
+    PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY,
+];
+const CALLBACK_PAGES: &[u32] = &[
+    PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY,
+];
+const TABLE_PAGES: &[u32] = &[PAGE_READWRITE, PAGE_EXECUTE_READWRITE];
 
 fn module_name(module: HMODULE, buffer: &mut [u16]) -> usize {
     // SAFETY: the module is loaded and the capacity is measured in wide characters.
@@ -46,6 +61,15 @@ pub(crate) fn page_contains(address: usize, bytes: usize, permissions: &[u32]) -
     if unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) } == 0 {
         return false;
     }
+    contains(&info, address, bytes, permissions)
+}
+
+fn contains(
+    info: &MEMORY_BASIC_INFORMATION,
+    address: usize,
+    bytes: usize,
+    permissions: &[u32],
+) -> bool {
     let offset = address.wrapping_sub(info.BaseAddress.addr());
     info.State == MEM_COMMIT
         && permissions.contains(&info.Protect)
@@ -57,27 +81,15 @@ pub(crate) fn page_contains(address: usize, bytes: usize, permissions: &[u32]) -
 fn supported_image() -> bool {
     // SAFETY: the executable image stays mapped for the lifetime of the process.
     let module = unsafe { GetModuleHandleW(ptr::null()) };
-    if module.addr() != BASE
-        || !page_contains(
-            BASE,
-            4096,
-            &[
-                PAGE_READONLY,
-                PAGE_READWRITE,
-                PAGE_EXECUTE_READ,
-                PAGE_EXECUTE_READWRITE,
-            ],
-        )
-    {
+    if module.addr() != BASE || !page_contains(BASE, 4096, HEADER_PAGES) {
         return false;
     }
     edition::supported(unsafe { std::slice::from_raw_parts(module.cast(), 4096) })
 }
 
 pub(crate) fn lookup() -> Option<usize> {
-    let writable = [PAGE_READWRITE, PAGE_EXECUTE_READWRITE];
     for address in [RW_READY, RW_GLOBALS, VECTOR_OFFSET] {
-        if !page_contains(address, 4, &writable) {
+        if !page_contains(address, 4, TABLE_PAGES) {
             return None;
         }
     }
@@ -96,7 +108,7 @@ pub(crate) fn lookup() -> Option<usize> {
         return None;
     }
     let table = base.checked_add(offset)?;
-    if !table.is_multiple_of(4) || !page_contains(table, 24, &writable) {
+    if !table.is_multiple_of(4) || !page_contains(table, 24, TABLE_PAGES) {
         return None;
     }
     Some(table)
@@ -230,7 +242,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
     if entries != DEFAULTS
         || !DEFAULTS
             .iter()
-            .all(|&p| page_contains(p, 1, &[PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE]))
+            .all(|&p| page_contains(p, 1, CALLBACK_PAGES))
     {
         return monitor(log, settings.log_seconds, Err("nonstandard_callbacks"));
     }
@@ -350,6 +362,51 @@ unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut c_void) 
         }
     }
     1
+}
+
+#[test]
+fn copy_on_write_image_keeps_callback_slots_separate() {
+    let page = |address: usize, protect| MEMORY_BASIC_INFORMATION {
+        BaseAddress: (address & !4095) as *mut c_void,
+        AllocationBase: BASE as *mut c_void,
+        State: MEM_COMMIT,
+        RegionSize: 4096,
+        Type: MEM_IMAGE,
+        Protect: protect,
+        ..Default::default()
+    };
+    let header = page(BASE, PAGE_EXECUTE_WRITECOPY);
+    assert!(contains(&header, BASE, 4096, HEADER_PAGES));
+    assert!(!contains(&header, BASE, 4097, HEADER_PAGES));
+    assert!(!contains(&header, BASE, 24, TABLE_PAGES));
+    for address in DEFAULTS {
+        assert!(contains(
+            &page(address, PAGE_EXECUTE_WRITECOPY),
+            address,
+            1,
+            CALLBACK_PAGES
+        ));
+        for mode in [
+            PAGE_WRITECOPY,
+            PAGE_READONLY,
+            PAGE_NOACCESS,
+            PAGE_EXECUTE_WRITECOPY | PAGE_GUARD,
+        ] {
+            assert!(!contains(&page(address, mode), address, 1, CALLBACK_PAGES));
+        }
+    }
+    assert!(!contains(
+        &page(BASE, PAGE_EXECUTE_WRITECOPY | PAGE_GUARD),
+        BASE,
+        1,
+        HEADER_PAGES
+    ));
+    assert!(contains(
+        &page(RW_GLOBALS, PAGE_EXECUTE_READWRITE),
+        RW_GLOBALS,
+        4,
+        TABLE_PAGES
+    ));
 }
 
 #[test]
