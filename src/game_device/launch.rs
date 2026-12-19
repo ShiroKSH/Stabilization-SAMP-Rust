@@ -16,6 +16,16 @@ fn settings() -> Settings {
 #[test]
 fn wait_only_for_an_unchanged_host() {
     assert!(Pending::new(1, Settings::default()).is_none());
+    assert!(
+        Pending::new(
+            1,
+            Settings {
+                hud: true,
+                ..Default::default()
+            }
+        )
+        .is_some()
+    );
     let p = Pending::new(1, settings()).unwrap();
     let now = Instant::now();
     assert!(p.probe(Some(1), None, now).unwrap().is_none());
@@ -35,6 +45,8 @@ struct Session {
     plan: Plan,
     pool: Arc<Executor>,
     slot: AtomicPtr<c_void>,
+    reads: std::cell::Cell<u32>,
+    shared: bool,
 }
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const {RefCell::new(None)};
@@ -50,9 +62,13 @@ unsafe extern "system" fn idle(_: *mut c_void, _: u32, id: usize, _: u32) {
         unsafe {
             s.plan.on_device(
                 id,
-                || Some(&s.slot),
+                || {
+                    s.reads.set(s.reads.get() + 1);
+                    Some(&s.slot)
+                },
                 &s.pool,
                 || GetWindowThreadProcessId(s.plan.window as _, null_mut()) == s.plan.owner,
+                || s.shared,
             );
         }
     })
@@ -85,6 +101,8 @@ pub(super) fn delayed_device() {
     let owner = unsafe { GetCurrentThreadId() };
     let pool = Arc::new(Executor::new(7).unwrap());
     enum Case {
+        HudOnly,
+        Shared,
         Timeout,
         Closed,
         Extended,
@@ -92,6 +110,8 @@ pub(super) fn delayed_device() {
         Ready,
     }
     for case in [
+        Case::HudOnly,
+        Case::Shared,
         Case::Timeout,
         Case::Closed,
         Case::Extended,
@@ -106,10 +126,16 @@ pub(super) fn delayed_device() {
         if matches!(case, Case::Timeout) {
             plan.request.until = Instant::now();
         }
+        if matches!(case, Case::HudOnly | Case::Shared) {
+            plan.request.settings.hud = true;
+            plan.request.settings.windowed_d3d9 = matches!(case, Case::Shared);
+        }
         SESSION.set(Some(Session {
             plan,
             pool: pool.clone(),
             slot: AtomicPtr::new(null_mut()),
+            shared: matches!(case, Case::Shared),
+            reads: std::cell::Cell::new(0),
         }));
         OWNER.store(owner, Release);
         std::thread::spawn(|| schedule(Some(idle))).join().unwrap();
@@ -117,6 +143,23 @@ pub(super) fn delayed_device() {
         schedule(Some(idle));
         let id = TIMER.load(Acquire);
         assert_ne!(id, 0);
+        if matches!(case, Case::HudOnly | Case::Shared) {
+            pump_until(|| TIMER.load(Acquire) == 0);
+            let session = SESSION.take().unwrap();
+            assert_eq!(session.reads.get(), 0);
+            assert!(session.plan.controls.get().unwrap().panel);
+            assert!(panel::hotkey(session.plan.window, 0x7b));
+            let expected = if session.shared {
+                "d3d9=shared_device"
+            } else {
+                "d3d9=hud_only"
+            };
+            assert_eq!(status(), expected);
+            println!("{} panel=true device_reads=0", status());
+            drop(host);
+            pump_until(|| panel::status().starts_with("panel=off"));
+            continue;
+        }
         if matches!(case, Case::Timeout) {
             pump_until(|| TIMER.load(Acquire) == 0);
             assert_eq!(status(), "d3d9=no_device");

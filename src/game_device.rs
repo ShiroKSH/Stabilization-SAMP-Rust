@@ -237,7 +237,7 @@ fn window() -> Option<(usize, u32)> {
 }
 impl Pending {
     pub fn new(table: usize, settings: crate::settings::Settings) -> Option<Self> {
-        settings.windowed_d3d9.then(|| Self {
+        (settings.windowed_d3d9 || settings.hud).then(|| Self {
             table,
             settings,
             until: Instant::now() + STARTUP,
@@ -329,6 +329,17 @@ fn finish_timer(id: usize) -> bool {
     true
 }
 
+fn shared_renderer() -> bool {
+    // These clients can keep separate native device and resource pointers.
+    // A replacement in the RenderWare slot cannot own their full command stream.
+    [
+        windows_sys::w!("arizona.asi"),
+        windows_sys::w!("sampfuncs.asi"),
+    ]
+    .into_iter()
+    .any(|name| !unsafe { GetModuleHandleW(name) }.is_null())
+}
+
 unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
     if id == 0 || TIMER.load(Acquire) != id {
         return;
@@ -348,7 +359,7 @@ unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
         page_contains(DEVICE, 4, WRITABLE)
             .then(|| unsafe { AtomicPtr::from_ptr(DEVICE as *mut *mut c_void) })
     };
-    unsafe { plan.on_device(id, slot, &runtime.pool, same) };
+    unsafe { plan.on_device(id, slot, &runtime.pool, same, shared_renderer) };
 }
 
 impl Plan {
@@ -360,19 +371,27 @@ impl Plan {
         slot: impl FnOnce() -> Option<&'a AtomicPtr<c_void>>,
         pool: &Arc<Executor>,
         same: impl Fn() -> bool,
+        shared: impl Fn() -> bool,
     ) {
         if id == 0 || TIMER.load(Acquire) != id || unsafe { GetCurrentThreadId() } != self.owner {
             return;
         }
-        let Some(slot) = same().then(slot).flatten() else {
+        if !same() {
             if finish_timer(id) {
                 set(Status::Info("host_changed"));
             }
             return;
-        };
+        }
         let s = self.request.settings;
+        let native = if !s.windowed_d3d9 {
+            Some("hud_only")
+        } else if shared() {
+            Some("shared_device")
+        } else {
+            None
+        };
         let controls = self.controls.get_or_init(|| {
-            let mouse = (s.late_mouse != 0)
+            let mouse = (native.is_none() && s.late_mouse != 0)
                 .then(|| Mouse::with_refresh(s.late_mouse, s.camera_hz).ok())
                 .flatten();
             let hud = s.hud.then(|| Arc::new(AtomicBool::new(true)));
@@ -388,6 +407,18 @@ impl Plan {
                 first_probe: Instant::now(),
             }
         });
+        if let Some(reason) = native {
+            if finish_timer(id) {
+                set(Status::Info(reason));
+            }
+            return;
+        }
+        let Some(slot) = slot() else {
+            if finish_timer(id) {
+                set(Status::Info("host_changed"));
+            }
+            return;
+        };
         let raw = slot.load(Acquire);
         if raw.is_null() {
             if Instant::now() < self.request.until {
@@ -429,7 +460,7 @@ impl Plan {
                 options,
                 controls.mouse.as_ref(),
                 controls.hud.as_ref().filter(|_| !controls.panel),
-                same,
+                || same() && !shared(),
             )
         };
         set(match outcome {
