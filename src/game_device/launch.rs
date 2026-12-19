@@ -127,6 +127,21 @@ pub(super) fn delayed_device() {
             println!("delayed close {}", status());
             continue;
         }
+        if matches!(case, Case::Ready) {
+            // A published pointer without an interface must not trigger COM
+            // calls or consume the timer before a real device arrives.
+            let mut placeholder = std::ptr::null::<c_void>();
+            SESSION.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .unwrap()
+                    .slot
+                    .store(std::ptr::addr_of_mut!(placeholder).cast(), Release)
+            });
+            pump_until(|| status() == "d3d9=device_table");
+            assert_eq!(TIMER.load(Acquire), id);
+            SESSION.with(|s| s.borrow().as_ref().unwrap().slot.store(null_mut(), Release));
+        }
         let native = if matches!(case, Case::Extended) {
             fixture::device9ex(host.0)
                 .cast::<IDirect3DDevice9>()
@@ -149,7 +164,7 @@ pub(super) fn delayed_device() {
         let d = unsafe { IDirect3DDevice9::from_raw(ptr) };
         if matches!(case, Case::Extended) {
             assert_eq!(ptr, native.as_raw());
-            assert_eq!(status(), "d3d9=unsupported_device");
+            assert_eq!(status(), "d3d9=extended_device");
             assert!(unsafe { d.TestCooperativeLevel() }.is_ok());
             println!("delayed extended {}", status());
             continue;

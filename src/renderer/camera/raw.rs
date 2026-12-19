@@ -129,7 +129,12 @@ unsafe extern "system" fn receive(
     id: usize,
     _: usize,
 ) -> LRESULT {
-    let toggle = hud_key(msg, w, l);
+    let handled = msg == WM_KEYDOWN
+        && (l & (1 << 30)) == 0
+        && matches!(w, 0x7b | 0x25..=0x28)
+        && unsafe { GetForegroundWindow() } == hwnd
+        && crate::game_device::panel::hotkey(hwnd.addr(), w);
+    let toggle = !handled && hud_key(msg, w, l);
     if toggle
         || matches!(
             msg,

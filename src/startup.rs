@@ -162,8 +162,9 @@ fn intervals(mode: Result<&Engine, &'static str>) -> impl FnMut() -> String {
                 let attribution = distribution.attribution(&callers, worker_ids);
                 let render = crate::renderer::bridge::session_status();
                 let device = crate::game_device::status();
+                let panel = crate::game_device::panel::status();
                 let row = format!(
-                    "{s} process_cores={cores} helper_cores={helper_cores} {jobs} {distribution} {attribution} {lanes} {render} {device} affinity={affinity}"
+                    "{s} process_cores={cores} helper_cores={helper_cores} {jobs} {distribution} {attribution} {lanes} {render} {device} {panel} affinity={affinity}"
                 );
                 *activity = next;
                 row

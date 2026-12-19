@@ -34,6 +34,7 @@ const DEVICE: usize = 0xc97c28;
 const WRITABLE: &[u32] = &[PAGE_READWRITE, PAGE_EXECUTE_READWRITE];
 
 const STARTUP: Duration = Duration::from_secs(120);
+pub(crate) mod panel;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Pending {
@@ -45,6 +46,14 @@ struct Plan {
     request: Pending,
     window: usize,
     owner: u32,
+    controls: OnceLock<Controls>,
+}
+
+struct Controls {
+    mouse: Option<Mouse>,
+    hud: Option<Arc<AtomicBool>>,
+    panel: bool,
+    first_probe: Instant,
 }
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -257,6 +266,7 @@ impl Pending {
             request: *self,
             window,
             owner,
+            controls: OnceLock::new(),
         }))
     }
 
@@ -360,7 +370,26 @@ impl Plan {
             }
             return;
         };
-        if slot.load(Acquire).is_null() {
+        let s = self.request.settings;
+        let controls = self.controls.get_or_init(|| {
+            let mouse = (s.late_mouse != 0)
+                .then(|| Mouse::with_refresh(s.late_mouse, s.camera_hz).ok())
+                .flatten();
+            let hud = s.hud.then(|| Arc::new(AtomicBool::new(true)));
+            let listening = raw::listen(self.window, mouse.as_ref(), hud.as_ref());
+            let panel = listening
+                && hud.as_ref().is_some_and(|visible| {
+                    panel::start(self.window, pool.telemetry(), visible.clone())
+                });
+            Controls {
+                mouse: mouse.filter(|_| listening),
+                hud: hud.filter(|_| listening),
+                panel,
+                first_probe: Instant::now(),
+            }
+        });
+        let raw = slot.load(Acquire);
+        if raw.is_null() {
             if Instant::now() < self.request.until {
                 set(Status::Info("waiting_device"));
             } else if finish_timer(id) {
@@ -368,14 +397,22 @@ impl Plan {
             }
             return;
         }
+        // A non-null device can still be temporary during game startup.
+        // Check the whole interface again on the same thread before any COM call.
+        let waiting = Instant::now() < self.request.until;
+        if waiting && controls.first_probe.elapsed() < Duration::from_millis(350) {
+            set(Status::Info("waiting_device"));
+            return;
+        }
+        if let Err(why) = unsafe { check_table(raw) } {
+            if waiting || finish_timer(id) {
+                set(Status::Info(why));
+            }
+            return;
+        }
         if !finish_timer(id) {
             return;
         }
-        let s = self.request.settings;
-        let mouse = (s.late_mouse != 0)
-            .then(|| Mouse::with_refresh(s.late_mouse, s.camera_hz).ok())
-            .flatten();
-        let hud = s.hud.then(|| Arc::new(AtomicBool::new(true)));
         let options = WindowOptions {
             immediate_d3d11: s.immediate_d3d11,
             adaptive_filtering: s.adaptive_filtering,
@@ -390,18 +427,11 @@ impl Plan {
                 self.window,
                 pool.clone(),
                 options,
-                mouse.as_ref(),
-                hud.as_ref(),
+                controls.mouse.as_ref(),
+                controls.hud.as_ref().filter(|_| !controls.panel),
                 same,
             )
         };
-        if outcome.is_ok()
-            && (mouse.is_some() || hud.is_some())
-            && !raw::listen(self.window, mouse.as_ref(), hud.as_ref())
-            && let Some(switch) = hud
-        {
-            switch.store(false, Release);
-        }
         set(match outcome {
             Ok(report) => Status::Running(report),
             Err(reason) => Status::Info(reason),
@@ -486,11 +516,10 @@ impl Provider {
     }
 }
 
-unsafe fn native_table(raw: *mut c_void) -> Option<Provider> {
-    let system = system_runtime()?;
+unsafe fn check_table(raw: *mut c_void) -> Result<Provider, &'static str> {
     if raw.is_null() || !raw.cast::<usize>().is_aligned() || !page_contains(raw.addr(), 4, WRITABLE)
     {
-        return None;
+        return Err("device_object");
     }
     // SAFETY: inspect the host's public device on its owner thread. A client
     // proxy must have an immutable table and all methods in the same image.
@@ -505,30 +534,32 @@ unsafe fn native_table(raw: *mut c_void) -> Option<Provider> {
                 &[PAGE_READONLY, PAGE_READWRITE, PAGE_EXECUTE_READ],
             )
         {
-            return None;
+            return Err("device_table");
         }
         let mut info = MEMORY_BASIC_INFORMATION::default();
         if VirtualQuery(table.cast(), &mut info, size_of_val(&info)) == 0 {
-            return None;
+            return Err("device_page");
         }
         let (provider, module) = if info.Type == MEM_IMAGE
             && info.Protect == PAGE_READONLY
-            && info.AllocationBase != system
             && Some(info.AllocationBase) == client_runtime()
         {
             (Provider::Samp, info.AllocationBase)
         } else {
-            (Provider::System, system)
+            (Provider::System, system_runtime().ok_or("runtime_path")?)
         };
         for index in 0..bytes / size_of::<*const c_void>() {
             let address = table.add(index).read();
             if VirtualQuery(address, &mut info, size_of_val(&info)) == 0
                 || !provider.method(module, &info)
             {
-                return None;
+                return Err(match provider {
+                    Provider::System => "device_methods",
+                    Provider::Samp => "client_methods",
+                });
             }
         }
-        Some(provider)
+        Ok(provider)
     }
 }
 
@@ -544,7 +575,7 @@ unsafe fn connect(
     same: impl FnOnce() -> bool,
 ) -> Result<Weak<Metrics>, &'static str> {
     let raw = slot.load(Acquire);
-    let provider = unsafe { native_table(raw) }.ok_or("nonstandard_device")?;
+    let provider = unsafe { check_table(raw) }.map_err(|_| "nonstandard_device")?;
     // SAFETY: borrow the host reference, then retain it across all driver calls.
     let native = unsafe { IDirect3DDevice9::from_raw_borrowed(&raw) }
         .ok_or("missing_device")?
@@ -558,15 +589,26 @@ unsafe fn connect(
             .and_then(|chain| chain.GetPresentParameters(&mut params))
     }
     .map_err(|_| "device_query")?;
-    if cfg.DeviceType != D3DDEVTYPE_HAL
-        || cfg.hFocusWindow.0.addr() != expected
+    if cfg.DeviceType != D3DDEVTYPE_HAL {
+        return Err("software_device");
+    }
+    if cfg.hFocusWindow.0.addr() != expected
         || params.hDeviceWindow.0.addr() != expected
         || unsafe {
             GetWindowThreadProcessId(cfg.hFocusWindow.0, null_mut()) != GetCurrentThreadId()
         }
-        || native.cast::<IDirect3DDevice9Ex>().is_ok()
     {
-        return Err("unsupported_device");
+        return Err("device_window");
+    }
+    if native.cast::<IDirect3DDevice9Ex>().is_ok() {
+        return Err("extended_device");
+    }
+    if !params.Windowed.as_bool() {
+        return Err("fullscreen");
+    }
+    if cfg.BehaviorFlags & windows::Win32::Graphics::Direct3D9::D3DCREATE_MULTITHREADED as u32 != 0
+    {
+        return Err("threaded_device");
     }
     let metrics = Arc::new(Metrics(Mutex::new(Sample {
         samp: provider == Provider::Samp,
@@ -747,7 +789,7 @@ fn hardware_owner_thread_transfer() {
     let pool = Arc::new(Executor::new(7).unwrap());
     // SAFETY: this test owns the only device slot, window and message pump.
     unsafe {
-        assert_eq!(native_table(ptr), Some(Provider::System));
+        assert_eq!(check_table(ptr), Ok(Provider::System));
         let owner = GetCurrentThreadId();
         OWNER.store(owner, Release);
         std::thread::spawn(defer_on_owner).join().unwrap();
@@ -778,7 +820,7 @@ fn hardware_owner_thread_transfer() {
                 || true
             )
             .unwrap_err(),
-            "unsupported_device"
+            "device_window"
         );
         let window = host.0.0.addr();
         assert_eq!(
