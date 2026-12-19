@@ -168,6 +168,32 @@ pub(super) fn palette(d: &IDirect3DDevice9, joints: &[u8]) -> Result<Vec<Bone>> 
     Ok(palette)
 }
 
+// PUREDEVICE does not guarantee readable state. Probe without touching the
+// game's state, including runtimes that succeed without writing a value.
+pub(super) fn check_queries(d: &IDirect3DDevice9) -> Result<()> {
+    let mut shade = u32::MAX;
+    let mut addr = u32::MAX;
+    let mut op = u32::MAX;
+    let mut world = Matrix4x4 {
+        M11: f32::NAN,
+        ..Default::default()
+    };
+    unsafe {
+        d.GetRenderState(D3DRS_SHADEMODE, &mut shade)?;
+        d.GetSamplerState(0, D3DSAMP_ADDRESSU, &mut addr)?;
+        d.GetTextureStageState(0, D3DTSS_COLOROP, &mut op)?;
+        d.GetTransform(D3DTRANSFORMSTATETYPE(256), &mut world)?;
+    }
+    if !(1..=3).contains(&shade)
+        || !(1..=5).contains(&addr)
+        || !(1..=26).contains(&op)
+        || !world.M11.is_finite()
+    {
+        return Err(invalid("invalid D3D9 state query result"));
+    }
+    Ok(())
+}
+
 pub(super) fn samples(mode: D3DMULTISAMPLE_TYPE, quality: u32) -> Result<u32> {
     match (mode, quality) {
         (D3DMULTISAMPLE_NONE, 0) => Ok(1),

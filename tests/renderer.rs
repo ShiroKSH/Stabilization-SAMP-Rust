@@ -491,6 +491,16 @@ fn hardware_shared_output() {
 #[test]
 #[ignore = "requires hardware D3D9 and D3D11"]
 fn hardware_ordinary_device_routes_draws() {
+    check_device_routes(false);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 with readable pure state and D3D11"]
+fn hardware_ordinary_pure_device_routes_draws() {
+    check_device_routes(true);
+}
+
+fn check_device_routes(pure: bool) {
     use std::{
         ptr::null,
         time::{Duration, Instant},
@@ -499,7 +509,17 @@ fn hardware_ordinary_device_routes_draws() {
     let host = hidden_window();
     let mut vertices = screen_vertices();
     let reference = reference_image(host.0, &vertices).unwrap();
-    let device = common::device9(host.0).unwrap();
+    let device = if pure {
+        common::device9_processing(
+            host.0,
+            [128, 64],
+            D3DMULTISAMPLE_NONE,
+            (D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_PUREDEVICE) as u32,
+        )
+        .unwrap()
+    } else {
+        common::device9(host.0).unwrap()
+    };
     let renderer = Renderer::new(Driver::Hardware, 128, 64).unwrap();
     let api = device9::Adapter::new(&device, renderer, Executor::new(7).unwrap().into()).unwrap();
     let d = api.device();

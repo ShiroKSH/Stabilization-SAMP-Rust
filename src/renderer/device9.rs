@@ -293,20 +293,28 @@ impl Adapter {
         Self::wrap(native, renderer, pool, HWND::default())
     }
 
+    fn check_device(native: &IDirect3DDevice9) -> Result<()> {
+        let mut creation = D3DDEVICE_CREATION_PARAMETERS::default();
+        // SAFETY: query a caller-owned live device on its owner thread.
+        unsafe {
+            native.GetCreationParameters(&mut creation)?;
+        }
+        if creation.BehaviorFlags & D3DCREATE_MULTITHREADED as u32 != 0 {
+            return Err(invalid("requires a single-threaded D3D9 device"));
+        }
+        if creation.BehaviorFlags & D3DCREATE_PUREDEVICE as u32 != 0 {
+            state::check_queries(native).map_err(|_| invalid("unreadable pure device state"))?;
+        }
+        Ok(())
+    }
+
     fn wrap(
         native: &IDirect3DDevice9,
         mut renderer: Renderer,
         pool: Arc<Executor>,
         output_window: HWND,
     ) -> Result<Self> {
-        let mut creation = D3DDEVICE_CREATION_PARAMETERS::default();
-        // SAFETY: query a caller-owned live device on its owner thread.
-        unsafe {
-            native.GetCreationParameters(&mut creation)?;
-        }
-        if creation.BehaviorFlags & (D3DCREATE_PUREDEVICE | D3DCREATE_MULTITHREADED) as u32 != 0 {
-            return Err(invalid("requires a single-threaded non-pure D3D9 device"));
-        }
+        Self::check_device(native)?;
         let size = renderer.size();
         let samples = renderer.samples();
         if state::full_target(native, size, samples)?.is_none() {
@@ -959,6 +967,7 @@ impl Device {
     }
     fn resume(&self, state: &mut State) -> Result<()> {
         use std::sync::mpsc::TryRecvError;
+        Adapter::check_device(&self.native)?;
         let p = Adapter::presentation(&self.native)?;
         let size = [p.BackBufferWidth, p.BackBufferHeight];
         let samples = state::samples(p.MultiSampleType, p.MultiSampleQuality)?;
@@ -1098,7 +1107,26 @@ impl Device {
         let (packet, bytes) = match result {
             Ok(packet) => packet,
             Err(error) => {
-                state.native_reason = Some(stage);
+                state.native_reason = Some(match error.message().as_str() {
+                    "external write-only buffer" => "external_buffer",
+                    "unavailable write-only range" => "buffer_range",
+                    "native rendering state" => "render_state",
+                    "unsupported blend state" => "blend",
+                    "unsupported depth state" => "depth",
+                    "unsupported sampler state" => "sampler",
+                    "unsupported shader instructions" => "program",
+                    "native programmable fog" => "program_fog",
+                    "unsupported texture storage or size" | "unsupported texture storage" => {
+                        "texture_storage"
+                    }
+                    "native texture operation" => "texture_operation",
+                    "unsupported vertex declaration element" => "vertex_element",
+                    "unsupported vertex stride" => "vertex_stride",
+                    "unsupported vertex declaration" => "vertex_layout",
+                    "native line style" => "line",
+                    "native point draw" => "point",
+                    _ => stage,
+                });
                 state.reason = Some(error);
                 state.totals.rejected_draws += 1;
                 state.flush(&self.native)?;

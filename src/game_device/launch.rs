@@ -88,9 +88,16 @@ pub(super) fn delayed_device() {
         Timeout,
         Closed,
         Extended,
+        Pure,
         Ready,
     }
-    for case in [Case::Timeout, Case::Closed, Case::Extended, Case::Ready] {
+    for case in [
+        Case::Timeout,
+        Case::Closed,
+        Case::Extended,
+        Case::Ready,
+        Case::Pure,
+    ] {
         let host = fixture::hidden_window();
         let mut plan = p
             .probe(Some(42), Some((host.0.0.addr(), owner)), Instant::now())
@@ -146,6 +153,15 @@ pub(super) fn delayed_device() {
             fixture::device9ex(host.0)
                 .cast::<IDirect3DDevice9>()
                 .unwrap()
+        } else if matches!(case, Case::Pure) {
+            use windows::Win32::Graphics::Direct3D9::*;
+            fixture::device9_processing(
+                host.0,
+                [128, 64],
+                D3DMULTISAMPLE_NONE,
+                (D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_PUREDEVICE) as u32,
+            )
+            .unwrap()
         } else {
             fixture::device9(host.0).unwrap()
         };
@@ -170,6 +186,22 @@ pub(super) fn delayed_device() {
             continue;
         }
         assert_ne!(ptr, native.as_raw(), "{}", status());
+        if matches!(case, Case::Pure) {
+            use windows::Win32::Graphics::Direct3D9::*;
+            let mut p = D3DPRESENT_PARAMETERS::default();
+            unsafe {
+                native
+                    .GetSwapChain(0)
+                    .unwrap()
+                    .GetPresentParameters(&mut p)
+                    .unwrap();
+                p.BackBufferWidth = 256;
+                d.Reset(&mut p).unwrap();
+                p.BackBufferWidth = 128;
+                d.Reset(&mut p).unwrap();
+            }
+            assert!(status().contains("resets_total=2 reset_errors_total=0"));
+        }
         fixture::copies::patch(&d, 47);
         unsafe {
             d.Present(null(), null(), Default::default(), null())

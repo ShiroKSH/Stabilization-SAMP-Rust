@@ -627,7 +627,8 @@ unsafe fn connect(
         "requires one D3D9 swap chain" => "multiple_chains",
         "unsupported D3D9 presentation settings" => "presentation",
         "unsupported D3D9 multisample pattern" => "multisample",
-        "requires a single-threaded non-pure D3D9 device" => "device_flags",
+        "requires a single-threaded D3D9 device" => "threaded_device",
+        "unreadable pure device state" => "pure_state",
         "unexpected initial back buffer" => "back_buffer",
         _ => "unsupported_display",
     })?;
