@@ -496,6 +496,16 @@ impl RawDraw {
     }
 }
 impl Geometry {
+    fn snapshot_bytes(&self) -> usize {
+        self.source.data.len() + size_of_val(self.palette.as_slice()) + self.indices.bytes().len()
+    }
+
+    pub fn retained_bytes(&self, mesh: &Mesh) -> usize {
+        self.snapshot_bytes()
+            + self.source.joints.len()
+            + mesh.quad().map_or(mesh.0.buffer_bytes, size_of_val)
+    }
+
     pub fn can_quad(&self) -> bool {
         self.n == 2
             && self.fvf & D3DFVF_POSITION_MASK == D3DFVF_XYZRHW
@@ -573,9 +583,7 @@ impl Packet {
     }
 
     pub fn geometry_bytes(&self) -> usize {
-        self.geometry.source.data.len()
-            + self.geometry.palette.len() * size_of::<Bone>()
-            + self.geometry.indices.bytes().len()
+        self.geometry.snapshot_bytes()
     }
 }
 impl Material {

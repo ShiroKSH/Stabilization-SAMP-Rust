@@ -20,6 +20,7 @@ pub(super) struct Geometry {
     pub has_uv1: bool,
     pub indices: ID3D11Buffer,
     pub count: u32,
+    pub buffer_bytes: usize,
     pub topology: D3D_PRIMITIVE_TOPOLOGY,
     pub bounds: Bounds,
     owner: Arc<()>,
@@ -238,6 +239,10 @@ impl Assets {
                     .transpose()?,
                 indices: self.upload(indices, D3D11_BIND_INDEX_BUFFER)?,
                 count: indices.len() as u32,
+                buffer_bytes: size_of_val(vertices)
+                    + size_of_val(indices)
+                    + light_vertices.map_or(0, size_of_val)
+                    + blend_vertices.map_or(0, size_of_val),
                 topology,
                 bounds,
                 owner: self.owner.clone(),

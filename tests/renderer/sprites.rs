@@ -159,7 +159,7 @@ fn hardware_screen_cache_transition() {
     use windows::Win32::Graphics::Direct3D9::*;
     let host = hidden_window();
     let native = common::device9(host.0).unwrap();
-    let draw = |d: &IDirect3DDevice9, count: usize| {
+    let draw = |d: &IDirect3DDevice9, count: usize, changed: bool| {
         common::begin_native(d);
         for id in 0..count {
             let vertices = [[0., 0.], [4., 0.], [4., 64.], [0., 64.]].map(|[dx, dy]: [f32; 2]| {
@@ -168,7 +168,7 @@ fn hardware_screen_cache_transition() {
                     (dy - 0.5).to_bits(),
                     0.25f32.to_bits(),
                     1f32.to_bits(),
-                    0xff245300 | id as u32,
+                    0xff245300 | id as u32 | if changed && id == 0 { 0x80 } else { 0 },
                     0,
                     0,
                 ]
@@ -183,17 +183,22 @@ fn hardware_screen_cache_transition() {
             d.EndScene().unwrap();
         }
     };
-    draw(&native, 32);
+    draw(&native, 32, false);
     let expected = read_back_buffer(&native).unwrap();
     let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
     let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
-    for (count, uploads, decoded, reused, draws) in [
-        (31, 31, 0, 0, 31),
-        (32, 32, 32, 0, 1),
-        (31, 32, 0, 31, 1),
-        (32, 32, 1, 31, 1),
+    for (count, changed, uploads, decoded, reused, draws) in [
+        (31, false, 31, 0, 0, 31),
+        (32, true, 32, 32, 0, 1),
+        // The returning first tile needs the template created in the second frame.
+        (31, false, 32, 1, 30, 1),
+        // Tile 32 can skip one frame, but two misses expire it.
+        (32, false, 32, 0, 32, 1),
+        (31, false, 32, 0, 31, 1),
+        (31, false, 32, 0, 31, 1),
+        (32, false, 32, 1, 31, 1),
     ] {
-        draw(api.device(), count);
+        draw(api.device(), count, changed);
         unsafe {
             api.device()
                 .Present(null(), null(), HWND::default(), null())
@@ -261,4 +266,111 @@ fn hardware_screen_render_limit() {
             actual.len()
         );
     }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_screen_alternating_sets() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let mut measurements = Vec::new();
+    for world in [true, false] {
+        common::tile_grid(&native, false, 1, world);
+        let expected = read_back_buffer(&native).unwrap();
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let pool = Executor::new(7).unwrap();
+        let mut coverage = pool.telemetry();
+        let api = device9::Adapter::new(&native, gpu, pool.into()).unwrap();
+        let mut times = Vec::new();
+        let mut prepared = 0;
+        let mut helpers = 0;
+        let mut peak = 0;
+        for i in 0..24 {
+            common::tile_grid(api.device(), false, i % 2, world);
+            let start = Instant::now();
+            unsafe {
+                api.device()
+                    .Present(null(), null(), HWND::default(), null())
+                    .unwrap()
+            };
+            if i >= 2 {
+                times.push(start.elapsed().as_micros());
+                let report = api.last_lookup();
+                assert_eq!(report.items, 512);
+                assert!(report.scheduled);
+                helpers += report.offloaded;
+                peak = peak.max(report.peak);
+            }
+            prepared += api.last_quad_work().items;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while api.progress().unwrap().completed != u64::from(i + 1) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if i == 1 {
+                coverage.sample();
+            }
+        }
+        let jobs = coverage.sample();
+        assert!(jobs.jobs >= 22);
+        println!(
+            "warm world={world} frames=22 lookups=11264 helper_lookups={helpers} lookup_peak={peak} {jobs}"
+        );
+        let t = api.totals();
+        assert_eq!((t.frames, t.native_frames, t.rejected_draws), (24, 0, 0));
+        let actual = finish_offscreen(&api).pixels().unwrap();
+        assert_eq!(actual.len(), 8192);
+        assert!(actual == expected);
+        times.sort_unstable();
+        let us = (times[10] + times[11]) / 2;
+        println!(
+            "alternating world={world} frames=24 uploads={} prepared={prepared} present_us={us} pixels=8192 differences=0",
+            t.uploads
+        );
+        measurements.push((t.uploads, prepared));
+    }
+    assert_eq!(measurements, [(1024, 0), (1, 1024)]);
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_missing_mesh_budget() {
+    use windows::Win32::Graphics::Direct3D9::*;
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let d = api.device();
+    for (count, shift, decoded) in [(1025, 0, 1025), (511, 2048, 511), (1025, 0, 1)] {
+        common::begin_native(d);
+        for id in 0..count {
+            let vertices = [[0., 0.], [4., 0.], [4., 4.], [0., 4.]].map(|[dx, dy]: [f32; 2]| {
+                [
+                    (dx - 0.5).to_bits(),
+                    (dy - 0.5).to_bits(),
+                    0.25f32.to_bits(),
+                    1f32.to_bits(),
+                    0xff234000 + shift + id,
+                    0,
+                    0,
+                ]
+            });
+            unsafe {
+                d.DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices.as_ptr().cast(), 28)
+                    .unwrap()
+            };
+        }
+        unsafe {
+            d.EndScene().unwrap();
+            d.Present(null(), null(), HWND::default(), null()).unwrap();
+        }
+        assert_eq!(api.totals().native_frames, 0);
+        assert_eq!(api.last_lookup().scheduled, count >= 512);
+        assert_eq!(api.last_quad_work().items, decoded);
+        assert_eq!(api.last_reused_quads(), count as usize - decoded);
+    }
+    assert_eq!(
+        finish_offscreen(&api).pixels().unwrap()[0],
+        [0x23, 0x44, 0, 255]
+    );
 }

@@ -244,3 +244,84 @@ fn compact_alpha_and_luminance() {
         assert_eq!(diff, 0);
     }
 }
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_alternating_textures() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    for local in [true, false] {
+        let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+        let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+        let d = api.device();
+        let owner = if local { d } else { &native };
+        let images = [texture(owner, 1), texture(owner, 1)];
+        fill_level(&images[0], 0, 0xffaa5511);
+        fill_level(&images[1], 0, 0xff123456);
+        let mut uploads = Vec::new();
+        let mut blocks = Vec::new();
+        for (frame, i) in [0, 1, 0, 1, 1, 0, 1, 0].into_iter().enumerate() {
+            if frame == 7 {
+                fill_level(&images[0], 0, 0xff417bbc);
+            }
+            begin_native(d);
+            mapped_quad(d, &images[i], [1.; 2], [0, 0, 128, 64]);
+            present(&api);
+            uploads.push(api.totals().uploads);
+            blocks.push(api.last_texture_work().items);
+        }
+        let pixels = finish_offscreen(&api).pixels().unwrap();
+        assert_eq!(pixels.len(), 8192);
+        assert!(pixels.iter().all(|p| *p == [0x41, 0x7b, 0xbc, 255]));
+        println!(
+            "alternating textures local={local} uploads={uploads:?} blocks={blocks:?} pixels=8192 differences=0"
+        );
+        assert_eq!(uploads, [2, 3, 3, 3, 3, 4, 4, 5]);
+        if local {
+            assert_eq!(blocks, [128, 128, 0, 0, 0, 128, 0, 128]);
+        } else {
+            assert!(blocks.iter().all(|n| *n >= 128));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires hardware D3D9 and D3D11"]
+fn hardware_missing_texture_budget() {
+    let host = hidden_window();
+    let native = common::device9(host.0).unwrap();
+    let gpu = Renderer::new(Driver::Hardware, 128, 64).unwrap();
+    let api = device9::Adapter::new(&native, gpu, Executor::new(7).unwrap().into()).unwrap();
+    let d = api.device();
+    let images = [0xff110000, 0xff220000, 0xff330000, 0xff440000].map(|color| {
+        let image = texture(d, 1);
+        fill_level(&image, 0, color);
+        image
+    });
+    let mut uploads = Vec::new();
+    for middle in [false, true, false] {
+        begin_native(d);
+        if middle {
+            mapped_quad(d, &images[3], [1.; 2], [0, 0, 128, 64]);
+        } else {
+            for i in 0..3 {
+                mapped_quad(
+                    d,
+                    &images[i as usize],
+                    [1.; 2],
+                    [i * 128 / 3, 0, (i + 1) * 128 / 3, 64],
+                );
+            }
+        }
+        present(&api);
+        uploads.push(api.totals().uploads);
+    }
+    // Three 4 MiB snapshots plus their GPU images exceed the 16 MiB reserve.
+    // The precise two that fit can vary with map order.
+    assert_eq!(uploads, [4, 5, 6]);
+    assert_eq!(api.last_texture_work().items, 128);
+    let pixels = finish_offscreen(&api).pixels().unwrap();
+    for (x, color) in [(20, 0x11), (60, 0x22), (100, 0x33)] {
+        assert_eq!(pixels[x], [color, 0, 0, 255]);
+    }
+}

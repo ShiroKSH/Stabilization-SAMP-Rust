@@ -194,6 +194,7 @@ enum Scene {
     Gradient,
     Reset,
     Tiles,
+    Alternating,
     Sprites,
     Targets,
     TargetChain,
@@ -395,6 +396,10 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
         }
         Scene::Tiles => {
             common::tiles(&native, true);
+            common::read_back_buffer(&native).unwrap()
+        }
+        Scene::Alternating => {
+            common::tile_grid(&native, false, 1, true);
             common::read_back_buffer(&native).unwrap()
         }
         Scene::Gradient | Scene::Reset => common::reference_image(host.0, &points).unwrap(),
@@ -607,6 +612,23 @@ fn exercise_device(api: &Api, device_api: &DeviceApi, scene: Scene) {
                 (record.frames, record.uploads, record.accepted_draws),
                 (28, 1, 28 * 192)
             );
+        } else if matches!(scene, Scene::Alternating) {
+            for frame in 0..24 {
+                common::tile_grid(&d, false, frame % 2, true);
+                d.Present(null(), null(), Default::default(), null())
+                    .unwrap();
+                ok((device_api.poll)(&mut record));
+                assert_eq!(record.uploads, if frame == 0 { 512 } else { 1024 });
+            }
+            assert_eq!(
+                (record.frames, record.native_frames, record.rejected_draws),
+                (24, 0, 0)
+            );
+            assert_eq!(
+                (record.accepted_draws, record.replayed_draws),
+                (24 * 512, 0)
+            );
+            println!("D3D9 alternating {record:?}");
         } else if matches!(scene, Scene::Tiles) {
             for change in [false, false, true] {
                 common::tiles(&d, change);
@@ -726,6 +748,7 @@ fn main() -> std::io::Result<()> {
                 Scene::Gradient,
                 Scene::Reset,
                 Scene::Tiles,
+                Scene::Alternating,
                 Scene::Sprites,
                 Scene::Targets,
                 Scene::TargetChain,

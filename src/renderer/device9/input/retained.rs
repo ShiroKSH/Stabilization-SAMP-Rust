@@ -1,5 +1,5 @@
 //! A mapping owns the bytes and invalidates each intersecting view on write.
-//! Only packets and the last submitted frame keep the decoded data alive.
+//! Only packets and the bounded frame cache keep the decoded data alive.
 use super::{Channels, IndexList, Material, Values, Vertices};
 use std::ops::Range;
 use std::sync::{Arc, Weak};

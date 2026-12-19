@@ -34,6 +34,19 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    pub fn retained_bytes(&self) -> usize {
+        // Allow for expanded RGBA and the minimum block of compressed mips.
+        self.levels
+            .iter()
+            .enumerate()
+            .map(|(i, level)| {
+                let [w, h] = self.size.map(|v| (v >> i).max(1) as usize);
+                let bytes = level.data.len();
+                bytes + bytes.max(w * h * 4)
+            })
+            .sum()
+    }
+
     // The marker is resolved to the D3D11 view of this particular frame.
     // Workers never receive a pointer to a Direct3D 9 COM object.
     pub fn rendered(key: usize, version: u8, size: [u32; 2], format: D3DFORMAT) -> Arc<Self> {

@@ -1,10 +1,10 @@
-//! Keep only the previous submitted frame. Keys include the captured contents,
-//! so reusing a dynamic buffer or changing a texture never returns stale data.
+//! Cache immutable contents, never object addresses. The main view can also
+//! reuse resources that were absent for one intervening frame.
 use super::super::{Assets, Draw, Mesh, Texture};
 use super::{
     Batch, Executor, Frame, Material, Totals, input::Geometry, invalid, textures::Surface,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -18,8 +18,34 @@ pub(super) struct Cache {
     template: Option<Mesh>,
     meshes: Resources<MeshKey, Mesh>,
     textures: Resources<Arc<Surface>, Texture>,
+    gap: Gap,
     pub previous_textures: HashMap<usize, std::sync::Weak<Surface>>,
     pub work: super::FrameWork,
+}
+
+#[derive(Default)]
+struct Gap {
+    meshes: Resources<MeshKey, Mesh>,
+    textures: Resources<Arc<Surface>, Texture>,
+}
+
+const GAP_BYTES: usize = 16 << 20;
+const GAP_ENTRIES: usize = 1024;
+
+struct Budget {
+    bytes: usize,
+    entries: usize,
+}
+
+impl Budget {
+    fn admit(&mut self, bytes: usize) -> bool {
+        if self.entries == 0 || bytes > self.bytes {
+            return false;
+        }
+        self.bytes -= bytes;
+        self.entries -= 1;
+        true
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -36,9 +62,11 @@ impl Hash for MeshKey {
 struct Candidate {
     key: MeshKey,
     retained: Option<Mesh>,
+    recent: bool,
 }
 struct Lookup<'a> {
     previous: &'a Resources<MeshKey, Mesh>,
+    gap: &'a Resources<MeshKey, Mesh>,
     entries: *mut Candidate,
 }
 
@@ -54,9 +82,10 @@ unsafe fn lookup(ptr: *const c_void, range: Range<usize>) {
         candidate.key.digest = hash.finish();
         // A digest only locates a candidate. Equality checks the pose,
         // layout, vertex bytes and indices before reusing a GPU allocation.
-        candidate.retained = task
-            .previous
-            .get(&candidate.key)
+        let recent = task.previous.get(&candidate.key);
+        candidate.recent = recent.is_some();
+        candidate.retained = recent
+            .or_else(|| task.gap.get(&candidate.key))
             .and_then(OnceLock::get)
             .and_then(|result| result.as_ref().ok())
             .cloned();
@@ -162,6 +191,54 @@ unsafe fn upload(ptr: *const c_void, range: Range<usize>) {
 }
 
 impl Cache {
+    fn retain_missing(&mut self, old: &mut Self, batch: &Batch, recent: usize) {
+        // Only promote from the last frame. Older misses expire here, so a
+        // changing scene cannot accumulate stale models or old address hints.
+        let mut budget = Budget {
+            bytes: GAP_BYTES,
+            entries: GAP_ENTRIES,
+        };
+        if recent < old.meshes.len() {
+            // Avoid comparing large vertex streams again on the device thread.
+            // A digest collision can only evict a candidate, never select one.
+            let current = if recent == 0 {
+                HashSet::new()
+            } else {
+                self.meshes.keys().map(|k| k.digest).collect()
+            };
+            old.meshes.retain(|key, slot| {
+                let Some(Ok(mesh)) = slot.get() else {
+                    return false;
+                };
+                // A new template supersedes all earlier individual screen buffers.
+                if self.template.is_some() && key.geometry.can_quad() && mesh.quad().is_none() {
+                    return false;
+                }
+                !current.contains(&key.digest) && budget.admit(key.geometry.retained_bytes(mesh))
+            });
+            self.gap.meshes = std::mem::take(&mut old.meshes);
+        }
+        // Matched textures have already moved into this frame. Render targets
+        // and copies are produced anew and must never cross a frame boundary.
+        old.textures
+            .retain(|image, _| image.target.is_none() && budget.admit(image.retained_bytes()));
+        if old.textures.is_empty() {
+            return;
+        }
+        self.gap.textures = std::mem::take(&mut old.textures);
+        if batch.previous_textures.is_empty() {
+            return;
+        }
+        let saved: HashSet<_> = self.gap.textures.keys().map(Arc::as_ptr).collect();
+        for (&key, hint) in &batch.previous_textures {
+            if saved.contains(&hint.as_ptr()) {
+                self.previous_textures
+                    .entry(key)
+                    .or_insert_with(|| hint.clone());
+            }
+        }
+    }
+
     pub fn prepare(
         &mut self,
         batch: &Batch,
@@ -174,7 +251,7 @@ impl Cache {
         // Adjacent instances share a single immutable geometry snapshot.
         // Keep all material changes and transforms in submission order.
         let groups = || batch.packets.chunk_by(super::Packet::same_geometry);
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(batch.packets.len().min(1024));
         let mut bytes = 0;
         let mut poses = 0;
         for group in groups() {
@@ -189,10 +266,12 @@ impl Cache {
                     geometry: packet.geometry.clone(),
                 },
                 retained: None,
+                recent: false,
             });
         }
         let lookup_work = Lookup {
             previous: &self.meshes,
+            gap: &self.gap.meshes,
             entries: entries.as_mut_ptr(),
         };
         fn assert_sync<T: Sync>(_: &T) {}
@@ -204,7 +283,7 @@ impl Cache {
         let report = unsafe {
             pool.dispatch_tiled(
                 entries.len(),
-                if bytes >= 256 * 1024 { 2 } else { usize::MAX },
+                if bytes >= 256 * 1024 { 2 } else { 512 },
                 1,
                 lookup,
                 std::ptr::from_ref(&lookup_work).cast(),
@@ -212,6 +291,8 @@ impl Cache {
         };
         let mut next = Self {
             template: self.template.clone(),
+            meshes: HashMap::with_capacity(entries.len().min(1024)),
+            textures: HashMap::with_capacity(batch.textures.len()),
             work: super::FrameWork {
                 lookup: report,
                 textures: batch.texture_work,
@@ -227,6 +308,7 @@ impl Cache {
             ..Default::default()
         };
         let mut eligible = 0;
+        let mut recent = 0;
         for (group, entry) in groups().zip(&mut entries) {
             let mesh = next.meshes.entry(entry.key.clone()).or_insert_with(|| {
                 if next.template.is_none() && entry.key.geometry.can_quad() {
@@ -236,8 +318,9 @@ impl Cache {
             });
             if let Some(retained) = entry.retained.take() {
                 let cached_quad = retained.quad().is_some();
-                if mesh.set(Ok(retained)).is_ok() && cached_quad {
-                    next.work.reused_quads += 1;
+                if mesh.set(Ok(retained)).is_ok() {
+                    recent += usize::from(entry.recent);
+                    next.work.reused_quads += usize::from(cached_quad);
                 }
             }
             for texture in group.iter().flat_map(|p| p.material.textures()).flatten() {
@@ -251,9 +334,12 @@ impl Cache {
                         .or_insert_with(|| Slot::from(Ok(image.clone())));
                     continue;
                 }
-                next.textures
-                    .entry(texture.clone())
-                    .or_insert_with(|| self.textures.remove(texture).unwrap_or_default());
+                next.textures.entry(texture.clone()).or_insert_with(|| {
+                    self.textures
+                        .remove(texture)
+                        .or_else(|| self.gap.textures.remove(texture))
+                        .unwrap_or_default()
+                });
             }
         }
         // Alternating a few cached meshes does not justify a template. On
@@ -393,6 +479,9 @@ impl Cache {
                 );
                 frame.draws.set_len(input.len());
             }
+        }
+        if batch.offscreen.is_none() {
+            next.retain_missing(self, batch, recent);
         }
         *self = next;
         Ok(frame)
