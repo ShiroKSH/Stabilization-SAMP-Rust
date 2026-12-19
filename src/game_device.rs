@@ -17,26 +17,34 @@ use std::sync::{
         Ordering::{AcqRel, Acquire, Release},
     },
 };
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D9::{
     D3DDEVICE_CREATION_PARAMETERS, D3DDEVTYPE_HAL, IDirect3DDevice9, IDirect3DDevice9_Vtbl,
     IDirect3DDevice9Ex,
 };
 use windows::core::Interface;
 use windows_sys::Win32::System::{LibraryLoader::*, Memory::*, SystemInformation::*, Threading::*};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, KillTimer, SetTimer};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetWindowThreadProcessId, KillTimer, SetTimer, TIMERPROC,
+};
 
 // Retail 1.0 US x86 SDK data. RsGlobal.ps starts with the application's HWND.
 const PLATFORM: usize = 0xc17040 + 20;
 const DEVICE: usize = 0xc97c28;
 const WRITABLE: &[u32] = &[PAGE_READWRITE, PAGE_EXECUTE_READWRITE];
 
-struct Plan {
+const STARTUP: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Pending {
     table: usize,
+    settings: crate::settings::Settings,
+    until: Instant,
+}
+struct Plan {
+    request: Pending,
     window: usize,
-    options: WindowOptions,
-    late_mouse: u32,
-    camera_hz: u32,
-    hud: bool,
+    owner: u32,
 }
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static OWNER: AtomicU32 = AtomicU32::new(0);
@@ -141,7 +149,11 @@ pub(crate) fn status() -> String {
             } else {
                 "tracking"
             };
-            let mouse = if s.stopped || PLAN.get().is_none_or(|p| p.late_mouse == 0) {
+            let mouse = if s.stopped
+                || PLAN
+                    .get()
+                    .is_none_or(|p| p.request.settings.late_mouse == 0)
+            {
                 "off"
             } else if raw::attached() {
                 "attached"
@@ -152,7 +164,7 @@ pub(crate) fn status() -> String {
                 _ if s.stopped => "off",
                 Some(true) => "on",
                 Some(false) => "hidden",
-                None if PLAN.get().is_some_and(|p| p.hud) => "unavailable",
+                None if PLAN.get().is_some_and(|p| p.request.settings.hud) => "unavailable",
                 None => "off",
             };
             let t = s.totals;
@@ -212,34 +224,71 @@ fn window() -> Option<(usize, u32)> {
         (thread != 0 && process == GetCurrentProcessId()).then_some((hwnd, thread))
     }
 }
-pub(crate) fn arm(
-    table: usize,
-    options: WindowOptions,
-    late_mouse: u32,
-    camera_hz: u32,
-    hud: bool,
-) {
-    let Some((window, owner)) = window() else {
-        set(Status::Info("no_window"));
-        return;
-    };
-    if PLAN
-        .set(Plan {
+impl Pending {
+    pub fn new(table: usize, settings: crate::settings::Settings) -> Option<Self> {
+        settings.windowed_d3d9.then(|| Self {
             table,
-            window,
-            options,
-            late_mouse,
-            camera_hz,
-            hud,
+            settings,
+            until: Instant::now() + STARTUP,
         })
-        .is_ok()
-    {
-        set(Status::Info("waiting_owner"));
-        OWNER.store(owner, Release);
+    }
+
+    // Only the startup thread probes for the window. Never make a device
+    // call here, even if the SDK slot already appears to be populated.
+    fn probe(
+        &self,
+        table: Option<usize>,
+        host: Option<(usize, u32)>,
+        now: Instant,
+    ) -> Result<Option<Plan>, &'static str> {
+        if table != Some(self.table) {
+            return Err("host_changed");
+        }
+        let Some((window, owner)) = host else {
+            return if now < self.until {
+                Ok(None)
+            } else {
+                Err("no_window")
+            };
+        };
+        Ok(Some(Plan {
+            request: *self,
+            window,
+            owner,
+        }))
+    }
+
+    pub fn poll(&self) -> bool {
+        let table = lookup();
+        let host = if table == Some(self.table) {
+            window()
+        } else {
+            None
+        };
+        match self.probe(table, host, Instant::now()) {
+            Ok(Some(plan)) => {
+                let owner = plan.owner;
+                if PLAN.set(plan).is_ok() {
+                    set(Status::Info("waiting_owner"));
+                    OWNER.store(owner, Release);
+                }
+            }
+            Ok(None) => {
+                set(Status::Info("waiting_window"));
+                return true;
+            }
+            Err(reason) => set(Status::Info(reason)),
+        }
+        false
     }
 }
 #[inline]
 pub(crate) fn defer_on_owner() {
+    schedule(Some(on_idle));
+}
+
+#[inline]
+fn schedule(callback: TIMERPROC) {
     let owner = OWNER.load(Acquire);
     if owner == 0
         || owner != unsafe { GetCurrentThreadId() }
@@ -249,7 +298,7 @@ pub(crate) fn defer_on_owner() {
     }
     // A thread timer uses a system-allocated ID. The module is pinned for the
     // process lifetime. Only the normal message pump may run the callback.
-    let id = unsafe { SetTimer(null_mut(), 0, 10, Some(on_idle)) };
+    let id = unsafe { SetTimer(null_mut(), 0, 25, callback) };
     TIMER.store(id, Release);
     set(Status::Info(if id == 0 {
         "no_timer"
@@ -257,54 +306,104 @@ pub(crate) fn defer_on_owner() {
         "waiting_idle"
     }));
 }
-unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
+fn finish_timer(id: usize) -> bool {
     if id == 0 || TIMER.compare_exchange(id, 0, AcqRel, Acquire).is_err() {
-        return;
+        return false;
     }
+    // SAFETY: this is the thread timer created by the calling window owner.
     unsafe {
         KillTimer(null_mut(), id);
     }
-    let Some(plan) = PLAN.get() else { return };
-    let Some(runtime) = crate::renderware::LIVE.get() else {
+    true
+}
+
+unsafe extern "system" fn on_idle(_: *mut c_void, _: u32, id: usize, _: u32) {
+    if id == 0 || TIMER.load(Acquire) != id {
+        return;
+    }
+    let (Some(plan), Some(runtime)) = (PLAN.get(), crate::renderware::LIVE.get()) else {
+        finish_timer(id);
         return;
     };
     let same = || {
-        lookup() == Some(plan.table)
-            && window() == Some((plan.window, unsafe { GetCurrentThreadId() }))
+        lookup() == Some(plan.request.table)
+            && window() == Some((plan.window, plan.owner))
+            && unsafe { GetCurrentThreadId() } == plan.owner
     };
-    if !same() || !page_contains(DEVICE, 4, WRITABLE) {
-        set(Status::Info("host_changed"));
-        return;
-    }
     // SAFETY: the supported edition owns one IDirect3DDevice9 reference in
     // this aligned SDK field. Only its window thread can update it.
-    let slot = unsafe { AtomicPtr::from_ptr(DEVICE as *mut *mut c_void) };
-    let mouse = (plan.late_mouse != 0)
-        .then(|| Mouse::with_refresh(plan.late_mouse, plan.camera_hz).ok())
-        .flatten();
-    let hud = plan.hud.then(|| Arc::new(AtomicBool::new(true)));
-    let outcome = unsafe {
-        connect(
-            slot,
-            plan.window,
-            runtime.pool.clone(),
-            plan.options,
-            mouse.as_ref(),
-            hud.as_ref(),
-            same,
-        )
+    let slot = || {
+        page_contains(DEVICE, 4, WRITABLE)
+            .then(|| unsafe { AtomicPtr::from_ptr(DEVICE as *mut *mut c_void) })
     };
-    if outcome.is_ok()
-        && (mouse.is_some() || hud.is_some())
-        && !raw::listen(plan.window, mouse.as_ref(), hud.as_ref())
-        && let Some(switch) = hud
-    {
-        switch.store(false, Release);
+    unsafe { plan.on_device(id, slot, &runtime.pool, same) };
+}
+
+impl Plan {
+    // The slot and window are owned by this thread. Keep the existing timer
+    // while CreateDevice is pending. Cancel it before any reentrant DXGI call.
+    unsafe fn on_device<'a>(
+        &self,
+        id: usize,
+        slot: impl FnOnce() -> Option<&'a AtomicPtr<c_void>>,
+        pool: &Arc<Executor>,
+        same: impl Fn() -> bool,
+    ) {
+        if id == 0 || TIMER.load(Acquire) != id || unsafe { GetCurrentThreadId() } != self.owner {
+            return;
+        }
+        let Some(slot) = same().then(slot).flatten() else {
+            if finish_timer(id) {
+                set(Status::Info("host_changed"));
+            }
+            return;
+        };
+        if slot.load(Acquire).is_null() {
+            if Instant::now() < self.request.until {
+                set(Status::Info("waiting_device"));
+            } else if finish_timer(id) {
+                set(Status::Info("no_device"));
+            }
+            return;
+        }
+        if !finish_timer(id) {
+            return;
+        }
+        let s = self.request.settings;
+        let mouse = (s.late_mouse != 0)
+            .then(|| Mouse::with_refresh(s.late_mouse, s.camera_hz).ok())
+            .flatten();
+        let hud = s.hud.then(|| Arc::new(AtomicBool::new(true)));
+        let options = WindowOptions {
+            adaptive_filtering: s.adaptive_filtering,
+            occlusion: s.occlusion,
+            ambient: s.hbao,
+            motion_hz: s.motion_hz,
+            frame_limit: s.frame_limit,
+        };
+        let outcome = unsafe {
+            connect(
+                slot,
+                self.window,
+                pool.clone(),
+                options,
+                mouse.as_ref(),
+                hud.as_ref(),
+                same,
+            )
+        };
+        if outcome.is_ok()
+            && (mouse.is_some() || hud.is_some())
+            && !raw::listen(self.window, mouse.as_ref(), hud.as_ref())
+            && let Some(switch) = hud
+        {
+            switch.store(false, Release);
+        }
+        set(match outcome {
+            Ok(report) => Status::Running(report),
+            Err(reason) => Status::Info(reason),
+        });
     }
-    set(match outcome {
-        Ok(report) => Status::Running(report),
-        Err(reason) => Status::Info(reason),
-    });
 }
 
 fn system_runtime() -> Option<*mut c_void> {
@@ -448,6 +547,9 @@ unsafe fn connect(
 #[path = "../examples/common/mod.rs"]
 pub(crate) mod fixture;
 
+#[cfg(test)]
+mod launch;
+
 #[test]
 fn stops_paying_for_unsupported_scenes() {
     use crate::executor::Report;
@@ -543,6 +645,7 @@ fn hardware_owner_thread_transfer() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
     };
+    launch::delayed_device();
     let host = fixture::hidden_window();
     let native = fixture::device9(host.0).unwrap();
     let ptr = native.as_raw();

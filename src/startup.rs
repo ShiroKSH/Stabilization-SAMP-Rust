@@ -160,7 +160,11 @@ fn intervals(mode: Result<&Engine, &'static str>) -> impl FnMut() -> String {
     }
 }
 
-fn monitor(log: &Path, seconds: u32, mode: Result<&Engine, &'static str>) -> bool {
+fn monitor(
+    log: &Path,
+    seconds: u32,
+    mode: Result<(&Engine, Option<crate::game_device::Pending>), &'static str>,
+) -> bool {
     if let Err(reason) = mode {
         let mask = hardware::masks().map_or(0, |(mask, _)| mask);
         write_line(
@@ -168,15 +172,49 @@ fn monitor(log: &Path, seconds: u32, mode: Result<&Engine, &'static str>) -> boo
             format_args!("status=skipped reason={reason} affinity={mask:08X}"),
         );
     }
+    let pending = mode.ok().and_then(|(_, p)| p);
+    let mut read = (seconds != 0).then(|| intervals(mode.map(|(engine, _)| engine)));
+    let period = Duration::from_secs(u64::from(seconds));
+    let mut report = || {
+        if let Some(sample) = read.as_mut() {
+            write_line(log, format_args!("{}", sample()));
+        }
+    };
+    let mut next = wait_for_window(
+        period,
+        || pending.as_ref().is_some_and(|p| p.poll()),
+        &mut report,
+    );
     if seconds == 0 {
         return true;
     }
-    let period = Duration::from_secs(u64::from(seconds));
-    let mut read = intervals(mode);
     loop {
-        std::thread::sleep(period);
-        write_line(log, format_args!("{}", read()));
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        report();
+        next = Instant::now() + period;
     }
+}
+
+// Only the startup thread waits. Keep the first sample on its original
+// deadline even when window creation takes longer than one log interval.
+fn wait_for_window(
+    period: Duration,
+    mut pending: impl FnMut() -> bool,
+    mut report: impl FnMut(),
+) -> Instant {
+    let mut next = Instant::now() + period;
+    while pending() {
+        let mut delay = Duration::from_millis(100);
+        if !period.is_zero() {
+            if Instant::now() >= next {
+                report();
+                next = Instant::now() + period;
+            }
+            delay = delay.min(next.saturating_duration_since(Instant::now()));
+        }
+        std::thread::sleep(delay);
+    }
+    next
 }
 
 fn connect(settings: Settings, log: &Path) -> bool {
@@ -231,21 +269,7 @@ fn connect(settings: Settings, log: &Path) -> bool {
     if LIVE.set(stage).is_err() || !install(slots, fallback) {
         return monitor(log, settings.log_seconds, Err("callback_changed"));
     }
-    if settings.windowed_d3d9 {
-        crate::game_device::arm(
-            table,
-            crate::renderer::device9::WindowOptions {
-                adaptive_filtering: settings.adaptive_filtering,
-                occlusion: settings.occlusion,
-                ambient: settings.hbao,
-                motion_hz: settings.motion_hz,
-                frame_limit: settings.frame_limit,
-            },
-            settings.late_mouse,
-            settings.camera_hz,
-            settings.hud,
-        );
-    }
+    let pending = crate::game_device::Pending::new(table, settings);
     write_line(
         log,
         format_args!(
@@ -259,7 +283,9 @@ fn connect(settings: Settings, log: &Path) -> bool {
     monitor(
         log,
         settings.log_seconds,
-        LIVE.get().ok_or("callback_changed"),
+        LIVE.get()
+            .map(|engine| (engine, pending))
+            .ok_or("callback_changed"),
     )
 }
 
@@ -404,4 +430,26 @@ fn active_samples_keep_separate_process_and_helper_counters() {
     assert!(row.starts_with("points=0 directions=0 max_batch=0 local_elements=0"));
     assert!(row.contains(" pool_jobs=1 "), "{row}");
     assert!(read().contains(" pool_jobs=0 "));
+}
+
+#[test]
+fn delayed_windows_do_not_depend_on_logging() {
+    for period in [Duration::ZERO, Duration::from_millis(15)] {
+        let mut probes = 0;
+        let mut samples = 0;
+        wait_for_window(
+            period,
+            || {
+                probes += 1;
+                probes < 4
+            },
+            || samples += 1,
+        );
+        assert_eq!(probes, 4);
+        if period.is_zero() {
+            assert_eq!(samples, 0);
+        } else {
+            assert!(samples >= 2);
+        }
+    }
 }
